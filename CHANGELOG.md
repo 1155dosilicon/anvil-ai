@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.3
+
+Correções do teste ponta a ponta do MCP.
+
+- **`cc_lint_format` com clang-tidy funciona sem `.clang-tidy`.** Antes parava com `Error: no checks enabled.` e devolvia o `--help` inteiro. Agora usa checks padrão (`clang-analyzer-*`, `bugprone-*`, `performance-*`, `portability-*`, sem os que reclamam de código idiomático) e avisa em `warnings`; com um `.clang-tidy` no projeto, ele vale. Sem `build_dir`, acha sozinho `build/compile_commands.json`; roda com `--quiet`.
+- **Falhas sem diagnóstico estruturado trazem a linha de erro no `summary`** (por exemplo `clang-tidy check failed (exit code 1): Error: ...`).
+- **`lsp_symbols` (busca no workspace):** resultados do projeto primeiro e nomes exatos antes; os de fora do workspace (headers da libc++, dependências) ficam de fora quando o projeto tem resultados (`external_omitted` + `note`; `include_external: true` lista tudo). Máximo de 50. Com o clangd recém-iniciado a busca vinha vazia, porque ele só carrega o `compile_commands.json` e indexa quando um arquivo é aberto: agora o Anvil abre o primeiro fonte do banco de compilação e espera a indexação.
+- **`rust_cargo action=fmt_check`:** um diagnóstico por trecho mal formatado (arquivo, linha e diff em `notes`), sem códigos de cor ANSI (`--color=never`) e sem o prefixo `\\?\` nos caminhos.
+- **`run_program` diz qual DLL faltou** (`missing_dlls`, lido da tabela de imports do PE, incluindo dependências de DLLs) e, quando a DLL está nos toolchains do Anvil, sugere `anvil_env: true`. Com sanitizers, o `summary` traz a linha `SUMMARY:` do ASan/UBSan.
+- **`cc_build` avisa quando o `.exe` não é standalone** (ASan, `libc++.dll`, DLLs fora do diretório), tanto em arquivos soltos quanto em projetos CMake.
+
 ## 0.3.2
 
 - MCP: `truncated: true` não aparece mais em builds com sucesso, onde a saída bruta fica de fora por padrão e a marcação confundia agentes. Agora `truncated` significa só "saída cortada", e o campo novo `output_omitted: true` indica uma falha cuja saída bruta ficou de fora porque `diagnostics`/`tests` já a explicam (`verbose: true` traz de volta).

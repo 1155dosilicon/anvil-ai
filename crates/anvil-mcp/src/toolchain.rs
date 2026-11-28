@@ -16,9 +16,11 @@ use anvil_env::tools::{find_real_tool, managed_tool};
 use serde::Serialize;
 
 use crate::diag::{
-    absolutize, absolutize_diagnostics, describe_crash, parse_cargo_json_diagnostics, parse_clang_diagnostics,
-    parse_ctest, parse_libtest, parse_lldb, CompilerDiagnostic, LldbOutcome, TestSummary,
+    absolutize, absolutize_diagnostics, describe_crash, first_error_line, parse_cargo_json_diagnostics,
+    parse_clang_diagnostics, parse_ctest, parse_libtest, parse_lldb, parse_rustfmt_check, sanitizer_summary,
+    CompilerDiagnostic, LldbOutcome, TestSummary, STATUS_DLL_NOT_FOUND,
 };
+use crate::pe::{dll_search_dirs, locate_dll, missing_dlls};
 
 /// Output kept with `verbose: true`.
 const VERBOSE_OUTPUT_CHARS: usize = 12_000;
@@ -137,6 +139,9 @@ pub struct ToolchainRunReport {
     /// Windows crash description when a program died from an exception.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crash: Option<String>,
+    /// DLLs the program imports that the Windows loader could not find.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_dlls: Vec<String>,
     /// Executable produced by a single-file build.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<PathBuf>,
@@ -293,11 +298,14 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
     }
     if p.program {
         let code = p.status.and_then(|s| s.code());
+        let sanitizer = sanitizer_summary(&p.stderr)
+            .map(|s| format!(": {s}"))
+            .unwrap_or_default();
         return match (crash, code) {
-            (Some(c), _) => format!("program crashed: {c} (use debug_run for a backtrace)"),
+            (Some(c), _) => format!("program crashed: {c}{sanitizer} (use debug_run for a backtrace)"),
             (None, Some(0)) => "program exited with code 0".to_string(),
-            (None, Some(c)) => format!("program exited with code {c}"),
-            (None, None) => "program terminated".to_string(),
+            (None, Some(c)) => format!("program exited with code {c}{sanitizer}"),
+            (None, None) => format!("program terminated{sanitizer}"),
         };
     }
     if ok {
@@ -319,7 +327,10 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
         .and_then(|s| s.code())
         .map(|c| format!("exit code {c}"))
         .unwrap_or_else(|| "no exit code".into());
-    format!("{label} failed ({code}) without structured diagnostics; see stderr/stdout")
+    match first_error_line(&[&p.stderr, &p.stdout]) {
+        Some(line) => format!("{label} failed ({code}): {line}"),
+        None => format!("{label} failed ({code}) without structured diagnostics; see stderr/stdout"),
+    }
 }
 
 fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
@@ -369,6 +380,7 @@ fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
         diagnostics: p.diagnostics,
         tests: p.tests,
         crash,
+        missing_dlls: Vec::new(),
         output: p.output,
         compile_commands: p.compile_commands,
         stdout,
@@ -489,6 +501,13 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         }
     }
     args.extend(req.extra_args.iter().cloned());
+    if req.action == "fmt_check" && !req.extra_args.iter().any(|a| a.starts_with("--color")) {
+        // Plain diffs (no ANSI escapes) that `parse_rustfmt_check` turns into diagnostics.
+        if !req.extra_args.iter().any(|a| a == "--") {
+            args.push("--".into());
+        }
+        args.push("--color=never".into());
+    }
 
     let make_cmd = |offline: bool| {
         let mut cmd = Command::new(&cargo.path);
@@ -531,6 +550,8 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
 
     let (mut diagnostics, clean_stdout) = if json_diags {
         parse_cargo_json_diagnostics(&out.stdout)
+    } else if req.action == "fmt_check" {
+        (parse_rustfmt_check(&out.stdout), out.stdout.clone())
     } else {
         (Vec::new(), out.stdout.clone())
     };
@@ -681,6 +702,9 @@ pub fn run_cc_build(
     let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", build_out.stdout, build_out.stderr));
     absolutize_diagnostics(&mut diagnostics, &[&build_path, &req.workspace]);
 
+    if build_out.success() {
+        warnings.extend(standalone_warning(layout, &built_executables(&build_path)));
+    }
     let mut parts = RunParts::new("cmake build", "cmake", toolchain, &req.workspace).captured(&build_out, req.timeout);
     parts.duration += cfg_out.elapsed;
     parts.warnings = warnings;
@@ -781,11 +805,19 @@ fn compile_cc_files(
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
 
     let ok = out.success();
+    let output = out_path.filter(|p| ok && p.is_file());
+    let is_exe = output.as_ref().is_some_and(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(std::env::consts::EXE_EXTENSION))
+    });
+    if is_exe {
+        warnings.extend(standalone_warning(layout, output.as_slice()));
+    }
     let mut parts = RunParts::new(tool_name, tool_name, compiler.source, &req.workspace).captured(&out, req.timeout);
     parts.warnings = warnings;
     parts.command = full_command(&compiler.path, &args);
     parts.diagnostics = diagnostics;
-    parts.output = out_path.filter(|p| ok && p.is_file());
+    parts.output = output;
     Ok(finish_report(ctx, parts))
 }
 
@@ -1041,6 +1073,8 @@ pub fn run_program(
     cmd.args(&req.args).current_dir(&req.cwd);
     if req.anvil_env {
         ToolEnv::for_layout(layout).apply(&mut cmd);
+    } else if let Some(path) = child_path(layout, false) {
+        cmd.env("PATH", path);
     }
     let name = program
         .file_name()
@@ -1057,7 +1091,135 @@ pub fn run_program(
     let mut parts = RunParts::new(name, "program", source, &req.cwd).captured(&out, req.timeout);
     parts.program = true;
     parts.command = full_command(&program, &req.args);
-    Ok(finish_report(ctx, parts))
+    let mut report = finish_report(ctx, parts);
+    if report.exit_code == Some(STATUS_DLL_NOT_FOUND) {
+        let path = child_path(layout, req.anvil_env);
+        let dirs = dll_search_dirs(&program, &req.cwd, path.as_deref());
+        let missing = missing_dlls(&program, &dirs);
+        if !missing.is_empty() {
+            let what = describe_missing(layout, &missing, req.anvil_env);
+            report.crash = Some(format!("DLL not found: {what} (0xC0000135)"));
+            report.summary = format!("program could not start: DLL not found: {what}");
+            report.missing_dlls = missing;
+        }
+    }
+    Ok(report)
+}
+
+/// `PATH` a child process gets: the Anvil environment's, or the server's own with
+/// Anvil's `toolchains/` directories stripped (so `anvil_env: false` catches missing
+/// toolchain DLLs even when the server inherited an `anvil env` shell).
+fn child_path(layout: &InstallLayout, anvil_env: bool) -> Option<std::ffi::OsString> {
+    if anvil_env {
+        ToolEnv::for_layout(layout).get("PATH").map(|p| p.to_os_string())
+    } else {
+        let raw = std::env::var_os("PATH")?;
+        let norm = |p: &Path| {
+            let s = p.display().to_string().replace('/', "\\").to_ascii_lowercase();
+            s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+        };
+        let tc = norm(&layout.toolchains_dir());
+        let tc_prefix = if tc.ends_with('\\') {
+            tc.clone()
+        } else {
+            format!("{tc}\\")
+        };
+        let filtered = std::env::split_paths(&raw).filter(|d| {
+            let k = norm(d);
+            k != tc && !k.starts_with(&tc_prefix)
+        });
+        std::env::join_paths(filtered).ok().or(Some(raw))
+    }
+}
+
+/// Directory that holds `name` on the Anvil environment's `PATH` (toolchain `bin` dirs first).
+fn anvil_dll_dir(layout: &InstallLayout, name: &str) -> Option<PathBuf> {
+    let path = child_path(layout, true)?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    locate_dll(name, &dirs)
+}
+
+/// `libfoo.dll, libbar.dll (how to fix it)`.
+fn describe_missing(layout: &InstallLayout, missing: &[String], anvil_env: bool) -> String {
+    let list = missing.join(", ");
+    let anvil_dirs: Vec<PathBuf> = missing.iter().filter_map(|m| anvil_dll_dir(layout, m)).collect();
+    if !anvil_env && anvil_dirs.len() == missing.len() {
+        format!(
+            "{list} (in Anvil's toolchain at {}: pass anvil_env: true, or copy the DLL next to the .exe / link statically)",
+            anvil_dirs[0].display()
+        )
+    } else {
+        format!("{list} (put the DLL next to the .exe or on PATH, or link statically)")
+    }
+}
+
+/// Warning for built executables that would not start on a clean `PATH` (sanitizer
+/// runtimes, `libc++.dll`, shared libraries outside the build directory...).
+fn standalone_warning(layout: &InstallLayout, exes: &[PathBuf]) -> Option<String> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut needy: Vec<String> = Vec::new();
+    for exe in exes {
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        let m = missing_dlls(exe, &dll_search_dirs(exe, dir, None));
+        if m.is_empty() {
+            continue;
+        }
+        needy.push(
+            exe.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        for name in m {
+            if !missing.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+                missing.push(name);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let how = if missing.iter().all(|m| anvil_dll_dir(layout, m).is_some()) {
+        "Anvil's toolchain has them: run it with run_program anvil_env: true (debug_run already does); to run it on another PC copy the DLLs next to the .exe or link statically"
+    } else {
+        "put the DLLs next to the .exe or on PATH, or link statically"
+    };
+    Some(format!(
+        "not standalone: {} {} {} at run time ({how})",
+        needy.join(", "),
+        if needy.len() == 1 { "needs" } else { "need" },
+        missing.join(", ")
+    ))
+}
+
+/// Executables in a CMake build tree (CMake's own probe binaries excluded).
+fn built_executables(build_dir: &Path) -> Vec<PathBuf> {
+    const MAX_EXES: usize = 32;
+    let mut found = Vec::new();
+    let mut stack = vec![(build_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < 4 && entry.file_name() != "CMakeFiles" {
+                    stack.push((path, depth + 1));
+                }
+            } else if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(std::env::consts::EXE_EXTENSION))
+                && found.len() < MAX_EXES
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 pub struct DebugRequest {
@@ -1234,16 +1396,42 @@ pub fn run_cc_lint_format(
         }
     };
     let bin = require_tool(layout, tool_name)?;
-    let warnings: Vec<String> = path_fallback_warning(layout, tool_name, &bin).into_iter().collect();
+    let mut warnings: Vec<String> = path_fallback_warning(layout, tool_name, &bin).into_iter().collect();
+    let abs_files: Vec<PathBuf> = req
+        .files
+        .iter()
+        .map(|f| {
+            let p = Path::new(f);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                req.workspace.join(p)
+            }
+        })
+        .collect();
 
     let mut args: Vec<String> = Vec::new();
     match (tool_name, req.mode.as_str()) {
         ("clang-format", "fix") => args.push("-i".into()),
         ("clang-format", "check") => args.extend(["--dry-run".into(), "--Werror".into()]),
         ("clang-tidy", mode @ ("fix" | "check")) => {
-            if let Some(bd) = &req.build_dir {
-                args.extend(["-p".into(), bd.clone()]);
+            match &req.build_dir {
+                Some(bd) => args.extend(["-p".into(), bd.clone()]),
+                None => {
+                    if let Some(bd) = abs_files.first().and_then(|f| find_build_dir(f)) {
+                        args.extend(["-p".into(), bd.display().to_string()]);
+                    }
+                }
             }
+            if !has_clang_tidy_config(&abs_files) {
+                // Without a `.clang-tidy`, clang-tidy enables only `clang-diagnostic-*`
+                // and stops with "no checks enabled".
+                args.push(format!("--checks={DEFAULT_TIDY_CHECKS}"));
+                warnings.push(format!(
+                    "no .clang-tidy found: used Anvil's default checks ({DEFAULT_TIDY_CHECKS}); add a .clang-tidy file to choose your own"
+                ));
+            }
+            args.push("--quiet".into());
             if mode == "fix" {
                 args.push("--fix".into());
             }
@@ -1265,10 +1453,42 @@ pub fn run_cc_lint_format(
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
     let label = format!("{tool_name} {}", req.mode);
     let mut parts = RunParts::new(label, tool_name, bin.source, &req.workspace).captured(&out, req.timeout);
+    if parts.stdout.contains("USAGE: clang-tidy") {
+        // clang-tidy prints its whole --help after a usage error; the error is on stderr.
+        parts.stdout.clear();
+    }
     parts.warnings = warnings;
     parts.command = full_command(&bin.path, &args);
     parts.diagnostics = diagnostics;
     Ok(finish_report(ctx, parts))
+}
+
+/// Checks run when the project has no `.clang-tidy`: compiler warnings, the static
+/// analyzer and the bug-prone/performance/portability groups, minus checks that flag
+/// idiomatic code (`#pragma once`, any `main` that builds a `std::vector`, `f(int, int)`).
+const DEFAULT_TIDY_CHECKS: &str = "clang-diagnostic-*,clang-analyzer-*,bugprone-*,performance-*,portability-*,\
+-bugprone-easily-swappable-parameters,-bugprone-exception-escape,-portability-avoid-pragma-once";
+
+/// A `.clang-tidy` file in a parent directory of any of `files`.
+fn has_clang_tidy_config(files: &[PathBuf]) -> bool {
+    files
+        .iter()
+        .any(|f| f.ancestors().skip(1).any(|d| d.join(".clang-tidy").is_file()))
+}
+
+/// `<ancestor>/build` holding `compile_commands.json` for `file` (clang-tidy only looks
+/// in the file's own parent directories; `None` also when it will find one there).
+fn find_build_dir(file: &Path) -> Option<PathBuf> {
+    for dir in file.ancestors().skip(1) {
+        if dir.join("compile_commands.json").is_file() {
+            return None;
+        }
+        let build = dir.join("build");
+        if build.join("compile_commands.json").is_file() {
+            return Some(build);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1528,6 +1748,81 @@ mod tests {
         };
         let args = lldb_args(&no_bp, Path::new("app.exe"));
         assert_eq!(args.iter().filter(|a| *a == "-o").count(), 1, "only `run`: {args:?}");
+    }
+
+    #[test]
+    fn summaries_surface_error_lines_and_sanitizer_reports() {
+        let fail = Command::new("cmd").args(["/C", "exit 1"]).status().unwrap();
+        let mut p = RunParts::new(
+            "clang-tidy check",
+            "clang-tidy",
+            ToolchainSource::Anvil,
+            Path::new("C:\\w"),
+        );
+        p.status = Some(fail);
+        p.stdout = "USAGE: clang-tidy [options]\n".into();
+        p.stderr = "Error: no checks enabled.\n".into();
+        let r = finish_report(&CallContext::default(), p);
+        assert_eq!(
+            r.summary,
+            "clang-tidy check failed (exit code 1): Error: no checks enabled."
+        );
+
+        let mut p = RunParts::new("oob.exe", "program", ToolchainSource::Anvil, Path::new("C:\\w"));
+        p.program = true;
+        p.status = Some(fail);
+        p.stderr = "==1==ERROR: AddressSanitizer: heap-buffer-overflow\nSUMMARY: AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main\n".into();
+        let r = finish_report(&CallContext::default(), p);
+        assert_eq!(
+            r.summary,
+            "program exited with code 1: AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main"
+        );
+    }
+
+    #[test]
+    fn clang_tidy_finds_config_and_build_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("proj").join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("main.cpp");
+        std::fs::write(&file, "int main() {}").unwrap();
+        assert!(!has_clang_tidy_config(std::slice::from_ref(&file)));
+        assert_eq!(find_build_dir(&file), None);
+
+        let build = tmp.path().join("proj").join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("compile_commands.json"), "[]").unwrap();
+        assert_eq!(find_build_dir(&file), Some(build));
+        // A database next to the sources is found by clang-tidy itself.
+        std::fs::write(src.join("compile_commands.json"), "[]").unwrap();
+        assert_eq!(find_build_dir(&file), None);
+
+        std::fs::write(tmp.path().join("proj").join(".clang-tidy"), "Checks: '-*,bugprone-*'").unwrap();
+        assert!(has_clang_tidy_config(&[file]));
+    }
+
+    #[test]
+    fn standalone_check_lists_built_exes_and_passes_system_only_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(tmp.path().join("anvil"));
+        let build = tmp.path().join("build");
+        std::fs::create_dir_all(build.join("CMakeFiles").join("probe")).unwrap();
+        std::fs::create_dir_all(build.join("tests")).unwrap();
+        let sys = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap()
+            .join("System32")
+            .join("cmd.exe");
+        std::fs::copy(&sys, build.join("app.exe")).unwrap();
+        std::fs::copy(&sys, build.join("tests").join("t.exe")).unwrap();
+        std::fs::copy(&sys, build.join("CMakeFiles").join("probe").join("id.exe")).unwrap();
+        let exes = built_executables(&build);
+        assert_eq!(exes, vec![build.join("app.exe"), build.join("tests").join("t.exe")]);
+        assert_eq!(
+            standalone_warning(&layout, &exes),
+            None,
+            "cmd.exe only needs system DLLs"
+        );
     }
 
     #[test]

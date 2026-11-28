@@ -262,6 +262,24 @@ fn rust_cargo_tool_returns_structured_diagnostics_on_real_crate() {
             .starts_with("cargo test: 1 of 1 tests failed"),
         "{payload}"
     );
+
+    // 5. `fmt_check` reports structured diagnostics per unformatted hunk (no ANSI escapes or `\\?\`).
+    std::fs::write(proj.join("src").join("lib.rs"), "pub fn two()->i32{2}\n").unwrap();
+    let res = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"fmt_check"}}}),
+        ],
+    );
+    let (payload, is_error) = parse_tool_payload(&res[0]);
+    assert!(is_error, "{payload}");
+    let d = &payload["diagnostics"][0];
+    assert_eq!(d["code"], "rustfmt", "{payload}");
+    assert_eq!(d["line"], 1, "{payload}");
+    let file = d["file"].as_str().unwrap();
+    assert!(file.ends_with("lib.rs") && !file.starts_with(r"\\?\"), "{payload}");
+    let diff = d["notes"][0].as_str().unwrap();
+    assert!(diff.contains("diff:\n") && !diff.contains('\u{1b}'), "{payload}");
 }
 
 #[test]
@@ -808,6 +826,74 @@ fn real_cc_build_test_run_and_debug_loop() {
             .unwrap()
             .iter()
             .any(|v| v.as_str().unwrap().contains(" p = ")),
+        "{p}"
+    );
+
+    // clang-tidy without `.clang-tidy` or `build_dir`: uses Anvil default checks and finds `build/compile_commands.json`.
+    let (p, err) = call(
+        10,
+        "cc_lint_format",
+        json!({ "tool": "clang-tidy", "files": [main_cpp] }),
+    );
+    assert!(!err, "{p}");
+    assert!(
+        p["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("no .clang-tidy found")),
+        "{p}"
+    );
+    assert!(
+        p["command"].as_array().unwrap().iter().any(|a| a == "-p"),
+        "should auto-detect build/compile_commands.json: {p}"
+    );
+
+    // Non-standalone C++ build (`static_link: false`) warns about libc++.dll, `run_program` names it in `missing_dlls`
+    // and suggests `anvil_env: true`, and `anvil_env: true` runs it cleanly.
+    w(
+        "src/dyn_cpp.cpp",
+        "#include <iostream>\nint main() { std::cout << \"dyn ok\\n\"; return 0; }\n",
+    );
+    let dyn_cpp = ws.join("src").join("dyn_cpp.cpp").display().to_string();
+    let (p, err) = call(11, "cc_build", json!({ "file": dyn_cpp, "static_link": false }));
+    assert!(!err, "{p}");
+    let dyn_exe = p["output"].as_str().unwrap().to_string();
+    assert!(
+        p["warnings"].as_array().unwrap().iter().any(|w| {
+            let s = w.as_str().unwrap();
+            s.contains("not standalone") && s.contains("libc++.dll")
+        }),
+        "{p}"
+    );
+    let (p, err) = call(12, "run_program", json!({ "program": dyn_exe }));
+    assert!(err, "{p}");
+    assert!(
+        p["missing_dlls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap().eq_ignore_ascii_case("libc++.dll")),
+        "{p}"
+    );
+    assert!(p["summary"].as_str().unwrap().contains("anvil_env: true"), "{p}");
+    let (p, err) = call(13, "run_program", json!({ "program": dyn_exe, "anvil_env": true }));
+    assert!(!err, "{p}");
+    assert_eq!(p["stdout"], "dyn ok", "{p}");
+
+    // Cold clangd workspace symbol search primes from `build/compile_commands.json` and ranks project matches first.
+    let (p, err) = call(
+        14,
+        "lsp_symbols",
+        json!({ "query": "add", "workspace": ws.display().to_string(), "language": "cpp" }),
+    );
+    assert!(!err, "{p}");
+    assert!(
+        p["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "add" && s["file"].as_str().is_some_and(|f| f.ends_with("util.cpp"))),
         "{p}"
     );
 }

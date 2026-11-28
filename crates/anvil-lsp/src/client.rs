@@ -319,6 +319,11 @@ impl LspClient {
         }
     }
 
+    /// Number of documents currently open on the server.
+    pub fn open_document_count(&self) -> usize {
+        self.open_docs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Ensure `file` is open and up to date with its on-disk content. Returns `(uri, changed)`.
     pub fn sync_document(&self, file: &Path) -> Result<(String, bool)> {
         let (uri, state) = self.sync_document_state(file)?;
