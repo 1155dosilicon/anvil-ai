@@ -29,7 +29,7 @@ impl ToolCallOutcome {
         }
     }
 
-    fn err(message: impl Into<String>) -> Self {
+    pub(crate) fn err(message: impl Into<String>) -> Self {
         Self {
             payload: json!({ "ok": false, "error": message.into() }),
             is_error: true,
@@ -91,11 +91,6 @@ impl ToolRegistry {
             env_mode,
             lsp,
         }
-    }
-
-    pub fn with_lsp_pool(mut self, lsp: LspPool) -> Self {
-        self.lsp = lsp;
-        self
     }
 
     pub fn shutdown(&self) {

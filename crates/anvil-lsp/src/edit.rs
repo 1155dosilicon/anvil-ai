@@ -210,7 +210,8 @@ pub fn edit_items(changes: &[Change]) -> Vec<EditItem> {
     items
 }
 
-fn summarize(changes: &[Change]) -> Vec<FileChange> {
+/// Per-file summary of planned changes (also the result of [`apply_changes`]).
+pub fn describe_changes(changes: &[Change]) -> Vec<FileChange> {
     changes
         .iter()
         .map(|c| match c {
@@ -240,11 +241,6 @@ fn summarize(changes: &[Change]) -> Vec<FileChange> {
             },
         })
         .collect()
-}
-
-/// Per-file summary of a planned edit without touching the disk.
-pub fn describe_changes(changes: &[Change]) -> Vec<FileChange> {
-    summarize(changes)
 }
 
 /// Apply planned changes to disk, in order. Text edits on files that already exist
@@ -290,7 +286,7 @@ pub fn apply_changes(changes: &[Change]) -> Result<Vec<FileChange>> {
             }
         }
     }
-    Ok(summarize(changes))
+    Ok(describe_changes(changes))
 }
 
 /// Plan + apply a raw `WorkspaceEdit`.

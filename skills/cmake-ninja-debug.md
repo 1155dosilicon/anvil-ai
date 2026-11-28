@@ -63,6 +63,12 @@ if(BUILD_TESTING)
 endif()
 ```
 
+CMake 4.x (shipped by Anvil) rejects `cmake_minimum_required(VERSION <3.5)`;
+Anvil sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` so old third-party projects still
+configure, but new projects should declare a recent minimum (3.20+). The MCP
+`cc_build` seeds fresh build directories with `-Wall -Wextra` and Clang fix-its
+(`CMAKE_<LANG>_FLAGS_INIT`), and `cc_test` builds then runs CTest.
+
 For C: `project(x LANGUAGES C)`, `set(CMAKE_C_STANDARD 17)`,
 `set(CMAKE_C_STANDARD_REQUIRED ON)`.
 

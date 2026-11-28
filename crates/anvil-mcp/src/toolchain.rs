@@ -15,10 +15,9 @@ use anvil_env::process::{run_captured, Captured, RunOptions};
 use anvil_env::tools::{find_real_tool, managed_tool};
 use serde::Serialize;
 
-pub use crate::diag::{
-    absolutize, absolutize_diagnostics, describe_crash, native_path, parse_cargo_json_diagnostics,
-    parse_clang_diagnostics, parse_ctest, parse_libtest, parse_lldb, CompilerDiagnostic, Fix, Frame, LldbOutcome,
-    TestFailure, TestSummary,
+use crate::diag::{
+    absolutize, absolutize_diagnostics, describe_crash, parse_cargo_json_diagnostics, parse_clang_diagnostics,
+    parse_ctest, parse_libtest, parse_lldb, CompilerDiagnostic, LldbOutcome, TestSummary,
 };
 
 /// Output kept with `verbose: true`.
@@ -1264,6 +1263,7 @@ pub fn run_cc_lint_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diag::TestFailure;
 
     #[test]
     fn resolve_tool_distinguishes_anvil_and_path_sources() {

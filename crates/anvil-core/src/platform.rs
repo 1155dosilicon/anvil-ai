@@ -43,10 +43,6 @@ impl Platform {
             Platform::WindowsX86_64 => ".exe",
         }
     }
-
-    pub fn is_windows(self) -> bool {
-        matches!(self, Platform::WindowsX86_64)
-    }
 }
 
 impl fmt::Display for Platform {

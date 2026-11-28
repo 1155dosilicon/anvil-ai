@@ -30,6 +30,9 @@ Otherwise report `errors[]` to the user.
   `clangd`, `rust-analyzer`, `lldb`, `clang-format`, `clang-tidy`, `llvm-ar`,
   `llvm-windres`, `windres`.
 - Do NOT install compilers with rustup, winget, choco or Visual Studio.
+- No internet? `cargo` uses Anvil's offline crates cache automatically; prefer
+  crates that are already cached (serde, tokio, clap, anyhow, windows-sys,
+  regex, rusqlite, egui/eframe, ...) - an uncached crate fails to resolve.
 - Guides: `anvil skills list` then `anvil skills read <name>`.
 - Agents (Claude, Codex, Antigravity, SiliconFlower) are configured by
   step 1 automatically (MCP server `anvil mcp` + skills). Through MCP, build

@@ -111,12 +111,6 @@ impl LspPool {
         }
     }
 
-    /// Longest wait for a cold server before position queries (default 15 s).
-    pub fn with_ready_wait(mut self, wait: Duration) -> Self {
-        self.ready_wait = wait;
-        self
-    }
-
     /// Override the server command for a language (used in tests or custom setups).
     pub fn with_server_override(mut self, kind: LanguageKind, cmd: ServerCommand) -> Self {
         self.overrides.insert(kind, cmd);
@@ -167,7 +161,7 @@ impl LspPool {
             LanguageKind::Rust => DEFAULT_RUST_DIAG_WAIT,
             LanguageKind::Cpp => DEFAULT_DIAG_WAIT,
         };
-        client.diagnostics(&abs, wait.unwrap_or(default_wait), self.req_timeout)
+        client.diagnostics(&abs, wait.unwrap_or(default_wait))
     }
 
     /// Why the language server for `file` cannot answer completely yet (`None` = ready
