@@ -31,7 +31,7 @@ read `summary` first, then `diagnostics` (each may carry `label`, `notes` with h
 Test with rust_cargo action=test or cc_test (structured `tests.failures`). Run binaries with run_program; on a crash use debug_run for a backtrace. \
 Navigate/refactor with lsp_hover, lsp_definition, lsp_references, lsp_symbols, lsp_rename and lsp_code_actions. \
 If a response has `indexing` or `complete: false`, the language server was still loading: call again. \
-Raw stdout/stderr are dropped on success and shortened on failure; pass verbose: true to see them. \
+Raw stdout/stderr are left out on success and when diagnostics/tests explain a failure (`output_omitted: true`); `truncated: true` means they were cut; pass verbose: true to see them. \
 Coding guides: skill_list / skill_read (also exposed as MCP prompts and resources).";
 
 type Shared<'a, W> = Arc<Mutex<&'a mut W>>;

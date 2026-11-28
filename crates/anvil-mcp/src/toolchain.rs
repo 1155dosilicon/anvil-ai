@@ -146,9 +146,14 @@ pub struct ToolchainRunReport {
     pub stdout: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stderr: String,
-    /// Raw output was shortened (or omitted); pass `verbose: true` to see more.
+    /// `stdout`/`stderr` were cut to their last part; pass `verbose: true` for more.
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// A failed run's raw output was left out because `diagnostics`/`tests` already
+    /// explain the failure; pass `verbose: true` to get it. (On success raw output is
+    /// always left out and nothing is flagged.)
+    #[serde(skip_serializing_if = "is_false")]
+    pub output_omitted: bool,
 }
 
 /// Inputs to [`finish_report`].
@@ -215,9 +220,11 @@ fn clean_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "")
 }
 
+/// Keep the last `max_chars` of `text`; `true` when something was cut.
+/// `max_chars == 0` means "leave the output out" (see [`ToolchainRunReport::output_omitted`]).
 fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
     if max_chars == 0 {
-        return (String::new(), !text.trim().is_empty());
+        return (String::new(), false);
     }
     if text.len() <= max_chars {
         return (text.to_string(), false);
@@ -339,8 +346,11 @@ fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
     } else {
         FAIL_OUTPUT_CHARS
     };
-    let (stdout, t1) = truncate_tail(clean_text(&p.stdout).trim_end(), limit);
-    let (stderr, t2) = truncate_tail(clean_text(&p.stderr).trim_end(), limit);
+    let raw_stdout = clean_text(&p.stdout);
+    let raw_stderr = clean_text(&p.stderr);
+    let has_raw = !raw_stdout.trim().is_empty() || !raw_stderr.trim().is_empty();
+    let (stdout, t1) = truncate_tail(raw_stdout.trim_end(), limit);
+    let (stderr, t2) = truncate_tail(raw_stderr.trim_end(), limit);
 
     ToolchainRunReport {
         ok,
@@ -364,6 +374,7 @@ fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
         stdout,
         stderr,
         truncated: t1 || t2,
+        output_omitted: !ok && limit == 0 && has_raw,
     }
 }
 
@@ -1420,7 +1431,7 @@ mod tests {
             r.summary
         );
         assert!(
-            r.stdout.is_empty() && r.stderr.is_empty() && r.truncated,
+            r.stdout.is_empty() && r.stderr.is_empty() && !r.truncated && !r.output_omitted,
             "success drops raw output"
         );
 
@@ -1434,7 +1445,10 @@ mod tests {
             "{}",
             r.summary
         );
-        assert!(r.stdout.is_empty() && r.truncated, "diagnostics explain the failure");
+        assert!(
+            r.stdout.is_empty() && r.output_omitted && !r.truncated,
+            "diagnostics explain the failure"
+        );
 
         let r = finish_report(&ctx, base(fail_status));
         assert!(r.summary.contains("without structured diagnostics"), "{}", r.summary);

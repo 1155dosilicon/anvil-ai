@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- MCP: `truncated: true` não aparece mais em builds com sucesso, onde a saída bruta fica de fora por padrão e a marcação confundia agentes. Agora `truncated` significa só "saída cortada", e o campo novo `output_omitted: true` indica uma falha cuja saída bruta ficou de fora porque `diagnostics`/`tests` já a explicam (`verbose: true` traz de volta).
+
 ## 0.3.1
 
 Documentação completa da 0.3.0 e limpeza de código.

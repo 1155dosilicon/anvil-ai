@@ -130,7 +130,7 @@ Todos os números de linha e coluna são **1-based** (como em compiladores e edi
 Para os agentes:
 
 - **`summary` primeiro.** Toda resposta de build/teste traz uma linha como `cargo check failed with 1 error. First error: src\main.rs:4:21: mismatched types (expected `String`, found `i32`)`.
-- **Saída enxuta.** O stdout/stderr bruto é omitido quando `diagnostics`/`tests` já explicam o resultado (`verbose: true` traz de volta); o JSON é compacto; o `anvil_doctor` resume a ~600 bytes.
+- **Saída enxuta.** O stdout/stderr bruto fica de fora no sucesso e nas falhas que `diagnostics`/`tests` já explicam (aí a resposta traz `output_omitted: true`); `truncated: true` só aparece quando a saída foi cortada. `verbose: true` traz tudo de volta. O JSON é compacto e o `anvil_doctor` resume a ~600 bytes.
 - **Sem falso "0 erros".** As tools LSP esperam o servidor terminar de carregar (até 15 s no primeiro uso) e marcam `indexing`/`complete: false` quando ainda não dá para confiar no resultado.
 - **Protocolo MCP completo.** `annotations` (`readOnlyHint`/`destructiveHint`) em cada tool, cancelamento (`notifications/cancelled` mata a árvore de processos), progresso (`notifications/progress` com a linha atual do Ninja/Cargo quando o cliente envia `progressToken`) e as skills também como **prompts** e **resources** (`anvil://skills/<nome>`).
 

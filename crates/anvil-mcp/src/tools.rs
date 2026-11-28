@@ -63,7 +63,7 @@ fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool
     })
 }
 
-const VERBOSE_PROP: &str = "Return full raw stdout/stderr and more output (default false: raw output is dropped on success and shortened on failure because `diagnostics`/`tests` already carry the details).";
+const VERBOSE_PROP: &str = "Return full raw stdout/stderr (default false: raw output is left out on success, and on failures that `diagnostics`/`tests` already explain - then `output_omitted: true`; `truncated: true` means it was cut).";
 
 fn position_props() -> Value {
     json!({
