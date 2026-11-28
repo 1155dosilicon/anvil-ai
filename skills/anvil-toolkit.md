@@ -92,8 +92,9 @@ CMake 4 projects declaring `cmake_minimum_required(VERSION <3.5)` still configur
 because Anvil sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` unless you set it.
 
 If an LSP response has `indexing` or `complete: false`, the server was still
-loading: call again. Raw stdout/stderr are omitted when `diagnostics`/`tests`
-already explain the result; pass `verbose: true` to get them. Long calls honour
+loading: call again. Raw stdout/stderr are left out on success and when
+`diagnostics`/`tests` already explain a failure (`output_omitted: true`);
+`truncated: true` means they were cut. Pass `verbose: true` to get them. Long calls honour
 MCP cancellation and send progress notifications when the client asks.
 
 `cc_build` produces standalone `.exe` files by default: C++ is linked with
