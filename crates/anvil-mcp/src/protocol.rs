@@ -26,9 +26,10 @@ const SKILL_URI_PREFIX: &str = "anvil://skills/";
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil: offline native toolchain for Windows x86_64 (Clang/LLVM, Rust, CMake/Ninja/CTest, LLDB, clangd, rust-analyzer). \
 All line and column numbers are 1-based; returned file paths are absolute. \
-Workflow: build with rust_cargo (check/build/test/clippy) or cc_build (CMake project, or `files` for a few sources); \
-read `summary` first, then `diagnostics` (each may carry `label`, `notes` with help, and `fixes` = exact replacement edits you can apply). \
-Test with rust_cargo action=test or cc_test (structured `tests.failures`). Run binaries with run_program; on a crash use debug_run for a backtrace. \
+Workflow: build with rust_cargo (check/build/test/clippy/fmt_check/fmt) or cc_build (CMake project, or `files` for a few sources); \
+lint/format C/C++ with cc_lint_format (clang-tidy works without .clang-tidy using default checks and auto-finds build/compile_commands.json); \
+read `summary` first, then `diagnostics` (each may carry `label`, `notes` with help/diff, and `fixes` = exact replacement edits you can apply). \
+Test with rust_cargo action=test or cc_test (structured `tests.failures`). Run binaries with run_program (reports `missing_dlls` and ASan/UBSan summaries; pass `anvil_env: true` for sanitizer/non-standalone builds); on a crash use debug_run for a backtrace. \
 Navigate/refactor with lsp_hover, lsp_definition, lsp_references, lsp_symbols, lsp_rename and lsp_code_actions. \
 If a response has `indexing` or `complete: false`, the language server was still loading: call again. \
 Raw stdout/stderr are left out on success and when diagnostics/tests explain a failure (`output_omitted: true`); `truncated: true` means they were cut; pass verbose: true to see them. \

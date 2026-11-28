@@ -1,6 +1,7 @@
 //! Unified stdio MCP server for Anvil.
 
 pub mod diag;
+pub mod pe;
 pub mod protocol;
 pub mod toolchain;
 pub mod tools;

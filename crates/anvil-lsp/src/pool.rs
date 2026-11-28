@@ -28,6 +28,8 @@ const DEFAULT_RUST_DIAG_WAIT: Duration = Duration::from_millis(15_000);
 /// Longest wait for a cold server to finish loading before a position query.
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(15);
 const MAX_LISTED_EDITS: usize = 100;
+/// How long to wait for clangd's background index to start after opening a first file.
+const INDEX_START_GRACE: Duration = Duration::from_secs(3);
 
 /// Result of [`LspPool::rename`].
 #[derive(Debug, Clone, Serialize)]
@@ -231,7 +233,22 @@ impl LspPool {
     ) -> Result<Vec<SymbolItem>> {
         let (kind, root) = self.workspace_target(workspace, language_hint)?;
         let client = self.client_for(kind, &root)?;
+        // clangd loads compile_commands.json, and starts its background index, only
+        // when a file is opened: a cold server would answer every search with nothing.
+        let primed = kind == LanguageKind::Cpp
+            && client.open_document_count() == 0
+            && first_compile_db_source(&root).is_some_and(|f| client.sync_document(&f).is_ok());
         self.settle(&client, true);
+        let symbols = client.workspace_symbols(query, self.req_timeout)?;
+        if !primed || !symbols.is_empty() {
+            return Ok(symbols);
+        }
+        // Indexing begins a moment after the first didOpen: wait for it to start and finish.
+        let start = Instant::now();
+        while client.busy().is_none() && start.elapsed() < INDEX_START_GRACE {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        client.wait_ready(self.ready_wait.min(Duration::from_secs(20)));
         client.workspace_symbols(query, self.req_timeout)
     }
 
@@ -484,6 +501,22 @@ fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// First existing source file listed in the workspace's `compile_commands.json`
+/// (`file` resolved against the entry's `directory`).
+fn first_compile_db_source(root: &Path) -> Option<PathBuf> {
+    let db = find_compile_commands_dir(root)?.join("compile_commands.json");
+    let entries: Value = serde_json::from_str(&std::fs::read_to_string(db).ok()?).ok()?;
+    entries.as_array()?.iter().find_map(|e| {
+        let file = Path::new(e.get("file")?.as_str()?);
+        let path = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            Path::new(e.get("directory")?.as_str()?).join(file)
+        };
+        path.is_file().then_some(path)
+    })
+}
+
 fn find_on_path(tool: &str) -> Option<PathBuf> {
     let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
     let path_var = std::env::var_os("PATH")?;
@@ -494,4 +527,25 @@ fn find_on_path(tool: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_compile_db_source_resolves_relative_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("b.cpp"), "int b;").unwrap();
+        let db = serde_json::json!([
+            { "directory": root.join("build"), "file": "../src/missing.cpp", "command": "clang++" },
+            { "directory": root, "file": "src/b.cpp", "command": "clang++" },
+        ]);
+        std::fs::write(root.join("build").join("compile_commands.json"), db.to_string()).unwrap();
+        assert_eq!(first_compile_db_source(root), Some(root.join("src/b.cpp")));
+        assert_eq!(first_compile_db_source(&root.join("src")), None);
+    }
 }

@@ -111,17 +111,17 @@ Todos os números de linha e coluna são **1-based** (como em compiladores e edi
 | Tool | Descrição |
 | :--- | :--- |
 | `anvil_doctor` | Verifica toolchains, versões e agentes (resumo só com problemas; `verbose: true` para tudo) e, opcionalmente, compila/executa smoke-tests em C, C++ standalone, Rust, Rust `raw-dylib` e Rust `gnullvm` sob `PATH` limpo. |
-| `rust_cargo` | `check`, `build`, `test`, `clippy`, `fmt_check` ou `fmt`. Diagnósticos com `label` ("expected `String`, found `i32`"), `notes` (help/note) e `fixes` (substituição exata). Em `test`, resultado estruturado em `tests` (falhas com mensagem do panic, arquivo/linha e saída impressa). |
-| `cc_build` | CMake + Ninja (gera `compile_commands.json` para o `clangd`) ou `files: [...]` compilados direto com Clang. Builds novos recebem `-Wall -Wextra` e fix-its do Clang; C++ sai standalone por padrão (`-static`), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON` (`static_link: true\|false` força ou desliga). Erros de compilação, **de link** (`code: "linker"`) e do CMake viram diagnósticos. |
+| `rust_cargo` | `check`, `build`, `test`, `clippy`, `fmt_check` ou `fmt`. Diagnósticos com `label` ("expected `String`, found `i32`"), `notes` (help/note) e `fixes` (substituição exata); `fmt_check` devolve um diagnóstico por trecho fora do padrão com o diff em `notes`. Em `test`, resultado estruturado em `tests` (falhas com mensagem do panic, arquivo/linha e saída impressa). |
+| `cc_build` | CMake + Ninja (gera `compile_commands.json` para o `clangd`) ou `files: [...]` compilados direto com Clang. Builds novos recebem `-Wall -Wextra` e fix-its do Clang; C++ sai standalone por padrão (`-static`), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON` (`static_link: true\|false` força ou desliga), e avisa em `warnings` quando o `.exe` gerado não é standalone. Erros de compilação, **de link** (`code: "linker"`) e do CMake viram diagnósticos. |
 | `cc_test` | Compila o projeto CMake e roda o CTest (`--output-on-failure`), com falhas estruturadas em `tests`. |
-| `cc_lint_format` | Roda `clang-format` ou `clang-tidy` em modo `check` ou `fix`. |
-| `run_program` | Executa um binário com argumentos, `stdin` e timeout; crashes do Windows são decodificados em `crash` (access violation, stack overflow, DLL faltando...). |
+| `cc_lint_format` | Roda `clang-format` ou `clang-tidy` em modo `check` ou `fix`. Sem `.clang-tidy` no projeto, o clang-tidy usa checks padrão do Anvil (`clang-analyzer-*`, `bugprone-*`, `performance-*`, `portability-*`) e acha `build/compile_commands.json` sozinho. |
+| `run_program` | Executa um binário com argumentos, `stdin` e timeout; crashes do Windows são decodificados em `crash` (access violation, stack overflow...); DLL faltando vem com o nome em `missing_dlls` e a dica `anvil_env: true` quando ela está nos toolchains do Anvil. |
 | `debug_run` | Executa sob o LLDB em modo batch: para em `breakpoints` (`main.cpp:12` ou nome de função) ou no crash e devolve `stop_reason`, `backtrace` (função, arquivo, linha) e `variables`. |
 | `lsp_diagnostics` | Diagnósticos em tempo real via `rust-analyzer` ou `clangd`; `complete: false` avisa quando o servidor ainda estava analisando. |
 | `lsp_hover` | Tipo, assinatura e documentação em `(file, line, col)`. |
 | `lsp_definition` | Ir para definição em `(file, line, col)`. |
 | `lsp_references` | Listar referências do símbolo em `(file, line, col)`. |
-| `lsp_symbols` | Listar símbolos do arquivo (`file`) ou buscar no workspace (`query`). |
+| `lsp_symbols` | Listar símbolos do arquivo (`file`) ou buscar no workspace (`query`): resultados do projeto primeiro; os de fora (headers do sistema, dependências) só com `include_external: true` quando o projeto tem resultados. |
 | `lsp_rename` | Rename semântico em todos os arquivos (`apply: false` só mostra as edições). |
 | `lsp_code_actions` | Lista quick fixes e refatorações (assists do rust-analyzer, fix-its/tweaks do clangd) e aplica uma com `apply: <índice>` ou `title`. |
 | `skill_list` | Lista as 5 skills embutidas. |

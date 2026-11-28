@@ -68,22 +68,28 @@ Available: `anvil-toolkit`, `rust-systems`, `c-modern`, `cpp-modern`,
 Agents configured by `anvil agents setup` start `ANVIL_HOME\bin\anvil.exe mcp`
 (stdio). Call `tools/list` for exact schemas. The loop that works best:
 
-1. **Build**: `rust_cargo` (`check`/`build`/`clippy`) or `cc_build` (CMake
+1. **Build**: `rust_cargo` (`check`/`build`/`clippy`/`fmt_check`/`fmt`) or `cc_build` (CMake
    project in `workspace`, or `files: [...]` compiled directly).
 2. **Read `summary` first**, then `diagnostics`: each has absolute `file`,
    1-based `line`/`col`, `code`, `message`, and often `label` (rustc's
-   "expected X, found Y"), `notes` (help/notes) and `fixes` (exact replacement
-   text + range, end column exclusive) you can apply directly. Linker errors
-   (`code: "linker"`) and CMake errors (`code: "cmake"`) are diagnostics too.
+   "expected X, found Y"), `notes` (help/notes, or the diff on `fmt_check`) and
+   `fixes` (exact replacement text + range, end column exclusive) you can apply
+   directly. Linker errors (`code: "linker"`) and CMake errors (`code: "cmake"`)
+   are diagnostics too. For C/C++, `cc_lint_format` runs `clang-format` or
+   `clang-tidy` (even without `.clang-tidy`, using Anvil's default checks and
+   auto-detecting `build/compile_commands.json`).
 3. **Test**: `rust_cargo` `action: "test"` or `cc_test` (CTest). Failures are in
    `tests.failures` (name, message, file/line, printed `output`).
 4. **Run / debug**: `run_program` (args, stdin, timeout; a crash is decoded in
-   `crash`, e.g. access violation or missing DLL), then `debug_run` for an LLDB
-   `backtrace`, `stop_reason` and frame `variables` (optional `breakpoints`
-   like `main.cpp:12`).
+   `crash`, missing DLLs are named in `missing_dlls` with an `anvil_env: true`
+   hint when they live in Anvil's toolchain, and ASan/UBSan `SUMMARY:` lines
+   appear in `summary`), then `debug_run` for an LLDB `backtrace`, `stop_reason`
+   and frame `variables` (optional `breakpoints` like `main.cpp:12`).
 5. **Navigate / refactor**: `lsp_hover`, `lsp_definition`, `lsp_references`,
-   `lsp_symbols`, `lsp_rename` (writes all files; `apply: false` previews),
-   `lsp_code_actions` (list, then `apply: <index>`).
+   `lsp_symbols` (workspace search ranks project matches first and omits external
+   headers/dependencies unless `include_external: true`), `lsp_rename` (writes
+   all files; `apply: false` previews), `lsp_code_actions` (list, then
+   `apply: <index>`).
 
 Offline crates: the drive carries a Cargo cache with common crates and the
 locked dependencies of registered projects; without internet Cargo runs offline
@@ -100,7 +106,8 @@ MCP cancellation and send progress notifications when the client asks.
 `cc_build` produces standalone `.exe` files by default: C++ is linked with
 `-static` (single files, and fresh CMake build directories via
 `CMAKE_EXE_LINKER_FLAGS_INIT`), except with sanitizers or shared libraries.
-Pass `static_link: true|false` to force or disable it.
+Pass `static_link: true|false` to force or disable it; `cc_build` warns in
+`warnings` whenever a built `.exe` is not standalone (e.g. ASan or `libc++.dll`).
 
 ## Rules
 

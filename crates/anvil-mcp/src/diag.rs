@@ -844,6 +844,113 @@ pub fn describe_crash(code: i32) -> Option<String> {
     Some(format!("{what} (0x{status:08X})"))
 }
 
+/// `STATUS_DLL_NOT_FOUND` as a process exit code.
+pub const STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
+
+/// The `SUMMARY: AddressSanitizer: heap-buffer-overflow <file>:4:39 in main` line that
+/// ASan/UBSan/LSan print last, without the `SUMMARY: ` prefix.
+pub fn sanitizer_summary(stderr: &str) -> Option<String> {
+    stderr.lines().rev().find_map(|l| {
+        let rest = l.trim().strip_prefix("SUMMARY: ")?;
+        let (tool, _) = rest.split_once(": ")?;
+        // ASan prints `dir\sub/file.cpp`: make the path consistently native.
+        tool.ends_with("Sanitizer").then(|| clip(&native_path(rest), 300))
+    })
+}
+
+/// First line of `texts` that reports an error (`Error: no checks enabled.`,
+/// `error: ...`, `fatal ...`), for summaries of failures nothing else explains.
+pub fn first_error_line(texts: &[&str]) -> Option<String> {
+    texts.iter().flat_map(|t| t.lines()).find_map(|l| {
+        let t = l.trim();
+        let lower = t.to_ascii_lowercase();
+        let is_error = lower.starts_with("error")
+            || lower.starts_with("fatal")
+            || lower.contains(": error")
+            || lower.contains(": fatal");
+        (is_error && t.len() > 5).then(|| clip(t, 200))
+    })
+}
+
+/// Remove ANSI color escapes (`ESC[31m`).
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `\\?\C:\a` → `C:\a`, `\\?\UNC\srv\share` → `\\srv\share`.
+pub fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+}
+
+/// `Diff in <file>:16:` (rustfmt 1.8+) or `Diff in <file> at line 16:` (older).
+fn parse_rustfmt_header(line: &str) -> Option<(String, u32)> {
+    let rest = line.trim_end().strip_prefix("Diff in ")?.strip_suffix(':')?;
+    if let Some((file, l)) = rest.rsplit_once(" at line ") {
+        return Some((strip_verbatim(file), l.trim().parse().ok()?));
+    }
+    let (file, l) = rest.rsplit_once(':')?;
+    Some((strip_verbatim(file), l.trim().parse().ok()?))
+}
+
+/// Parse `cargo fmt --check` output: one diagnostic per unformatted hunk, with the
+/// diff in `notes`.
+pub fn parse_rustfmt_check(stdout: &str) -> Vec<CompilerDiagnostic> {
+    let text = strip_ansi(stdout);
+    let mut out: Vec<CompilerDiagnostic> = Vec::new();
+    let mut diff: Vec<&str> = Vec::new();
+    let flush = |out: &mut Vec<CompilerDiagnostic>, diff: &mut Vec<&str>| {
+        if let Some(d) = out.last_mut() {
+            if !diff.is_empty() {
+                let mut text = diff.join("\n");
+                if text.len() > MAX_FAILURE_MESSAGE {
+                    let mut end = MAX_FAILURE_MESSAGE;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                    text.push('…');
+                }
+                d.notes.push(format!("diff:\n{}", text.trim_end()));
+            }
+        }
+        diff.clear();
+    };
+    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if let Some((file, line_no)) = parse_rustfmt_header(line) {
+            flush(&mut out, &mut diff);
+            if out.len() >= MAX_DIAGNOSTICS {
+                break;
+            }
+            let mut d = CompilerDiagnostic::new("error", "code is not rustfmt-formatted (run rust_cargo action=fmt)");
+            d.file = Some(native_path(&file));
+            d.line = Some(line_no);
+            d.code = Some("rustfmt".into());
+            out.push(d);
+        } else if !out.is_empty() {
+            diff.push(line);
+        }
+    }
+    flush(&mut out, &mut diff);
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Frame {
     pub index: u32,
@@ -1220,7 +1327,43 @@ mod tests {
     #[test]
     fn describes_windows_crash_codes() {
         assert!(describe_crash(-1073741819).unwrap().contains("access violation"));
-        assert!(describe_crash(0xC000_0135u32 as i32).unwrap().contains("DLL"));
+        assert!(describe_crash(STATUS_DLL_NOT_FOUND).unwrap().contains("DLL"));
         assert_eq!(describe_crash(1), None);
+    }
+
+    #[test]
+    fn extracts_sanitizer_summaries_and_error_lines() {
+        let asan = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n    #0 main\nSUMMARY: AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main\nShadow bytes\n==1==ABORTING";
+        assert_eq!(
+            sanitizer_summary(asan).as_deref(),
+            Some("AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main")
+        );
+        assert_eq!(sanitizer_summary("SUMMARY: 3 tests passed"), None);
+
+        let help = "USAGE: clang-tidy [options] <source0>\n  --checks=<string> - error checks";
+        assert_eq!(
+            first_error_line(&["Error: no checks enabled.\n", help]).as_deref(),
+            Some("Error: no checks enabled.")
+        );
+        assert_eq!(first_error_line(&["Compiling x\nFinished"]), None);
+    }
+
+    #[test]
+    fn parses_rustfmt_check_diffs() {
+        let out = "Diff in \\\\?\\C:\\w\\src\\main.rs:16:\n mod tests {\n\u{1b}[31m-    fn a() { x(); }\n\u{1b}[0m\u{1b}[32m+    fn a() {\n\u{1b}[0m }\nDiff in C:\\w\\src\\lib.rs at line 3:\n-x\n+y\n";
+        let d = parse_rustfmt_check(out);
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            (d[0].file.as_deref(), d[0].line, d[0].level.as_str()),
+            (Some("C:\\w\\src\\main.rs"), Some(16), "error")
+        );
+        assert_eq!(d[0].code.as_deref(), Some("rustfmt"));
+        assert_eq!(
+            d[0].notes,
+            vec!["diff:\n mod tests {\n-    fn a() { x(); }\n+    fn a() {\n }".to_string()]
+        );
+        assert_eq!((d[1].file.as_deref(), d[1].line), (Some("C:\\w\\src\\lib.rs"), Some(3)));
+        assert!(parse_rustfmt_check("").is_empty());
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\s\a.rs"), r"\\srv\s\a.rs");
     }
 }

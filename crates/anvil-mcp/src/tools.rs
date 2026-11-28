@@ -15,6 +15,64 @@ use crate::toolchain::{
 };
 
 const MAX_REFS: usize = 100;
+/// Workspace symbol search results kept (ranked best first).
+const MAX_WORKSPACE_SYMBOLS: usize = 50;
+
+struct RankedSymbols {
+    symbols: Vec<anvil_lsp::SymbolItem>,
+    /// Matches outside the workspace that were left out.
+    external_omitted: usize,
+}
+
+/// Lower-case, backslash-separated, no `\\?\` prefix: for prefix comparisons on Windows.
+fn path_key(p: &Path) -> String {
+    let s = p.display().to_string().replace('/', "\\").to_ascii_lowercase();
+    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+}
+
+/// Order workspace symbol matches: symbols defined inside `workspace` first, then by
+/// how well the name matches (`exact` > prefix > substring > fuzzy). Matches outside
+/// the workspace (libc++ headers, dependencies) are dropped when the workspace has
+/// matches of its own, unless `include_external`.
+fn rank_workspace_symbols(
+    symbols: Vec<anvil_lsp::SymbolItem>,
+    query: &str,
+    workspace: &Path,
+    include_external: bool,
+) -> RankedSymbols {
+    let mut ws = path_key(workspace);
+    if !ws.ends_with('\\') {
+        ws.push('\\');
+    }
+    let q = query.to_lowercase();
+    let in_ws = |s: &anvil_lsp::SymbolItem| s.file.as_deref().is_some_and(|f| path_key(f).starts_with(&ws));
+    let name_rank = |s: &anvil_lsp::SymbolItem| {
+        let n = s.name.to_lowercase();
+        if q.is_empty() || n == q {
+            0
+        } else if n.starts_with(&q) {
+            1
+        } else if n.contains(&q) {
+            2
+        } else {
+            3
+        }
+    };
+    let mut keyed: Vec<(bool, u8, anvil_lsp::SymbolItem)> =
+        symbols.into_iter().map(|s| (!in_ws(&s), name_rank(&s), s)).collect();
+    keyed.sort_by_key(|(external, rank, _)| (*external, *rank));
+    let has_internal = keyed.iter().any(|(external, _, _)| !external);
+    let mut external_omitted = 0;
+    if has_internal && !include_external {
+        let before = keyed.len();
+        keyed.retain(|(external, _, _)| !external);
+        external_omitted = before - keyed.len();
+    }
+    RankedSymbols {
+        symbols: keyed.into_iter().map(|(_, _, s)| s).collect(),
+        external_omitted,
+    }
+}
 
 pub struct ToolCallOutcome {
     pub payload: Value,
@@ -114,7 +172,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "rust_cargo",
-                "description": "Run Cargo with the offline Anvil Rust toolchain. Returns `summary`, structured `diagnostics` (file, line, col, code, message, label, help/note `notes`, machine-applicable `fixes`) and, for action=test, structured `tests` (passed/failed/failures with panic message and location).",
+                "description": "Run Cargo with the offline Anvil Rust toolchain. Returns `summary`, structured `diagnostics` (file, line, col, code, message, label, help/note `notes`, machine-applicable `fixes`; `fmt_check` returns one diagnostic per unformatted hunk with its diff in `notes`) and, for action=test, structured `tests` (passed/failed/failures with panic message and location).",
                 "annotations": annotations("Cargo", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -137,7 +195,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_build",
-                "description": "Build C/C++: a CMake+Ninja project in `workspace` (writes compile_commands.json for clangd), or source `files` compiled directly with Clang (writes `<first-file-stem>.exe` alongside the source file unless `output` is set). Fresh builds get -Wall -Wextra and Clang fix-its; C++ executables default to `-static` (standalone .exe) unless sanitizers or shared libraries are used. Returns `summary`, structured `diagnostics` (compiler, linker and CMake errors, with notes and `fixes`) and `output`.",
+                "description": "Build C/C++: a CMake+Ninja project in `workspace` (writes compile_commands.json for clangd), or source `files` compiled directly with Clang (writes `<first-file-stem>.exe` alongside the source file unless `output` is set). Fresh builds get -Wall -Wextra and Clang fix-its; C++ executables default to `-static` (standalone .exe) unless sanitizers or shared libraries are used (warns in `warnings` if a built .exe is not standalone). Returns `summary`, structured `diagnostics` (compiler, linker and CMake errors, with notes and `fixes`) and `output`.",
                 "annotations": annotations("Build C/C++", false, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -177,7 +235,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_lint_format",
-                "description": "Run clang-format or clang-tidy on C/C++ files in check or fix mode (fix rewrites the files).",
+                "description": "Run clang-format or clang-tidy on C/C++ files in check or fix mode (fix rewrites the files). Without a `.clang-tidy` file, clang-tidy uses Anvil's default checks (clang-analyzer, bugprone, performance, portability) and auto-detects `build/compile_commands.json`.",
                 "annotations": annotations("clang-format / clang-tidy", false, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -186,7 +244,7 @@ impl ToolRegistry {
                         "mode": { "type": "string", "enum": ["check", "fix"], "description": "Check only or apply fixes in place (default 'check')." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Source files to check or format." },
                         "workspace": { "type": "string", "description": "Working directory (defaults to server workspace)." },
-                        "build_dir": { "type": "string", "description": "Build directory with compile_commands.json (for clang-tidy -p)." },
+                        "build_dir": { "type": "string", "description": "Build directory with compile_commands.json (for clang-tidy -p; auto-detected when omitted)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
                     "required": ["tool", "files"]
@@ -194,7 +252,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "run_program",
-                "description": "Run a built executable (e.g. build\\app.exe or target\\debug\\app.exe) with arguments and optional stdin, under a timeout. Returns exit_code, stdout, stderr and, if it crashed, a decoded Windows `crash` reason (access violation, stack overflow, missing DLL...).",
+                "description": "Run a built executable (e.g. build\\app.exe or target\\debug\\app.exe) with arguments and optional stdin, under a timeout. Returns exit_code, stdout, stderr, ASan/UBSan `SUMMARY:` in `summary`, and decoded Windows `crash` reasons (including `missing_dlls` and an `anvil_env: true` hint when the DLL is in Anvil's toolchain).",
                 "annotations": annotations("Run program", false, true, false),
                 "inputSchema": {
                     "type": "object",
@@ -266,7 +324,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_symbols",
-                "description": "List symbols in a file (when `file` is given) or search symbols across the workspace (when `query` is given).",
+                "description": "List symbols in a file (when `file` is given) or search symbols across the workspace (when `query` is given; project matches are ranked first and external headers/dependencies are omitted unless `include_external: true`).",
                 "annotations": annotations("LSP symbols", true, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -274,7 +332,8 @@ impl ToolRegistry {
                         "file": { "type": "string", "description": "File path to list document symbols." },
                         "query": { "type": "string", "description": "Search string for workspace-wide symbol lookup." },
                         "workspace": { "type": "string", "description": "Workspace directory for workspace symbol search." },
-                        "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Optional language hint for workspace search." }
+                        "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Optional language hint for workspace search." },
+                        "include_external": { "type": "boolean", "description": "Workspace search: also list matches outside the workspace (system/library headers, dependencies) when the workspace has matches of its own (default false). Results are ranked: workspace first, exact names first." }
                     }
                 }
             }),
@@ -641,12 +700,15 @@ impl ToolRegistry {
         let query = args.get("query").and_then(Value::as_str).unwrap_or("");
         let ws = self.resolve_workspace(args);
         let hint = str_arg(args, "language").and_then(LanguageKind::parse_hint);
+        let include_external = bool_arg(args, "include_external").unwrap_or(false);
         match self.lsp.workspace_symbols(query, Some(&ws), hint) {
-            Ok(mut symbols) => {
-                let total = symbols.len();
-                let truncated = total > MAX_REFS;
-                symbols.truncate(MAX_REFS);
-                let payload = json!({
+            Ok(symbols) => {
+                let ranked = rank_workspace_symbols(symbols, query, &ws, include_external);
+                let total = ranked.symbols.len();
+                let mut symbols = ranked.symbols;
+                let truncated = total > MAX_WORKSPACE_SYMBOLS;
+                symbols.truncate(MAX_WORKSPACE_SYMBOLS);
+                let mut payload = json!({
                     "ok": true,
                     "scope": "workspace",
                     "query": query,
@@ -654,6 +716,13 @@ impl ToolRegistry {
                     "truncated": truncated,
                     "symbols": symbols
                 });
+                if ranked.external_omitted > 0 {
+                    payload["external_omitted"] = json!(ranked.external_omitted);
+                    payload["note"] = json!(format!(
+                        "{} match(es) outside the workspace (system/library headers, dependencies) left out; pass include_external: true to list them",
+                        ranked.external_omitted
+                    ));
+                }
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy_workspace(Some(&ws), hint), total == 0))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
@@ -859,4 +928,46 @@ fn string_vec(args: &Value, key: &str) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_lsp::SymbolItem;
+
+    fn sym(name: &str, file: &str) -> SymbolItem {
+        SymbolItem {
+            name: name.into(),
+            kind: "function".into(),
+            detail: None,
+            container: None,
+            file: Some(PathBuf::from(file)),
+            line: 1,
+            col: 1,
+        }
+    }
+
+    #[test]
+    fn workspace_symbols_rank_project_matches_first() {
+        let ws = Path::new("C:/Work/Proj");
+        let symbols = vec![
+            sym("multimap", r"D:\anvil\llvm\include\c++\v1\map"),
+            sym("multiply_all", r"c:\work\proj\src\b.cpp"),
+            sym("mul", r"C:\Work\Proj\src\a.cpp"),
+            sym("mul", r"C:\Work\Project2\x.cpp"),
+        ];
+        let r = rank_workspace_symbols(symbols.clone(), "mul", ws, false);
+        let names: Vec<&str> = r.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["mul", "multiply_all"], "sibling dir `Project2` is external");
+        assert_eq!(r.external_omitted, 2);
+
+        let all = rank_workspace_symbols(symbols.clone(), "mul", ws, true);
+        assert_eq!(all.symbols.len(), 4);
+        assert_eq!(all.symbols[2].name, "mul", "exact external match before fuzzy ones");
+        assert_eq!(all.external_omitted, 0);
+
+        // No project matches: library matches are kept (e.g. looking up `std::vector`).
+        let libs = rank_workspace_symbols(symbols[..1].to_vec(), "mul", ws, false);
+        assert_eq!((libs.symbols.len(), libs.external_omitted), (1, 0));
+    }
 }
