@@ -411,6 +411,18 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
                     }
                 }
             }),
+            json!({
+                "jsonrpc":"2.0",
+                "id":5,
+                "method":"tools/call",
+                "params":{
+                    "name":"cc_build",
+                    "arguments":{
+                        "file": src_file.display().to_string(),
+                        "extra_args": ["-o", "custom.exe"]
+                    }
+                }
+            }),
         ],
     );
 
@@ -480,6 +492,19 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
     assert_eq!(cmd3.iter().filter(|&&a| a == "-Wextra").count(), 1, "{cmd3:?}");
     assert_eq!(cmd3.iter().filter(|&&a| a == "-std=c17").count(), 1, "{cmd3:?}");
     assert!(!cmd3.contains(&"-static"), "C file should not force -static by default");
+
+    // Call 4: extra_args = ["-o", "custom.exe"] -> no duplicate `-o` injected.
+    let (p4, err4) = parse_tool_payload(&responses[4]);
+    assert!(!err4, "{p4}");
+    let cmd4: Vec<&str> = p4["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(cmd4.iter().filter(|&&a| a == "-o").count(), 1, "{cmd4:?}");
+    let o_pos4 = cmd4.iter().position(|&a| a == "-o").unwrap();
+    assert_eq!(cmd4[o_pos4 + 1], "custom.exe", "{cmd4:?}");
 }
 
 #[test]

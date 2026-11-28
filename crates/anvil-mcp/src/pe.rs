@@ -47,7 +47,16 @@ pub fn imported_dlls(image: &[u8]) -> Option<Vec<String>> {
             let virtual_addr = u32_at(image, s + 12)?;
             let raw_size = u32_at(image, s + 16)?;
             let raw_ptr = u32_at(image, s + 20)?;
-            Some((virtual_addr, virtual_size.max(raw_size), raw_ptr))
+            if raw_ptr == 0 || raw_size == 0 {
+                return None;
+            }
+            // Only file-backed bytes can hold initialized import tables / DLL names.
+            let mapped_size = if virtual_size == 0 {
+                raw_size
+            } else {
+                raw_size.min(virtual_size)
+            };
+            Some((virtual_addr, mapped_size, raw_ptr))
         })
         .collect();
     let to_offset = |rva: u32| -> Option<usize> {

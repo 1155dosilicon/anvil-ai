@@ -172,8 +172,9 @@ pub fn apply_text_edits(text: &str, edits: &[RawEdit]) -> Result<String> {
             (a.min(b), a.max(b), e.new_text.as_str())
         })
         .collect();
-    // Stable sort keeps the server's order for insertions at the same position.
-    spans.sort_by_key(|s| s.0);
+    // Order zero-length insertions before non-empty replacements at the same start
+    // position, while keeping the server's order among equal-span insertions.
+    spans.sort_by_key(|s| (s.0, s.1));
     for w in spans.windows(2) {
         if w[0].1 > w[1].0 {
             return Err(LspError::Edit("overlapping text edits in workspace edit".into()));
@@ -327,6 +328,9 @@ mod tests {
         // Insertion and past-the-end clamping.
         let out = apply_text_edits("ab\ncd", &[e(0, 0, 0, 0, "// x\n"), e(1, 1, 1, 99, "")]).unwrap();
         assert_eq!(out, "// x\nab\nc");
+        // Insertion at the start of a replacement works regardless of edit order.
+        let out = apply_text_edits("abc", &[e(0, 0, 0, 3, "rep"), e(0, 0, 0, 0, "pre")]).unwrap();
+        assert_eq!(out, "prerep");
         assert!(apply_text_edits("abc", &[e(0, 0, 0, 2, "x"), e(0, 1, 0, 3, "y")]).is_err());
     }
 

@@ -749,15 +749,18 @@ fn compile_cc_files(
         .collect();
 
     let compile_only = req.extra_args.iter().any(|a| matches!(a.as_str(), "-c" | "-S" | "-E"));
+    let extra_out = extra_args_output(&req.extra_args);
     let source_dir = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(&req.workspace);
-    let out_path = match &req.output {
-        Some(p) if p.is_absolute() => Some(p.clone()),
-        Some(p) => Some(req.workspace.join(p)),
-        None if compile_only => None,
-        None => {
+    let out_path = match (&req.output, &extra_out) {
+        (Some(p), _) if p.is_absolute() => Some(p.clone()),
+        (Some(p), _) => Some(req.workspace.join(p)),
+        (None, Some(p)) if p.is_absolute() => Some(p.clone()),
+        (None, Some(p)) => Some(req.workspace.join(p)),
+        (None, None) if compile_only => None,
+        (None, None) => {
             let stem = first
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -786,9 +789,11 @@ fn compile_cc_files(
         StaticLinkDecision::Skip => {}
     }
     args.extend(abs_files.iter().map(|f| f.display().to_string()));
-    if let Some(out) = &out_path {
-        args.push("-o".into());
-        args.push(out.display().to_string());
+    if req.output.is_some() || extra_out.is_none() {
+        if let Some(out) = &out_path {
+            args.push("-o".into());
+            args.push(out.display().to_string());
+        }
     }
     args.extend(req.extra_args.iter().cloned());
 
@@ -819,6 +824,24 @@ fn compile_cc_files(
     parts.diagnostics = diagnostics;
     parts.output = output;
     Ok(finish_report(ctx, parts))
+}
+
+/// Extract the last `-o <path>` / `-o<path>` passed via `extra_args`.
+fn extra_args_output(extra_args: &[String]) -> Option<PathBuf> {
+    let mut out = None;
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-o" {
+            if let Some(val) = iter.next().filter(|v| !v.is_empty()) {
+                out = Some(PathBuf::from(val));
+            }
+        } else if let Some(val) = arg.strip_prefix("-o") {
+            if !val.is_empty() {
+                out = Some(PathBuf::from(val));
+            }
+        }
+    }
+    out
 }
 
 const STATIC_SKIPPED_SANITIZERS: &str = "static_link=true skipped because sanitizers require the dynamic runtime DLLs";
@@ -1476,16 +1499,18 @@ fn has_clang_tidy_config(files: &[PathBuf]) -> bool {
         .any(|f| f.ancestors().skip(1).any(|d| d.join(".clang-tidy").is_file()))
 }
 
-/// `<ancestor>/build` holding `compile_commands.json` for `file` (clang-tidy only looks
+/// `<ancestor>/<build>` holding `compile_commands.json` for `file` (clang-tidy only looks
 /// in the file's own parent directories; `None` also when it will find one there).
 fn find_build_dir(file: &Path) -> Option<PathBuf> {
     for dir in file.ancestors().skip(1) {
         if dir.join("compile_commands.json").is_file() {
             return None;
         }
-        let build = dir.join("build");
-        if build.join("compile_commands.json").is_file() {
-            return Some(build);
+        for rel in ["build", "out/build", "cmake-build-debug"] {
+            let build = dir.join(rel);
+            if build.join("compile_commands.json").is_file() {
+                return Some(build);
+            }
         }
     }
     None
@@ -1792,13 +1817,34 @@ mod tests {
         let build = tmp.path().join("proj").join("build");
         std::fs::create_dir_all(&build).unwrap();
         std::fs::write(build.join("compile_commands.json"), "[]").unwrap();
-        assert_eq!(find_build_dir(&file), Some(build));
+        assert_eq!(find_build_dir(&file), Some(build.clone()));
+        // Also detects `out/build` and `cmake-build-debug` when `build/` is absent.
+        std::fs::remove_dir_all(&build).unwrap();
+        let out_build = tmp.path().join("proj").join("out").join("build");
+        std::fs::create_dir_all(&out_build).unwrap();
+        std::fs::write(out_build.join("compile_commands.json"), "[]").unwrap();
+        assert_eq!(find_build_dir(&file), Some(out_build));
         // A database next to the sources is found by clang-tidy itself.
         std::fs::write(src.join("compile_commands.json"), "[]").unwrap();
         assert_eq!(find_build_dir(&file), None);
 
         std::fs::write(tmp.path().join("proj").join(".clang-tidy"), "Checks: '-*,bugprone-*'").unwrap();
         assert!(has_clang_tidy_config(&[file]));
+    }
+
+    #[test]
+    fn extra_args_output_parses_separate_and_joined_o_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(extra_args_output(&s(&["-O2", "-Wall"])), None);
+        assert_eq!(extra_args_output(&s(&["-o", "a.exe"])), Some(PathBuf::from("a.exe")));
+        assert_eq!(
+            extra_args_output(&s(&["-ocustom.exe"])),
+            Some(PathBuf::from("custom.exe"))
+        );
+        assert_eq!(
+            extra_args_output(&s(&["-o", "first.exe", "-o", "second.exe"])),
+            Some(PathBuf::from("second.exe"))
+        );
     }
 
     #[test]
