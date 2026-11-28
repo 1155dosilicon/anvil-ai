@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+MCP pensado para agentes: respostas que dizem o que corrigir, ciclo completo (build → teste → execução → depuração) e nada de "0 erros" falso.
+
+- **Diagnósticos completos.** Rust: `label` do span principal, `notes` (help/note) e `fixes` com a substituição exata sugerida pelo rustc. C/C++: notas, fix-its do Clang (`-fdiagnostics-parseable-fixits`) como `fixes`, flag do warning em `code` (`-Wunused-variable`), erros do **linker** (`ld.lld: undefined symbol`), do driver e do **CMake** como diagnósticos. Caminhos sempre absolutos no formato do Windows.
+- **`summary` em toda resposta de build/teste**, `error_count`/`warning_count`, e saída bruta omitida quando os diagnósticos já explicam (`verbose: true` mostra tudo). JSON compacto (antes era pretty-print). `anvil_doctor` resumido (~600 bytes em vez de ~15 KB; `verbose: true` para o relatório completo).
+- **Testes estruturados.** `rust_cargo test` devolve `tests` (passed/failed/ignored e falhas com mensagem do panic, arquivo, linha e saída impressa). Nova tool **`cc_test`** (compila + CTest).
+- **Novas tools `run_program`** (args, stdin, timeout, crash do Windows decodificado) **e `debug_run`** (LLDB batch: breakpoints, `stop_reason`, backtrace parseado, variáveis).
+- **`cc_build`**: `files: [...]` compila e linka vários arquivos sem CMake; o diretório de trabalho padrão passa a ser o do arquivo; `-g` por padrão; builds CMake novos recebem `-Wall -Wextra` (via `CMAKE_<LANG>_FLAGS_INIT`, sem sobrescrever flags já em cache ou passadas pelo usuário); `output` aponta o `.exe` gerado.
+- **LSP sem falso negativo.** O rust-analyzer agora informa prontidão (`experimental/serverStatus`); hover/definition/references esperam o servidor carregar (até 15 s) e as respostas marcam `indexing` enquanto isso. `lsp_diagnostics` devolve `complete: false` quando a espera acabou antes da análise; a espera padrão de C/C++ subiu para 8 s (retorna assim que o clangd publica). Diagnósticos trazem `related` e os títulos das correções do clangd em `fixes`.
+- **Novas tools `lsp_rename`** (rename semântico em todos os arquivos, com prévia) **e `lsp_code_actions`** (lista e aplica quick fixes/assists, incluindo `codeAction/resolve`, `workspace/executeCommand` e `workspace/applyEdit`). Edições aplicadas em coordenadas UTF-16 corretas.
+- **Protocolo MCP**: `annotations` em todas as tools, cancelamento (`notifications/cancelled` mata a árvore de processos), progresso (`notifications/progress`), skills expostas como `prompts` e `resources`, e `instructions` com o fluxo recomendado.
+- **Toolchains atualizados:** Rust 1.85.1 → **1.100.1**, llvm-mingw 20250305 (LLVM 20.1) → **20261117 (LLVM 23.1.6)**, CMake 3.31.6 → **4.5.0**, Ninja 1.12.1 → **1.13.2**. Projetos que exigem Rust ≥ 1.87/1.89 (eframe 0.37, `rust-version = "1.89"`) passam a compilar. Atenção em C++: a libc++ 22+ não inclui mais headers transitivamente (inclua `<vector>`, `<string>`... explicitamente; paliativo: `-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23`).
+- **Crates offline (novo bundle `crates`):** cache do Cargo pré-populado com ~60 crates populares e as versões exatas do `Cargo.lock` dos projetos registrados (`anvil bundle sync --crates-project <dir>`, lista salva em `crates-projects.json` no pendrive). Gerado com o próprio Cargo do pendrive; o `install` mescla no `ANVIL_HOME\cargo-home` sem sobrescrever o que já existe.
+- **Modo offline automático:** sem acesso a crates.io (sondagem DNS+TCP com cache de 60 s), o shim `cargo` e o MCP `rust_cargo` rodam com `CARGO_NET_OFFLINE=true`; o `rust_cargo` também repete offline quando o download falha por erro de rede. `ANVIL_OFFLINE=1/0` força ou desliga; `--offline`/`CARGO_NET_OFFLINE` explícitos sempre vencem.
+- **CMake 4 e projetos antigos:** `CMAKE_POLICY_VERSION_MINIMUM=3.5` por padrão (se não definido), para `cmake_minimum_required(VERSION <3.5)` continuar configurando.
+- **Correção: crates com `raw-dylib` não compilavam** (`windows-sys` >= 0.60, puxado por boa parte do ecossistema): `error: Error calling dlltool 'dlltool.exe': program not found`. O shim do `rustc` agora passa `-C dlltool=ANVIL_HOME\bin\dlltool.exe`, um shim novo que roda o `dlltool` do binutils do `rust-mingw` com o assembler do llvm-mingw (`-S`, `-f -c`). O `llvm-dlltool` **não** serve: suas import libraries fazem o GNU ld montar uma tabela de imports quebrada quando dois crates importam o mesmo DLL (ex.: `tokio` → `parking_lot_core` + `windows-sys`), e o programa crasha antes do `main` (violação de DEP na inicialização da std). `doctor --smoke-test` ganhou o caso `rust-raw-dylib`.
+
 ## 0.2.1
 
 Documentação e textos de ajuda alinhados com a 0.2.0.

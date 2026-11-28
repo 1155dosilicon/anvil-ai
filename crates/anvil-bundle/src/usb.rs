@@ -11,8 +11,9 @@ use anvil_core::{pack_dir_tar_zst, BundleSpec, Manifest, Platform, ANVIL_VERSION
 use anvil_env::MANAGED_TOOLS;
 use serde::Serialize;
 
+use crate::crates::{sync_crates, CratesProjects, CratesSyncOptions, CratesSyncReport};
 use crate::error::{BundleError, Result};
-use crate::recipe::{BundleRecipe, RecipeBook, UpstreamArtifact};
+use crate::recipe::{BundleRecipe, CratesRecipe, RecipeBook, UpstreamArtifact};
 use crate::repack::stream_repack_to_tar_zst;
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> BundleError + '_ {
@@ -383,6 +384,8 @@ pub struct SyncOptions {
     pub cache_dir: PathBuf,
     pub level: i32,
     pub dry_run: bool,
+    /// Projects whose `Cargo.lock` goes into the crates bundle (persisted on the drive).
+    pub crates_projects: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -405,13 +408,39 @@ pub struct SyncReport {
     pub dry_run: bool,
     pub usb_dir: PathBuf,
     pub items: Vec<SyncPlanItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crates: Option<CratesSyncReport>,
+}
+
+fn crates_selected(book: &RecipeBook, opts: &SyncOptions) -> Option<CratesRecipe> {
+    let recipe = book.crates.clone()?;
+    let platform_ok = opts.targets.is_empty() || opts.targets.contains(&recipe.platform);
+    let id_ok = opts.only.is_empty() || opts.only.iter().any(|id| id == &recipe.id);
+    (platform_ok && id_ok).then_some(recipe)
 }
 
 /// Download upstream toolchains via `curl`, unpack and normalize into a clean staging directory,
 /// and pack them into `.tar.zst` bundles on `opts.usb_dir`.
 pub fn sync_usb(book: &RecipeBook, opts: &SyncOptions) -> Result<SyncReport> {
     let selected = book.select(&opts.targets, &opts.only);
+    let crates_recipe = crates_selected(book, opts);
     if opts.dry_run {
+        let mut projects = CratesProjects::load(&opts.usb_dir);
+        projects.add(&opts.crates_projects);
+        let crates_item = crates_recipe.as_ref().map(|r| SyncPlanItem {
+            id: r.id.clone(),
+            platform: r.platform,
+            version: format!(
+                "{} crates + {} project lockfiles",
+                r.crates.len(),
+                projects.projects.len()
+            ),
+            archive_name: r.archive_name.clone(),
+            urls: vec!["https://index.crates.io (cargo fetch)".into()],
+            status: "planned".into(),
+            sha256: None,
+            size_bytes: None,
+        });
         let items = selected
             .into_iter()
             .map(|r| SyncPlanItem {
@@ -424,12 +453,14 @@ pub fn sync_usb(book: &RecipeBook, opts: &SyncOptions) -> Result<SyncReport> {
                 sha256: None,
                 size_bytes: None,
             })
+            .chain(crates_item)
             .collect();
         return Ok(SyncReport {
             ok: true,
             dry_run: true,
             usb_dir: opts.usb_dir.clone(),
             items,
+            crates: None,
         });
     }
 
@@ -451,11 +482,36 @@ pub fn sync_usb(book: &RecipeBook, opts: &SyncOptions) -> Result<SyncReport> {
         });
     }
 
+    let mut crates = None;
+    if let Some(recipe) = crates_recipe {
+        let report = sync_crates(
+            &recipe,
+            &CratesSyncOptions {
+                usb_dir: opts.usb_dir.clone(),
+                cache_dir: opts.cache_dir.clone(),
+                level: opts.level,
+                add_projects: opts.crates_projects.clone(),
+            },
+        )?;
+        items.push(SyncPlanItem {
+            id: recipe.id.clone(),
+            platform: recipe.platform,
+            version: report.pack.version.clone(),
+            archive_name: recipe.archive_name.clone(),
+            urls: vec!["https://index.crates.io (cargo fetch)".into()],
+            status: "synced".into(),
+            sha256: Some(report.pack.sha256.clone()),
+            size_bytes: Some(report.pack.size_bytes),
+        });
+        crates = Some(report);
+    }
+
     Ok(SyncReport {
         ok: true,
         dry_run: false,
         usb_dir: opts.usb_dir.clone(),
         items,
+        crates,
     })
 }
 
@@ -704,11 +760,35 @@ mod tests {
                 cache_dir: tmp.path().join("cache"),
                 level: 10,
                 dry_run: true,
+                crates_projects: vec![],
             },
         )
         .unwrap();
         assert!(report.ok && report.dry_run);
         assert_eq!(report.items.len(), 1);
         assert!(report.items.iter().all(|i| i.id == "rust" && i.status == "planned"));
+
+        // The full plan includes the crates bundle last (it needs the rust bundle's cargo).
+        let all = sync_usb(
+            &book,
+            &SyncOptions {
+                usb_dir: tmp.path().join("usb"),
+                targets: vec![],
+                only: vec![],
+                cache_dir: tmp.path().join("cache"),
+                level: 10,
+                dry_run: true,
+                crates_projects: vec![PathBuf::from(r"D:\proj")],
+            },
+        )
+        .unwrap();
+        let ids: Vec<&str> = all.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["llvm", "rust", "build-tools", "crates"]);
+        assert!(
+            all.items[3].version.contains("1 project lockfiles"),
+            "{:?}",
+            all.items[3]
+        );
+        assert!(!tmp.path().join("usb").exists(), "dry run writes nothing");
     }
 }

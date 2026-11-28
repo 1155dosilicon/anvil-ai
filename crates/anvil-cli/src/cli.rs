@@ -137,7 +137,7 @@ pub struct DoctorArgs {
     /// Install directory to check.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// Also compile hello-world programs in C, C++ (-static), Rust and Rust gnullvm and run them with a clean system PATH.
+    /// Also compile hello-world programs in C, C++ (-static), Rust, Rust raw-dylib and Rust gnullvm and run them with a clean system PATH.
     #[arg(long)]
     pub smoke_test: bool,
     /// Machine-readable output: stdout contains only a JSON document.
@@ -409,6 +409,10 @@ pub struct BundleSyncArgs {
     /// Show the download/pack plan without downloading or modifying the USB drive.
     #[arg(long)]
     pub dry_run: bool,
+    /// Rust project (directory with Cargo.toml + Cargo.lock) whose exact dependency
+    /// versions go into the offline crates bundle; remembered on the drive (repeatable).
+    #[arg(long = "crates-project", value_name = "DIR")]
+    pub crates_projects: Vec<PathBuf>,
     /// Machine-readable output: stdout contains only a JSON document.
     #[arg(long)]
     pub json: bool,

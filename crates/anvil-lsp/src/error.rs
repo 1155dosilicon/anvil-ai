@@ -34,4 +34,10 @@ pub enum LspError {
 
     #[error("invalid file path or URI: {0}")]
     InvalidPath(String),
+
+    #[error("cannot apply edit: {0}")]
+    Edit(String),
+
+    #[error("{0}")]
+    Invalid(String),
 }

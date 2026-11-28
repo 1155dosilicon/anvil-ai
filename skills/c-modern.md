@@ -9,7 +9,7 @@ description: Write, build and debug modern C11/C17/C23 on Windows x86_64 with Cl
 ```powershell
 clang -std=c17 -Wall -Wextra -Wpedantic -Werror -g -O0 main.c -o main.exe
 clang -std=c17 -O2 -DNDEBUG main.c -o main.exe            # release
-clang -std=c23 -Wall -Wextra -Wpedantic main.c -o main.exe # C23 (Clang 20)
+clang -std=c23 -Wall -Wextra -Wpedantic main.c -o main.exe # C23 (Clang 23)
 ```
 
 Plain C binaries compiled with Anvil (`llvm-mingw` UCRT) link against the

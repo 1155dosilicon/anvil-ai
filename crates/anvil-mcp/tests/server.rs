@@ -1,6 +1,8 @@
 //! Integration tests for `anvil-mcp` stdio JSON-RPC server.
 
 use std::io::Cursor;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anvil_core::{EnvMode, InstallLayout};
 use anvil_mcp::{serve_stdio, ToolRegistry};
@@ -62,8 +64,26 @@ fn handshake_tools_list_skills_doctor_and_errors() {
     assert_eq!(responses[1]["id"], 2);
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
-    assert!(tools.iter().any(|t| t["name"] == "lsp_diagnostics"));
+    assert_eq!(tools.len(), 16);
+    for name in [
+        "lsp_diagnostics",
+        "cc_test",
+        "run_program",
+        "debug_run",
+        "lsp_rename",
+        "lsp_code_actions",
+    ] {
+        assert!(tools.iter().any(|t| t["name"] == name), "missing tool {name}");
+    }
+    // Every tool carries MCP annotations so clients can tell read-only tools apart.
+    assert!(
+        tools.iter().all(|t| t["annotations"]["readOnlyHint"].is_boolean()),
+        "{tools:?}"
+    );
+    assert_eq!(
+        tools.iter().find(|t| t["name"] == "lsp_hover").unwrap()["annotations"]["readOnlyHint"],
+        true
+    );
     assert!(tools.iter().any(|t| t["name"] == "rust_cargo"));
     assert!(tools.iter().any(|t| t["name"] == "cc_build"));
 
@@ -78,7 +98,10 @@ fn handshake_tools_list_skills_doctor_and_errors() {
 
     let (doctor, err) = parse_tool_payload(&responses[5]);
     assert!(!err);
-    assert_eq!(doctor["state"]["status"], "missing");
+    // Compact by default: state status, tool problems only.
+    assert_eq!(doctor["state"], "missing", "{doctor}");
+    assert!(doctor["tools"]["problems"].is_array(), "{doctor}");
+    assert!(doctor.get("hint").is_some());
 
     assert_eq!(responses[6]["error"]["code"], -32601);
 
@@ -141,14 +164,13 @@ fn rust_cargo_tool_returns_structured_diagnostics_on_real_crate() {
         }),
         "expected structured unused_variables warning from `cargo test`: {payload}"
     );
-    let stdout = payload["stdout"].as_str().unwrap();
+    // Test results are structured; raw harness output is dropped on success.
+    assert_eq!(payload["tests"]["passed"], 1, "{payload}");
+    assert_eq!(payload["tests"]["failed"], 0, "{payload}");
+    assert!(payload.get("stdout").is_none(), "{payload}");
     assert!(
-        stdout.contains("test result: ok."),
-        "missing test harness output: {stdout}"
-    );
-    assert!(
-        !stdout.contains("\"reason\":\"compiler-message\""),
-        "raw cargo JSON leaked into stdout: {stdout}"
+        payload["summary"].as_str().unwrap().contains("all 1 tests passed"),
+        "{payload}"
     );
 
     // 2. Introduce compile error -> `rust_cargo` returns structured diagnostics for both `check` and `test`!
@@ -178,7 +200,68 @@ fn rust_cargo_tool_returns_structured_diagnostics_on_real_crate() {
         );
         assert_eq!(diags[0]["code"], "E0425");
         assert_eq!(diags[0]["line"], 1);
+        // Absolute, Windows-native paths.
+        let f = diags[0]["file"].as_str().unwrap();
+        assert!(Path::new(f).is_absolute() && !f.contains('/'), "{f}");
+        assert!(
+            payload["summary"].as_str().unwrap().contains("E0425")
+                || payload["summary"].as_str().unwrap().contains("cannot find value"),
+            "{payload}"
+        );
     }
+
+    // 3. Rich rustc diagnostics: primary label, help note and machine-applicable fix.
+    std::fs::write(
+        proj.join("src").join("lib.rs"),
+        "pub fn s() -> String { let x: i32 = 1; let y: String = x; y }\n#[test] fn fails() { assert_eq!(1 + 1, 3); }\n",
+    )
+    .unwrap();
+    let res = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"check"}}}),
+        ],
+    );
+    let (payload, _) = parse_tool_payload(&res[0]);
+    let d = &payload["diagnostics"][0];
+    assert_eq!(d["code"], "E0308", "{payload}");
+    assert!(
+        d["label"].as_str().unwrap().contains("expected `String`, found `i32`"),
+        "{payload}"
+    );
+    assert!(d["notes"].as_array().is_some_and(|n| !n.is_empty()), "{payload}");
+    assert!(
+        d["fixes"][0]["replacement"].as_str().unwrap().contains("to_string"),
+        "{payload}"
+    );
+
+    // 4. Failing test -> structured failure with message and location.
+    std::fs::write(
+        proj.join("src").join("lib.rs"),
+        "pub fn two() -> i32 { 2 }\n#[test] fn fails() { assert_eq!(two(), 3); }\n",
+    )
+    .unwrap();
+    let res = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"test"}}}),
+        ],
+    );
+    let (payload, is_error) = parse_tool_payload(&res[0]);
+    assert!(is_error);
+    let f = &payload["tests"]["failures"][0];
+    assert_eq!(payload["tests"]["failed"], 1, "{payload}");
+    assert_eq!(f["name"], "fails", "{payload}");
+    assert_eq!(f["line"], 2, "{payload}");
+    assert!(f["file"].as_str().unwrap().ends_with("lib.rs"), "{payload}");
+    assert!(f["message"].as_str().unwrap().contains("right: 3"), "{payload}");
+    assert!(
+        payload["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("cargo test: 1 of 1 tests failed"),
+        "{payload}"
+    );
 }
 
 #[test]
@@ -228,7 +311,7 @@ fn rust_cargo_reports_anvil_toolchain_without_path_warning() {
     assert!(!is_error, "{payload}");
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["toolchain"], "anvil", "{payload}");
-    assert_eq!(payload["warnings"], json!([]), "{payload}");
+    assert!(payload.get("warnings").is_none(), "no Anvil warnings: {payload}");
     assert_eq!(payload["command"][0], stub_exe.display().to_string());
 }
 
@@ -474,5 +557,257 @@ fn cc_build_single_cpp_file_defaults_to_static_unless_sanitized_or_disabled() {
     assert!(
         !cmd3.contains(&"-static"),
         "sanitizers must not inject -static: {cmd3:?}"
+    );
+}
+
+#[test]
+fn skills_are_exposed_as_resources_and_prompts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let r = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"anvil://skills/rust-systems"}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"prompts/list"}),
+            json!({"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"c-modern"}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"anvil://skills/nope"}}),
+        ],
+    );
+    let caps = &r[0]["result"]["capabilities"];
+    assert!(caps["resources"].is_object() && caps["prompts"].is_object(), "{caps}");
+    assert!(r[0]["result"]["instructions"].as_str().unwrap().contains("debug_run"));
+    assert_eq!(r[1]["result"]["resources"].as_array().unwrap().len(), 5);
+    assert_eq!(r[2]["result"]["contents"][0]["mimeType"], "text/markdown");
+    assert!(r[2]["result"]["contents"][0]["text"].as_str().unwrap().len() > 200);
+    assert_eq!(r[3]["result"]["prompts"].as_array().unwrap().len(), 5);
+    assert_eq!(r[4]["result"]["messages"][0]["role"], "user");
+    assert_eq!(r[5]["error"]["code"], -32002);
+}
+
+fn system32(exe: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{root}\System32\{exe}")
+}
+
+#[test]
+fn tool_calls_can_be_cancelled_and_report_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let started = Instant::now();
+    let r = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("PING.EXE"), "args":["-n","60","127.0.0.1"]}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"user"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_program","_meta":{"progressToken":"tok"},"arguments":{"program": system32("PING.EXE"), "args":["-n","4","127.0.0.1"]}}}),
+        ],
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "cancel did not stop the 60 s run"
+    );
+    assert!(
+        r.iter().all(|m| m["id"] != 1),
+        "cancelled request must get no response: {r:?}"
+    );
+    assert!(r.iter().any(|m| m["id"] == 2), "{r:?}");
+    let progress: Vec<&Value> = r.iter().filter(|m| m["method"] == "notifications/progress").collect();
+    assert!(!progress.is_empty(), "{r:?}");
+    assert!(progress.iter().all(|m| m["params"]["progressToken"] == "tok"));
+    let last = r.last().unwrap();
+    assert_eq!(last["id"], 3, "result comes after its progress notifications: {r:?}");
+    let (payload, is_error) = parse_tool_payload(last);
+    assert!(!is_error, "{payload}");
+    assert_eq!(payload["exit_code"], 0);
+    assert!(payload["stdout"].as_str().unwrap().contains("127.0.0.1"), "{payload}");
+}
+
+#[test]
+fn run_program_feeds_stdin_and_decodes_crashes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let r = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("cmd.exe"), "args":["/C","exit -1073741819"]}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("findstr.exe"), "args":["anvil"], "stdin":"one\r\nanvil two\r\n"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_program","arguments":{"program": "missing_program"}}}),
+        ],
+    );
+    let (crash, is_error) = parse_tool_payload(&r[0]);
+    assert!(is_error);
+    assert!(crash["crash"].as_str().unwrap().contains("access violation"), "{crash}");
+    assert!(crash["summary"].as_str().unwrap().contains("debug_run"), "{crash}");
+    let (found, is_error) = parse_tool_payload(&r[1]);
+    assert!(!is_error, "{found}");
+    assert_eq!(found["stdout"], "anvil two", "{found}");
+    let (missing, is_error) = parse_tool_payload(&r[2]);
+    assert!(
+        is_error && missing["error"].as_str().unwrap().contains("program not found"),
+        "{missing}"
+    );
+}
+
+/// Full C/C++ loop against the real Anvil toolchain (skipped when not installed):
+/// linker errors, fix-its, CMake warnings, CTest failures and an LLDB backtrace.
+#[test]
+fn real_cc_build_test_run_and_debug_loop() {
+    let home = std::env::var_os("ANVIL_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"D:\anvil-home"));
+    let layout = InstallLayout::new(&home);
+    let clangxx = layout.toolchain_dir("llvm").join("bin").join("clang++.exe");
+    let cmake = layout.toolchain_dir("build-tools").join("bin").join("cmake.exe");
+    if !clangxx.is_file() || !cmake.is_file() {
+        eprintln!("skipping real_cc_build_test_run_and_debug_loop: Anvil toolchains not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("cc");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    let w = |rel: &str, text: &str| std::fs::write(ws.join(rel), text).unwrap();
+    w("src/util.h", "#pragma once\nint add(int a, int b);\n");
+    w(
+        "src/util.cpp",
+        "#include \"util.h\"\nint add(int a, int b) { return a + b; }\n",
+    );
+    w(
+        "src/main.cpp",
+        "#include \"util.h\"\nint main() {\n    int unused = 5;\n    return add(1, 2) == 3 ? 0 : 1;\n}\n",
+    );
+    w("src/bad_test.cpp", "#include \"util.h\"\n#include <cstdio>\nint main() { std::puts(\"expected 4\"); return add(2, 2) == 5 ? 0 : 1; }\n");
+    w(
+        "src/crash.cpp",
+        "int deref(int* p) { return *p; }\nint main() { int* p = nullptr; return deref(p); }\n",
+    );
+    w("src/semi.cpp", "int main() {\n    int x = 1\n    return x;\n}\n");
+    w(
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.20)\nproject(cc CXX)\nadd_executable(app src/main.cpp src/util.cpp)\nadd_executable(bad_test src/bad_test.cpp src/util.cpp)\nenable_testing()\nadd_test(NAME app_runs COMMAND app)\nadd_test(NAME bad COMMAND bad_test)\n",
+    );
+    let registry = ToolRegistry::new(layout, ws.clone(), EnvMode::Sandbox(tmp.path().join("sandbox")));
+    let call = |id: u64, name: &str, args: Value| {
+        let r = run_session(
+            &registry,
+            &[json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})],
+        );
+        parse_tool_payload(&r[0])
+    };
+    let main_cpp = ws.join("src").join("main.cpp").display().to_string();
+
+    // Single file missing util.cpp: the linker error is a structured diagnostic.
+    let (p, err) = call(1, "cc_build", json!({ "file": main_cpp }));
+    assert!(err, "{p}");
+    let linker: Vec<&Value> = p["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "linker")
+        .collect();
+    assert!(
+        linker.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap()
+            .contains("undefined symbol: add(int, int)")),
+        "{p}"
+    );
+    assert!(p["summary"].as_str().unwrap().contains("undefined symbol"), "{p}");
+    assert!(
+        p["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "-Wunused-variable"),
+        "{p}"
+    );
+
+    // Both files -> links; `output` points at the .exe.
+    let util_cpp = ws.join("src").join("util.cpp").display().to_string();
+    let (p, err) = call(2, "cc_build", json!({ "files": [main_cpp, util_cpp] }));
+    assert!(!err, "{p}");
+    assert!(p["output"].as_str().unwrap().ends_with("main.exe"), "{p}");
+
+    // Fix-its become `fixes` with exact replacement text.
+    let (p, _) = call(
+        3,
+        "cc_build",
+        json!({ "file": ws.join("src").join("semi.cpp").display().to_string() }),
+    );
+    let fix = &p["diagnostics"][0]["fixes"][0];
+    assert_eq!(fix["replacement"], ";", "{p}");
+    assert_eq!((fix["line"].as_u64(), fix["col"].as_u64()), (Some(2), Some(14)), "{p}");
+
+    // Fresh CMake build dir gets -Wall -Wextra.
+    let (p, err) = call(4, "cc_build", json!({}));
+    assert!(!err, "{p}");
+    assert!(
+        p["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "-Wunused-variable"),
+        "{p}"
+    );
+    assert!(p.get("stdout").is_none(), "success drops raw output: {p}");
+
+    // CTest: one pass, one failure with its output.
+    let (p, err) = call(5, "cc_test", json!({}));
+    assert!(err, "{p}");
+    assert_eq!(p["tests"]["passed"], 1, "{p}");
+    assert_eq!(p["tests"]["failures"][0]["name"], "bad", "{p}");
+    assert!(
+        p["tests"]["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected 4"),
+        "{p}"
+    );
+
+    // Crash under LLDB -> stop reason + backtrace with source lines.
+    let crash_cpp = ws.join("src").join("crash.cpp").display().to_string();
+    let (p, err) = call(6, "cc_build", json!({ "file": crash_cpp }));
+    assert!(!err, "{p}");
+    let exe = p["output"].as_str().unwrap().to_string();
+    let (p, err) = call(7, "run_program", json!({ "program": exe }));
+    assert!(err && p["crash"].as_str().unwrap().contains("access violation"), "{p}");
+    let (p, err) = call(8, "debug_run", json!({ "program": exe }));
+    assert!(!err, "{p}");
+    assert!(p["summary"].as_str().unwrap().starts_with("crashed"), "{p}");
+    let top = &p["backtrace"][0];
+    assert!(top["function"].as_str().unwrap().starts_with("deref"), "{p}");
+    assert_eq!(
+        (top["file"].as_str(), top["line"].as_u64()),
+        (Some("crash.cpp"), Some(1)),
+        "{p}"
+    );
+    let (p, err) = call(
+        9,
+        "debug_run",
+        json!({ "program": exe, "breakpoints": ["crash.cpp:2"] }),
+    );
+    assert!(!err, "{p}");
+    assert!(p["stop_reason"].as_str().unwrap().starts_with("breakpoint"), "{p}");
+    assert!(
+        p["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains(" p = ")),
+        "{p}"
     );
 }

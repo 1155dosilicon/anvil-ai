@@ -172,16 +172,17 @@ fn full_lsp_bridge_round_trip() {
 
     // 1. Diagnostics detect BUG_HERE (1-based line 2, col 5).
     let diags = pool.diagnostics(&file, Some(Duration::from_secs(3))).unwrap();
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].line, 2);
-    assert_eq!(diags[0].col, 5);
-    assert_eq!(diags[0].severity, "error");
-    assert_eq!(diags[0].code.as_deref(), Some("E0425"));
+    assert!(diags.complete);
+    assert_eq!(diags.items.len(), 1);
+    assert_eq!(diags.items[0].line, 2);
+    assert_eq!(diags.items[0].col, 5);
+    assert_eq!(diags.items[0].severity, "error");
+    assert_eq!(diags.items[0].code.as_deref(), Some("E0425"));
 
     // 2. Fix file on disk -> didChange sync clears diagnostics.
     std::fs::write(&file, "fn answer() -> i32 { 42 }\nfn main() { let _ = answer(); }\n").unwrap();
     let diags_after = pool.diagnostics(&file, Some(Duration::from_secs(3))).unwrap();
-    assert!(diags_after.is_empty(), "{diags_after:?}");
+    assert!(diags_after.items.is_empty(), "{diags_after:?}");
 
     // 3. Hover, definition, references, document symbols, workspace symbols.
     let hover = pool.hover(&file, 1, 4).unwrap().unwrap();
@@ -304,6 +305,9 @@ fn main() {
                     ));
                 }
             }
+            "initialized" => {
+                write_msg(&mut out, "{\"jsonrpc\":\"2.0\",\"method\":\"experimental/serverStatus\",\"params\":{\"health\":\"ok\",\"quiescent\":true}}");
+            }
             "textDocument/didOpen" => {
                 if let Some(uri) = extract_str(&msg, "uri") {
                     last_uri = uri.clone();
@@ -409,12 +413,13 @@ fn rust_analyzer_waits_for_flycheck_and_normalizes_reference_drive_letter() {
     // Bug A: must not short-circuit on pull diagnostics or early empty publishDiagnostics;
     // must wait for flycheck progress end and return the rustc unused_variables warning.
     let diags = pool.diagnostics(&file, Some(Duration::from_secs(3))).unwrap();
-    assert_eq!(diags.len(), 1, "{diags:?}");
-    assert_eq!(diags[0].line, 6);
-    assert_eq!(diags[0].col, 9);
-    assert_eq!(diags[0].severity, "warning");
-    assert_eq!(diags[0].code.as_deref(), Some("unused_variables"));
-    assert_eq!(diags[0].source.as_deref(), Some("rustc"));
+    assert!(diags.complete, "{diags:?}");
+    assert_eq!(diags.items.len(), 1, "{diags:?}");
+    assert_eq!(diags.items[0].line, 6);
+    assert_eq!(diags.items[0].col, 9);
+    assert_eq!(diags.items[0].severity, "warning");
+    assert_eq!(diags.items[0].code.as_deref(), Some("unused_variables"));
+    assert_eq!(diags.items[0].source.as_deref(), Some("rustc"));
 
     // Bug D: lowercase Windows drive URI (`file:///c:/...`) in references normalizes to uppercase `C:`.
     let refs = pool.references(&file, 1, 4, true).unwrap();
@@ -428,7 +433,7 @@ fn rust_analyzer_waits_for_flycheck_and_normalizes_reference_drive_letter() {
     )
     .unwrap();
     let diags_after = pool.diagnostics(&file, Some(Duration::from_secs(3))).unwrap();
-    assert!(diags_after.is_empty(), "{diags_after:?}");
+    assert!(diags_after.items.is_empty(), "{diags_after:?}");
 
     pool.shutdown_all();
 }
@@ -471,7 +476,7 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
     // Bug A: real rust-analyzer flycheck reports `unused variable: x` at 6:9.
     let diags = pool.diagnostics(&file, Some(Duration::from_secs(15))).unwrap();
     assert!(
-        diags.iter().any(|d| {
+        diags.items.iter().any(|d| {
             d.severity == "warning"
                 && d.code.as_deref() == Some("unused_variables")
                 && d.line == 6
@@ -502,10 +507,95 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
     let diags_after = pool.diagnostics(&file, Some(Duration::from_secs(15))).unwrap();
     assert!(
         !diags_after
+            .items
             .iter()
             .any(|d| d.code.as_deref() == Some("unused_variables")),
         "expected unused_variables warning to clear after fix, got: {diags_after:?}"
     );
 
+    pool.shutdown_all();
+}
+
+/// Real rust-analyzer + clangd (skipped when the Anvil install is missing): a cold
+/// rust-analyzer must not answer `null` (readiness wait), semantic rename writes every
+/// file, and clangd quick fixes are listed and applied.
+#[test]
+fn real_servers_rename_code_actions_and_readiness() {
+    let anvil_home = std::env::var_os("ANVIL_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
+    let layout = InstallLayout::new(&anvil_home);
+    let exe = |tc: &str, name: &str| {
+        layout
+            .toolchain_dir(tc)
+            .join("bin")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    if !exe("rust", "rust-analyzer").is_file() || !exe("llvm", "clangd").is_file() {
+        eprintln!("skipping real_servers_rename_code_actions_and_readiness: Anvil toolchains not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("rename_real");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"rename_real\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let main = ws.join("src").join("main.rs");
+    let util = ws.join("src").join("util.rs");
+    std::fs::write(
+        &main,
+        "mod util;\nfn main() {\n    let total = util::add(1, 2);\n    println!(\"{total}\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&util, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n").unwrap();
+
+    let pool = LspPool::new(layout.clone(), Some(ws.clone()));
+    // First query on a cold server: waits for `quiescent` instead of answering null.
+    let hover = pool.hover(&main, 3, 23).unwrap();
+    assert!(
+        hover.as_ref().is_some_and(|h| h.contents.contains("fn add")),
+        "cold hover: {hover:?} (busy: {:?})",
+        pool.busy(&main)
+    );
+    assert_eq!(pool.busy(&main), None);
+
+    let preview = pool.rename(&main, 3, 23, "sum", false).unwrap();
+    assert!(!preview.applied && preview.total_edits >= 2, "{preview:?}");
+    assert!(
+        std::fs::read_to_string(&util).unwrap().contains("pub fn add("),
+        "preview must not write"
+    );
+    let done = pool.rename(&main, 3, 23, "sum", true).unwrap();
+    assert!(done.applied && done.changes.len() == 2, "{done:?}");
+    assert!(std::fs::read_to_string(&util).unwrap().contains("pub fn sum("));
+    assert!(std::fs::read_to_string(&main).unwrap().contains("util::sum(1, 2)"));
+
+    let cpp_ws = tmp.path().join("cpp_fix");
+    std::fs::create_dir_all(&cpp_ws).unwrap();
+    let cpp = cpp_ws.join("main.cpp");
+    std::fs::write(&cpp, "int main() {\n    int x = 1\n    return x;\n}\n").unwrap();
+    let diags = pool.diagnostics(&cpp, Some(Duration::from_secs(10))).unwrap();
+    let err = diags
+        .items
+        .iter()
+        .find(|d| d.severity == "error" && !d.fixes.is_empty())
+        .unwrap_or_else(|| panic!("expected clangd error with inline fix: {diags:?}"));
+    let actions = pool
+        .code_actions(&cpp, (err.line, err.col), (err.end_line, err.end_col))
+        .unwrap();
+    assert!(!actions.is_empty(), "{actions:?}");
+    let applied = pool
+        .apply_code_action(&cpp, (err.line, err.col), (err.end_line, err.end_col), Some(0), None)
+        .unwrap();
+    assert!(applied.applied, "{applied:?}");
+    assert!(
+        std::fs::read_to_string(&cpp).unwrap().contains("int x = 1;"),
+        "{}",
+        std::fs::read_to_string(&cpp).unwrap()
+    );
     pool.shutdown_all();
 }

@@ -1,31 +1,97 @@
-//! Structured toolchain runners for Cargo (Rust) and Clang/CMake/Ninja (C/C++).
+//! Structured toolchain runners for Cargo (Rust), Clang/CMake/Ninja/CTest (C/C++),
+//! plain program runs and LLDB batch debugging.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
-use anvil_env::process::run_with_timeout;
+use anvil_env::net::{cargo_offline_env, is_network_failure};
+use anvil_env::process::{run_captured, Captured, RunOptions};
 use anvil_env::tools::{find_real_tool, managed_tool};
 use serde::Serialize;
-use serde_json::Value;
 
-const MAX_OUTPUT_CHARS: usize = 12_000;
-const MAX_DIAGNOSTICS: usize = 60;
+pub use crate::diag::{
+    absolutize, absolutize_diagnostics, describe_crash, native_path, parse_cargo_json_diagnostics,
+    parse_clang_diagnostics, parse_ctest, parse_libtest, parse_lldb, CompilerDiagnostic, Fix, Frame, LldbOutcome,
+    TestFailure, TestSummary,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CompilerDiagnostic {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub col: Option<u32>,
-    pub level: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    pub message: String,
+/// Output kept with `verbose: true`.
+const VERBOSE_OUTPUT_CHARS: usize = 12_000;
+/// Output kept when a run failed and nothing structured explains why.
+const FAIL_OUTPUT_CHARS: usize = 6_000;
+/// Output kept when a run failed but diagnostics/test failures already explain it
+/// (everything is in `diagnostics`/`tests`; `verbose: true` brings the raw text back).
+const CONTEXT_OUTPUT_CHARS: usize = 0;
+/// Output kept for `run_program` (the output *is* the result).
+const PROGRAM_OUTPUT_CHARS: usize = 8_000;
+/// LLDB transcript kept by default.
+const DEBUG_TRANSCRIPT_CHARS: usize = 4_000;
+
+/// Flags seeded into fresh builds (single-file and new CMake build directories):
+/// the warnings every reviewer expects, and machine-readable fix-its.
+pub const DEFAULT_CC_FLAGS: &[&str] = &["-Wall", "-Wextra", "-fdiagnostics-parseable-fixits"];
+
+/// Progress sink: receives short human-readable status lines while a tool runs.
+pub type ProgressFn = dyn Fn(&str) + Send + Sync;
+
+/// Per-call options shared by every runner: cancellation, progress and verbosity.
+#[derive(Clone, Default)]
+pub struct CallContext {
+    /// Set to `true` to kill the running child process tree.
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Option<Arc<ProgressFn>>,
+    /// Keep full raw stdout/stderr (otherwise only what adds information).
+    pub verbose: bool,
+}
+
+impl CallContext {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn report_progress(&self, message: &str) {
+        if let Some(p) = &self.progress {
+            p(message);
+        }
+    }
+
+    fn run(&self, cmd: &mut Command, timeout: Duration, stage: &str, stdin: Option<&[u8]>) -> io::Result<Captured> {
+        self.report_progress(stage);
+        let progress = self.progress.clone();
+        let stage_owned = stage.to_string();
+        let tick = move |elapsed: Duration, line: &str| {
+            if let Some(p) = &progress {
+                let secs = elapsed.as_secs();
+                let msg = if line.is_empty() {
+                    format!("{stage_owned} ({secs}s)")
+                } else {
+                    format!("{stage_owned} ({secs}s): {}", clip_line(line, 160))
+                };
+                p(&msg);
+            }
+        };
+        let mut opts = RunOptions::new(timeout);
+        opts.cancel = Some(&self.cancel);
+        opts.stdin = stdin;
+        if self.progress.is_some() {
+            opts.on_tick = Some(&tick);
+        }
+        run_captured(cmd, &opts)
+    }
+}
+
+fn clip_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let s: String = line.chars().take(max).collect();
+    format!("{s}…")
 }
 
 /// Where the executed toolchain binary was resolved from.
@@ -42,23 +108,264 @@ pub struct ResolvedTool {
     pub source: ToolchainSource,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolchainRunReport {
     pub ok: bool,
+    /// One-line outcome, e.g. "cargo check failed with 1 error. First error: ...".
+    pub summary: String,
     pub tool: String,
     pub toolchain: ToolchainSource,
+    pub error_count: usize,
+    pub warning_count: usize,
+    /// Notes from Anvil itself (PATH fallbacks, ignored options).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub command: Vec<String>,
     pub cwd: PathBuf,
     pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "is_false")]
     pub timed_out: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub cancelled: bool,
     pub duration_ms: u64,
     pub diagnostics: Vec<CompilerDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestSummary>,
+    /// Windows crash description when a program died from an exception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crash: Option<String>,
+    /// Executable produced by a single-file build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compile_commands: Option<PathBuf>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub stdout: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub stderr: String,
+    /// Raw output was shortened (or omitted); pass `verbose: true` to see more.
+    #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
+}
+
+/// Inputs to [`finish_report`].
+struct RunParts {
+    label: String,
+    tool: String,
+    toolchain: ToolchainSource,
+    warnings: Vec<String>,
+    command: Vec<String>,
+    cwd: PathBuf,
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    cancelled: bool,
+    duration: Duration,
+    timeout: Duration,
+    stdout: String,
+    stderr: String,
+    diagnostics: Vec<CompilerDiagnostic>,
+    tests: Option<TestSummary>,
+    output: Option<PathBuf>,
+    compile_commands: Option<PathBuf>,
+    /// `run_program`: output is the result and crashes are decoded.
+    program: bool,
+}
+
+impl RunParts {
+    fn new(label: impl Into<String>, tool: impl Into<String>, toolchain: ToolchainSource, cwd: &Path) -> Self {
+        Self {
+            label: label.into(),
+            tool: tool.into(),
+            toolchain,
+            warnings: Vec::new(),
+            command: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            status: None,
+            timed_out: false,
+            cancelled: false,
+            duration: Duration::ZERO,
+            timeout: Duration::ZERO,
+            stdout: String::new(),
+            stderr: String::new(),
+            diagnostics: Vec::new(),
+            tests: None,
+            output: None,
+            compile_commands: None,
+            program: false,
+        }
+    }
+
+    fn captured(mut self, out: &Captured, timeout: Duration) -> Self {
+        self.status = out.status;
+        self.timed_out = out.timed_out();
+        self.cancelled = out.cancelled;
+        self.duration += out.elapsed;
+        self.timeout = timeout;
+        self.stdout = out.stdout.clone();
+        self.stderr = out.stderr.clone();
+        self
+    }
+}
+
+/// `\r\n` → `\n`, stray `\r` removed.
+fn clean_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "")
+}
+
+fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), !text.trim().is_empty());
+    }
+    if text.len() <= max_chars {
+        return (text.to_string(), false);
+    }
+    // Keep the tail (compiler errors and test summaries are usually at the end).
+    let mut start = text.len() - max_chars;
+    while !text.is_char_boundary(start) && start < text.len() {
+        start += 1;
+    }
+    (format!("...[truncated]...\n{}", &text[start..]), true)
+}
+
+fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Option<&str>) -> String {
+    let label = &p.label;
+    if p.cancelled {
+        return format!("{label} cancelled");
+    }
+    if p.timed_out {
+        return format!(
+            "{label} timed out after {}s (pass a larger timeout_secs)",
+            p.timeout.as_secs()
+        );
+    }
+    let warn_suffix = |n: usize| match n {
+        0 => String::new(),
+        1 => ", 1 warning".to_string(),
+        n => format!(", {n} warnings"),
+    };
+    let first = |level: &str| {
+        p.diagnostics
+            .iter()
+            .find(|d| d.level == level)
+            .map(|d| d.short_rel(Some(&p.cwd)))
+    };
+    if let Some(t) = &p.tests {
+        if t.failed > 0 {
+            let f = t.failures.first();
+            let first_line = f
+                .map(|f| f.message.lines().next().unwrap_or("").to_string())
+                .unwrap_or_default();
+            return format!(
+                "{label}: {} of {} tests failed{}. First failure: {}{}",
+                t.failed,
+                t.passed + t.failed,
+                warn_suffix(warnings),
+                f.map(|f| f.name.as_str()).unwrap_or("?"),
+                if first_line.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {first_line}")
+                }
+            );
+        }
+        if ok {
+            let ignored = if t.ignored > 0 {
+                format!(" ({} ignored)", t.ignored)
+            } else {
+                String::new()
+            };
+            return format!(
+                "{label}: all {} tests passed{ignored}{}",
+                t.passed,
+                warn_suffix(warnings)
+            );
+        }
+    }
+    if p.program {
+        let code = p.status.and_then(|s| s.code());
+        return match (crash, code) {
+            (Some(c), _) => format!("program crashed: {c} (use debug_run for a backtrace)"),
+            (None, Some(0)) => "program exited with code 0".to_string(),
+            (None, Some(c)) => format!("program exited with code {c}"),
+            (None, None) => "program terminated".to_string(),
+        };
+    }
+    if ok {
+        return match first("warning") {
+            Some(w) if warnings > 0 => format!("{label} succeeded{}. First warning: {w}", warn_suffix(warnings)),
+            _ => format!("{label} succeeded"),
+        };
+    }
+    if errors > 0 {
+        let plural = if errors == 1 { "error" } else { "errors" };
+        return format!(
+            "{label} failed with {errors} {plural}{}. First error: {}",
+            warn_suffix(warnings),
+            first("error").unwrap_or_default()
+        );
+    }
+    let code = p
+        .status
+        .and_then(|s| s.code())
+        .map(|c| format!("exit code {c}"))
+        .unwrap_or_else(|| "no exit code".into());
+    format!("{label} failed ({code}) without structured diagnostics; see stderr/stdout")
+}
+
+fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
+    let ok = p.status.is_some_and(|s| s.success());
+    let errors = p.diagnostics.iter().filter(|d| d.level == "error").count();
+    let warnings = p.diagnostics.iter().filter(|d| d.level == "warning").count();
+    let exit_code = p.status.and_then(|s| s.code());
+    let crash = if p.program {
+        exit_code.and_then(describe_crash)
+    } else {
+        None
+    };
+    let summary = summarize(&p, ok, errors, warnings, crash.as_deref());
+
+    let explained = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0);
+    let limit = if ctx.verbose {
+        VERBOSE_OUTPUT_CHARS
+    } else if p.program {
+        PROGRAM_OUTPUT_CHARS
+    } else if ok {
+        0
+    } else if explained {
+        CONTEXT_OUTPUT_CHARS
+    } else {
+        FAIL_OUTPUT_CHARS
+    };
+    let (stdout, t1) = truncate_tail(clean_text(&p.stdout).trim_end(), limit);
+    let (stderr, t2) = truncate_tail(clean_text(&p.stderr).trim_end(), limit);
+
+    ToolchainRunReport {
+        ok,
+        summary,
+        tool: p.tool,
+        toolchain: p.toolchain,
+        error_count: errors,
+        warning_count: warnings,
+        warnings: p.warnings,
+        command: p.command,
+        cwd: p.cwd,
+        exit_code,
+        timed_out: p.timed_out,
+        cancelled: p.cancelled,
+        duration_ms: p.duration.as_millis() as u64,
+        diagnostics: p.diagnostics,
+        tests: p.tests,
+        crash,
+        output: p.output,
+        compile_commands: p.compile_commands,
+        stdout,
+        stderr,
+        truncated: t1 || t2,
+    }
 }
 
 /// Resolve an Anvil-managed tool binary, falling back to `PATH` so MCP works in hybrid environments too.
@@ -95,6 +402,21 @@ fn path_fallback_warning(layout: &InstallLayout, tool_name: &str, resolved: &Res
     })
 }
 
+fn require_tool(layout: &InstallLayout, name: &str) -> Result<ResolvedTool, String> {
+    resolve_tool(layout, name)
+        .ok_or_else(|| format!("{name} not found in Anvil toolchains or PATH (run `anvil install`)"))
+}
+
+fn full_command(program: &Path, args: &[String]) -> Vec<String> {
+    let mut full = vec![program.display().to_string()];
+    full.extend(args.iter().cloned());
+    full
+}
+
+// ---------------------------------------------------------------------------
+// Cargo
+// ---------------------------------------------------------------------------
+
 pub struct CargoRequest {
     pub action: String,
     pub workspace: PathBuf,
@@ -106,9 +428,8 @@ pub struct CargoRequest {
 }
 
 /// Run Cargo with isolated Anvil environment and structured diagnostic parsing.
-pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest) -> Result<ToolchainRunReport, String> {
-    let cargo = resolve_tool(layout, "cargo")
-        .ok_or_else(|| "cargo not found in Anvil toolchains or PATH (run `anvil install`)".to_string())?;
+pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
+    let cargo = require_tool(layout, "cargo")?;
     let warnings: Vec<String> = path_fallback_warning(layout, "cargo", &cargo).into_iter().collect();
 
     let has_message_format = req
@@ -118,32 +439,12 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest) -> Result<Toolchain
 
     let mut args: Vec<String> = Vec::new();
     let json_diags = match req.action.as_str() {
-        "check" => {
-            args.push("check".into());
-            if !has_message_format {
-                args.push("--message-format=json".into());
-            }
-            true
-        }
-        "build" => {
-            args.push("build".into());
-            if !has_message_format {
-                args.push("--message-format=json".into());
-            }
+        "check" | "build" | "test" => {
+            args.push(req.action.clone());
             true
         }
         "clippy" => {
             args.extend(["clippy".into(), "--all-targets".into()]);
-            if !has_message_format {
-                args.push("--message-format=json".into());
-            }
-            true
-        }
-        "test" => {
-            args.push("test".into());
-            if !has_message_format {
-                args.push("--message-format=json".into());
-            }
             true
         }
         "fmt_check" => {
@@ -160,6 +461,9 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest) -> Result<Toolchain
             ));
         }
     };
+    if json_diags && !has_message_format {
+        args.push("--message-format=json".into());
+    }
 
     if req.release && matches!(req.action.as_str(), "check" | "build" | "test" | "clippy") {
         args.push("--release".into());
@@ -176,46 +480,81 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest) -> Result<Toolchain
     }
     args.extend(req.extra_args.iter().cloned());
 
-    let mut cmd = Command::new(&cargo.path);
-    cmd.args(&args).current_dir(&req.workspace);
-    if cargo.source == ToolchainSource::Anvil {
-        ToolEnv::for_layout(layout).apply(&mut cmd);
+    let make_cmd = |offline: bool| {
+        let mut cmd = Command::new(&cargo.path);
+        cmd.args(&args).current_dir(&req.workspace);
+        if cargo.source == ToolchainSource::Anvil {
+            ToolEnv::for_layout(layout).apply(&mut cmd);
+        }
+        if offline {
+            cmd.env("CARGO_NET_OFFLINE", "true");
+        }
+        cmd
+    };
+    let mut warnings = warnings;
+    let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+    let offline = cargo.source == ToolchainSource::Anvil && cargo_offline_env(layout, &os_args).is_some();
+    if offline {
+        warnings.push("crates.io is unreachable: ran cargo offline with Anvil's offline crates cache".into());
     }
 
-    let out = run_with_timeout(&mut cmd, req.timeout).map_err(|e| format!("failed to run cargo: {e}"))?;
+    let label = format!("cargo {}", args[0]);
+    let label = if req.action == "fmt_check" {
+        "cargo fmt --check".to_string()
+    } else {
+        label
+    };
+    let mut out = ctx
+        .run(&mut make_cmd(offline), req.timeout, &label, None)
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    // DNS worked but the download failed (proxy, captive portal...): retry offline once.
+    let explicit_offline =
+        os_args.iter().any(|a| a == "--offline" || a == "--frozen") || std::env::var_os("CARGO_NET_OFFLINE").is_some();
+    if !out.success() && !offline && !explicit_offline && !ctx.cancelled() && is_network_failure(&out.stderr) {
+        warnings.push(
+            "network error while updating crates.io: retried cargo offline with Anvil's offline crates cache".into(),
+        );
+        out = ctx
+            .run(&mut make_cmd(true), req.timeout, &format!("{label} (offline)"), None)
+            .map_err(|e| format!("failed to run cargo: {e}"))?;
+    }
 
-    let (diagnostics, clean_stdout) = if json_diags {
+    let (mut diagnostics, clean_stdout) = if json_diags {
         parse_cargo_json_diagnostics(&out.stdout)
     } else {
         (Vec::new(), out.stdout.clone())
     };
-    let (stdout, trunc_out) = truncate_output(&clean_stdout, MAX_OUTPUT_CHARS);
-    let (stderr, trunc_err) = truncate_output(&out.stderr, MAX_OUTPUT_CHARS);
+    absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+    let mut tests = if req.action == "test" {
+        parse_libtest(&clean_stdout)
+    } else {
+        None
+    };
+    if let Some(t) = &mut tests {
+        for f in &mut t.failures {
+            if let Some(file) = &f.file {
+                f.file = Some(absolutize(file, &[&req.workspace]));
+            }
+        }
+    }
 
-    let mut full_cmd = vec![cargo.path.display().to_string()];
-    full_cmd.extend(args);
-
-    Ok(ToolchainRunReport {
-        ok: out.success(),
-        tool: "cargo".into(),
-        toolchain: cargo.source,
-        warnings,
-        command: full_cmd,
-        cwd: req.workspace.clone(),
-        exit_code: out.status.and_then(|s| s.code()),
-        timed_out: out.timed_out(),
-        duration_ms: out.elapsed.as_millis() as u64,
-        diagnostics,
-        compile_commands: None,
-        stdout,
-        stderr,
-        truncated: trunc_out || trunc_err,
-    })
+    let mut parts = RunParts::new(label, "cargo", cargo.source, &req.workspace).captured(&out, req.timeout);
+    parts.stdout = clean_stdout;
+    parts.warnings = warnings;
+    parts.command = full_command(&cargo.path, &args);
+    parts.diagnostics = diagnostics;
+    parts.tests = tests;
+    Ok(finish_report(ctx, parts))
 }
+
+// ---------------------------------------------------------------------------
+// C / C++: CMake + Ninja or single files
+// ---------------------------------------------------------------------------
 
 pub struct CcBuildRequest {
     pub workspace: PathBuf,
-    pub file: Option<PathBuf>,
+    /// Source files for a direct Clang build (empty = CMake project in `workspace`).
+    pub files: Vec<PathBuf>,
     pub output: Option<PathBuf>,
     pub build_dir: String,
     pub build_type: String,
@@ -228,22 +567,25 @@ pub struct CcBuildRequest {
     pub timeout: Duration,
 }
 
-/// Build a C/C++ project via CMake + Ninja (generating `compile_commands.json`) or compile a single file with Clang.
-pub fn run_cc_build(layout: &InstallLayout, req: &CcBuildRequest) -> Result<ToolchainRunReport, String> {
-    if let Some(file) = &req.file {
-        return compile_single_cc_file(layout, req, file);
+/// Build a C/C++ project via CMake + Ninja (generating `compile_commands.json`) or compile source files with Clang.
+pub fn run_cc_build(
+    layout: &InstallLayout,
+    req: &CcBuildRequest,
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    if !req.files.is_empty() {
+        return compile_cc_files(layout, req, ctx);
     }
 
     let cmake_lists = req.workspace.join("CMakeLists.txt");
     if !cmake_lists.is_file() {
         return Err(format!(
-            "no CMakeLists.txt in {} (pass `file` to compile a single C/C++ source file directly)",
+            "no CMakeLists.txt in {} (pass `files` to compile C/C++ source files directly)",
             req.workspace.display()
         ));
     }
 
-    let cmake = resolve_tool(layout, "cmake")
-        .ok_or_else(|| "cmake not found in Anvil toolchains or PATH (run `anvil install`)".to_string())?;
+    let cmake = require_tool(layout, "cmake")?;
     let mut warnings = Vec::new();
     let mut toolchain = cmake.source;
     if let Some(w) = path_fallback_warning(layout, "cmake", &cmake) {
@@ -285,6 +627,7 @@ pub fn run_cc_build(layout: &InstallLayout, req: &CcBuildRequest) -> Result<Tool
         cached_linker_flags.as_deref(),
         &mut warnings,
     ));
+    cfg_args.extend(cmake_flag_init_args(&req.extra_args));
     cfg_args.extend(req.extra_args.iter().cloned());
 
     let mut cfg_cmd = Command::new(&cmake.path);
@@ -292,30 +635,18 @@ pub fn run_cc_build(layout: &InstallLayout, req: &CcBuildRequest) -> Result<Tool
     if cmake.source == ToolchainSource::Anvil {
         env.apply(&mut cfg_cmd);
     }
-    let cfg_out =
-        run_with_timeout(&mut cfg_cmd, req.timeout).map_err(|e| format!("failed to run cmake configure: {e}"))?;
+    let cfg_out = ctx
+        .run(&mut cfg_cmd, req.timeout, "cmake configure", None)
+        .map_err(|e| format!("failed to run cmake configure: {e}"))?;
     if !cfg_out.success() {
-        let diagnostics = parse_clang_diagnostics(&cfg_out.stderr);
-        let (stdout, t1) = truncate_output(&cfg_out.stdout, MAX_OUTPUT_CHARS);
-        let (stderr, t2) = truncate_output(&cfg_out.stderr, MAX_OUTPUT_CHARS);
-        let mut full = vec![cmake.path.display().to_string()];
-        full.extend(cfg_args);
-        return Ok(ToolchainRunReport {
-            ok: false,
-            tool: "cmake".into(),
-            toolchain,
-            warnings,
-            command: full,
-            cwd: req.workspace.clone(),
-            exit_code: cfg_out.status.and_then(|s| s.code()),
-            timed_out: cfg_out.timed_out(),
-            duration_ms: cfg_out.elapsed.as_millis() as u64,
-            diagnostics,
-            compile_commands: None,
-            stdout,
-            stderr,
-            truncated: t1 || t2,
-        });
+        let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", cfg_out.stdout, cfg_out.stderr));
+        absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+        let mut parts =
+            RunParts::new("cmake configure", "cmake", toolchain, &req.workspace).captured(&cfg_out, req.timeout);
+        parts.warnings = warnings;
+        parts.command = full_command(&cmake.path, &cfg_args);
+        parts.diagnostics = diagnostics;
+        return Ok(finish_report(ctx, parts));
     }
 
     // Step 2: Build.
@@ -330,92 +661,101 @@ pub fn run_cc_build(layout: &InstallLayout, req: &CcBuildRequest) -> Result<Tool
     if cmake.source == ToolchainSource::Anvil {
         env.apply(&mut build_cmd);
     }
-    let build_out =
-        run_with_timeout(&mut build_cmd, req.timeout).map_err(|e| format!("failed to run cmake build: {e}"))?;
+    let build_out = ctx
+        .run(&mut build_cmd, req.timeout, "cmake build", None)
+        .map_err(|e| format!("failed to run cmake build: {e}"))?;
 
     let cc_json = build_path.join("compile_commands.json");
     let compile_commands = cc_json.is_file().then_some(cc_json);
 
-    let combined_diag_text = format!("{}\n{}", build_out.stdout, build_out.stderr);
-    let diagnostics = parse_clang_diagnostics(&combined_diag_text);
-    let (stdout, t1) = truncate_output(&build_out.stdout, MAX_OUTPUT_CHARS);
-    let (stderr, t2) = truncate_output(&build_out.stderr, MAX_OUTPUT_CHARS);
-    let mut full = vec![cmake.path.display().to_string()];
-    full.extend(build_args);
+    let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", build_out.stdout, build_out.stderr));
+    absolutize_diagnostics(&mut diagnostics, &[&build_path, &req.workspace]);
 
-    Ok(ToolchainRunReport {
-        ok: build_out.success(),
-        tool: "cmake".into(),
-        toolchain,
-        warnings,
-        command: full,
-        cwd: req.workspace.clone(),
-        exit_code: build_out.status.and_then(|s| s.code()),
-        timed_out: build_out.timed_out(),
-        duration_ms: (cfg_out.elapsed + build_out.elapsed).as_millis() as u64,
-        diagnostics,
-        compile_commands,
-        stdout,
-        stderr,
-        truncated: t1 || t2,
-    })
+    let mut parts = RunParts::new("cmake build", "cmake", toolchain, &req.workspace).captured(&build_out, req.timeout);
+    parts.duration += cfg_out.elapsed;
+    parts.warnings = warnings;
+    parts.command = full_command(&cmake.path, &build_args);
+    parts.diagnostics = diagnostics;
+    parts.compile_commands = compile_commands;
+    Ok(finish_report(ctx, parts))
 }
 
-fn compile_single_cc_file(
-    layout: &InstallLayout,
-    req: &CcBuildRequest,
-    file: &Path,
-) -> Result<ToolchainRunReport, String> {
-    let abs_file = if file.is_absolute() {
-        file.to_path_buf()
-    } else {
-        req.workspace.join(file)
-    };
-    let is_cpp = matches!(
-        abs_file
-            .extension()
+fn is_cpp_source(path: &Path) -> bool {
+    matches!(
+        path.extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("cc" | "cpp" | "cxx" | "mm")
-    );
+        Some("cc" | "cpp" | "cxx" | "c++" | "mm")
+    )
+}
+
+fn compile_cc_files(
+    layout: &InstallLayout,
+    req: &CcBuildRequest,
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    let abs_files: Vec<PathBuf> = req
+        .files
+        .iter()
+        .map(|f| {
+            if f.is_absolute() {
+                f.clone()
+            } else {
+                req.workspace.join(f)
+            }
+        })
+        .collect();
+    let first = &abs_files[0];
+    let is_cpp = abs_files.iter().any(|f| is_cpp_source(f));
     let tool_name = if is_cpp { "clang++" } else { "clang" };
-    let compiler = resolve_tool(layout, tool_name)
-        .ok_or_else(|| format!("{tool_name} not found in Anvil toolchains or PATH (run `anvil install`)"))?;
+    let compiler = require_tool(layout, tool_name)?;
     let mut warnings: Vec<String> = path_fallback_warning(layout, tool_name, &compiler)
         .into_iter()
         .collect();
 
-    let source_dir = abs_file
+    let compile_only = req.extra_args.iter().any(|a| matches!(a.as_str(), "-c" | "-S" | "-E"));
+    let source_dir = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(&req.workspace);
     let out_path = match &req.output {
-        Some(p) if p.is_absolute() => p.clone(),
-        Some(p) => req.workspace.join(p),
+        Some(p) if p.is_absolute() => Some(p.clone()),
+        Some(p) => Some(req.workspace.join(p)),
+        None if compile_only => None,
         None => {
-            let stem = abs_file
+            let stem = first
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "a".into());
-            source_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
+            Some(source_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)))
         }
     };
 
     let mut args = Vec::new();
-    for default_flag in ["-Wall", "-Wextra"] {
+    for default_flag in DEFAULT_CC_FLAGS {
         if !req.extra_args.iter().any(|a| a == default_flag) {
-            args.push(default_flag.into());
+            args.push((*default_flag).to_string());
         }
+    }
+    // Debug info by default (like CMake's Debug), so `debug_run` shows source lines.
+    if !req
+        .extra_args
+        .iter()
+        .any(|a| a.starts_with("-g") || a.starts_with("-O"))
+    {
+        args.push("-g".into());
     }
     match resolve_single_file_static_link(is_cpp, req.static_link, &req.extra_args) {
         StaticLinkDecision::Add => args.push("-static".into()),
         StaticLinkDecision::SkipWithWarning(w) => warnings.push(w),
         StaticLinkDecision::Skip => {}
     }
-    args.push(abs_file.display().to_string());
-    args.push("-o".into());
-    args.push(out_path.display().to_string());
+    args.extend(abs_files.iter().map(|f| f.display().to_string()));
+    if let Some(out) = &out_path {
+        args.push("-o".into());
+        args.push(out.display().to_string());
+    }
     args.extend(req.extra_args.iter().cloned());
 
     let mut cmd = Command::new(&compiler.path);
@@ -424,29 +764,19 @@ fn compile_single_cc_file(
         ToolEnv::for_layout(layout).apply(&mut cmd);
     }
 
-    let out = run_with_timeout(&mut cmd, req.timeout).map_err(|e| format!("failed to run {tool_name}: {e}"))?;
-    let diagnostics = parse_clang_diagnostics(&out.stderr);
-    let (stdout, t1) = truncate_output(&out.stdout, MAX_OUTPUT_CHARS);
-    let (stderr, t2) = truncate_output(&out.stderr, MAX_OUTPUT_CHARS);
-    let mut full = vec![compiler.path.display().to_string()];
-    full.extend(args);
+    let out = ctx
+        .run(&mut cmd, req.timeout, tool_name, None)
+        .map_err(|e| format!("failed to run {tool_name}: {e}"))?;
+    let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", out.stdout, out.stderr));
+    absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
 
-    Ok(ToolchainRunReport {
-        ok: out.success(),
-        tool: tool_name.into(),
-        toolchain: compiler.source,
-        warnings,
-        command: full,
-        cwd: req.workspace.clone(),
-        exit_code: out.status.and_then(|s| s.code()),
-        timed_out: out.timed_out(),
-        duration_ms: out.elapsed.as_millis() as u64,
-        diagnostics,
-        compile_commands: None,
-        stdout,
-        stderr,
-        truncated: t1 || t2,
-    })
+    let ok = out.success();
+    let mut parts = RunParts::new(tool_name, tool_name, compiler.source, &req.workspace).captured(&out, req.timeout);
+    parts.warnings = warnings;
+    parts.command = full_command(&compiler.path, &args);
+    parts.diagnostics = diagnostics;
+    parts.output = out_path.filter(|p| ok && p.is_file());
+    Ok(finish_report(ctx, parts))
 }
 
 const STATIC_SKIPPED_SANITIZERS: &str = "static_link=true skipped because sanitizers require the dynamic runtime DLLs";
@@ -482,6 +812,25 @@ fn read_cmake_cache_value(build_dir: &Path, name: &str) -> Option<String> {
         let (key, value) = line.split_once('=')?;
         (key.split(':').next() == Some(name)).then(|| value.to_string())
     })
+}
+
+/// `-DCMAKE_<LANG>_FLAGS_INIT=-Wall -Wextra -fdiagnostics-parseable-fixits`: like
+/// `CMAKE_EXE_LINKER_FLAGS_INIT`, only seeds a *fresh* build directory, so the build,
+/// `compile_commands.json` and clangd all report the usual warnings. Skipped when the
+/// caller sets any C/C++ flags variable itself.
+fn cmake_flag_init_args(extra_args: &[String]) -> Vec<String> {
+    let user_flags = extra_args.iter().filter_map(|a| cmake_define(a)).any(|(name, _)| {
+        let n = name.to_ascii_uppercase();
+        n.starts_with("CMAKE_C_FLAGS") || n.starts_with("CMAKE_CXX_FLAGS")
+    });
+    if user_flags {
+        return Vec::new();
+    }
+    let flags = DEFAULT_CC_FLAGS.join(" ");
+    vec![
+        format!("-DCMAKE_C_FLAGS_INIT={flags}"),
+        format!("-DCMAKE_CXX_FLAGS_INIT={flags}"),
+    ]
 }
 
 /// CMake configure arguments implementing `static_link` (standalone `.exe` without
@@ -531,9 +880,7 @@ enum StaticLinkDecision {
 }
 
 fn has_sanitizer_flag(extra_args: &[String]) -> bool {
-    extra_args
-        .iter()
-        .any(|a| a.starts_with("-fsanitize=") || a.contains("-fsanitize="))
+    extra_args.iter().any(|a| a.contains("-fsanitize="))
 }
 
 fn resolve_single_file_static_link(is_cpp: bool, explicit: Option<bool>, extra_args: &[String]) -> StaticLinkDecision {
@@ -563,6 +910,292 @@ fn resolve_single_file_static_link(is_cpp: bool, explicit: Option<bool>, extra_a
     StaticLinkDecision::Add
 }
 
+// ---------------------------------------------------------------------------
+// CTest
+// ---------------------------------------------------------------------------
+
+pub struct CcTestRequest {
+    pub build: CcBuildRequest,
+    /// Build (configure + compile) before testing, so stale binaries are never tested.
+    pub build_first: bool,
+    /// `ctest -R <regex>`.
+    pub filter: Option<String>,
+}
+
+/// Build the CMake project, then run `ctest --output-on-failure` and return structured results.
+pub fn run_cc_test(
+    layout: &InstallLayout,
+    req: &CcTestRequest,
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    let mut build_report = None;
+    if req.build_first {
+        let mut report = run_cc_build(layout, &req.build, ctx)?;
+        if !report.ok {
+            report.summary = format!("build failed, tests not run: {}", report.summary);
+            return Ok(report);
+        }
+        build_report = Some(report);
+    }
+    if ctx.cancelled() {
+        return Err("cancelled".into());
+    }
+    let ctest = require_tool(layout, "ctest")?;
+    let build_path = req.build.workspace.join(&req.build.build_dir);
+    if !build_path.join("CTestTestfile.cmake").is_file() {
+        return Err(format!(
+            "no CTestTestfile.cmake in {} (add `enable_testing()` and `add_test(...)` to CMakeLists.txt)",
+            build_path.display()
+        ));
+    }
+    let mut args = vec![
+        "--test-dir".to_string(),
+        build_path.display().to_string(),
+        "--output-on-failure".into(),
+        "--no-tests=error".into(),
+        "-C".into(),
+        req.build.build_type.clone(),
+    ];
+    if let Some(f) = req.filter.as_deref().filter(|f| !f.trim().is_empty()) {
+        args.extend(["-R".into(), f.to_string()]);
+    }
+    let mut cmd = Command::new(&ctest.path);
+    cmd.args(&args).current_dir(&req.build.workspace);
+    if ctest.source == ToolchainSource::Anvil {
+        ToolEnv::for_layout(layout).apply(&mut cmd);
+    }
+    let out = ctx
+        .run(&mut cmd, req.build.timeout, "ctest", None)
+        .map_err(|e| format!("failed to run ctest: {e}"))?;
+
+    let mut parts =
+        RunParts::new("ctest", "ctest", ctest.source, &req.build.workspace).captured(&out, req.build.timeout);
+    parts.tests = parse_ctest(&out.stdout);
+    parts.command = full_command(&ctest.path, &args);
+    parts.warnings = path_fallback_warning(layout, "ctest", &ctest).into_iter().collect();
+    if let Some(b) = build_report {
+        // Build warnings stay visible next to the test results.
+        parts.diagnostics = b.diagnostics;
+        parts.warnings.extend(b.warnings);
+        parts.duration += Duration::from_millis(b.duration_ms);
+        parts.compile_commands = b.compile_commands;
+    }
+    Ok(finish_report(ctx, parts))
+}
+
+// ---------------------------------------------------------------------------
+// Running and debugging programs
+// ---------------------------------------------------------------------------
+
+pub struct ProgramRequest {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub stdin: Option<String>,
+    pub timeout: Duration,
+    /// Run with the Anvil toolchain environment (toolchain DLLs on `PATH`).
+    /// Off by default so missing-DLL problems show up exactly as on another PC.
+    pub anvil_env: bool,
+}
+
+/// Resolve `program` against `cwd`, accepting a missing `.exe` suffix.
+pub fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf, String> {
+    let base = if program.is_absolute() {
+        program.to_path_buf()
+    } else {
+        cwd.join(program)
+    };
+    if base.is_file() {
+        return Ok(base);
+    }
+    if base.extension().is_none() {
+        let with_exe = base.with_extension("exe");
+        if with_exe.is_file() {
+            return Ok(with_exe);
+        }
+    }
+    Err(format!(
+        "program not found: {} (build it first with cc_build / rust_cargo)",
+        base.display()
+    ))
+}
+
+/// Run a built program with arguments/stdin and a timeout; decode Windows crash codes.
+pub fn run_program(
+    layout: &InstallLayout,
+    req: &ProgramRequest,
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    let program = resolve_program(&req.program, &req.cwd)?;
+    let mut cmd = Command::new(&program);
+    cmd.args(&req.args).current_dir(&req.cwd);
+    if req.anvil_env {
+        ToolEnv::for_layout(layout).apply(&mut cmd);
+    }
+    let name = program
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "program".into());
+    let out = ctx
+        .run(&mut cmd, req.timeout, &name, req.stdin.as_deref().map(str::as_bytes))
+        .map_err(|e| format!("failed to start {}: {e}", program.display()))?;
+    let source = if req.anvil_env {
+        ToolchainSource::Anvil
+    } else {
+        ToolchainSource::Path
+    };
+    let mut parts = RunParts::new(name, "program", source, &req.cwd).captured(&out, req.timeout);
+    parts.program = true;
+    parts.command = full_command(&program, &req.args);
+    Ok(finish_report(ctx, parts))
+}
+
+pub struct DebugRequest {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    /// `file:line` or a function name.
+    pub breakpoints: Vec<String>,
+    /// Extra LLDB commands run where the program stopped (`p x`, `frame select 1`, ...).
+    pub commands: Vec<String>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DebugReport {
+    pub ok: bool,
+    pub summary: String,
+    pub program: PathBuf,
+    #[serde(flatten)]
+    pub outcome: LldbOutcome,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    /// LLDB transcript (program output included), tail only unless `verbose`.
+    pub transcript: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// `file:line` → `breakpoint set --file F --line L`; anything else → `--name`.
+fn breakpoint_command(spec: &str) -> String {
+    let spec = spec.trim();
+    if let Some((file, line)) = spec.rsplit_once(':') {
+        if let Ok(line) = line.trim().parse::<u32>() {
+            if !file.is_empty() {
+                let file = Path::new(file).file_name().map(|f| f.to_string_lossy().into_owned());
+                return format!("breakpoint set --file \"{}\" --line {line}", file.unwrap_or_default());
+            }
+        }
+    }
+    format!("breakpoint set --name \"{spec}\"")
+}
+
+/// LLDB batch arguments: breakpoints, `run`, then backtrace + locals wherever the
+/// program stopped (breakpoint via `-o`, crash via `-k`).
+fn lldb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
+    let mut args = vec!["-b".to_string()];
+    let mut one = |flag: &str, cmd: String| {
+        args.push(flag.to_string());
+        args.push(cmd);
+    };
+    for bp in &req.breakpoints {
+        one("-o", breakpoint_command(bp));
+    }
+    one("-o", "run".into());
+    let inspect: Vec<String> = ["thread backtrace".to_string(), "frame variable".to_string()]
+        .into_iter()
+        .chain(req.commands.iter().cloned())
+        .collect();
+    if !req.breakpoints.is_empty() {
+        for c in &inspect {
+            one("-o", c.clone());
+        }
+    }
+    for c in &inspect {
+        one("-k", c.clone());
+    }
+    one("-k", "quit".into());
+    args.push("--".into());
+    args.push(program.display().to_string());
+    args.extend(req.args.iter().cloned());
+    args
+}
+
+fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Duration) -> String {
+    if cancelled {
+        return "debug session cancelled".into();
+    }
+    if timed_out {
+        return format!(
+            "debug session timed out after {}s (program still running? pass a larger timeout_secs)",
+            timeout.as_secs()
+        );
+    }
+    if !o.launched {
+        return "lldb could not launch the program; see transcript".into();
+    }
+    let top = o.backtrace.iter().find(|f| f.file.is_some()).or(o.backtrace.first());
+    let at = top
+        .map(|f| match (&f.file, f.line) {
+            (Some(file), Some(line)) => format!(" in {} ({file}:{line})", f.function),
+            _ => format!(" in {}", f.function),
+        })
+        .unwrap_or_default();
+    match (&o.stop_reason, o.exit_status) {
+        (Some(r), _) if r.starts_with("breakpoint") => format!("stopped at {r}{at}"),
+        (Some(r), _) => format!("crashed: {r}{at}"),
+        (None, Some(code)) => format!("program exited with status {code} (no crash)"),
+        (None, None) => "program finished; see transcript".into(),
+    }
+}
+
+/// Run a program under `lldb -b`: stops at breakpoints or crashes and returns the stop
+/// reason, a parsed backtrace and frame-0 locals.
+pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, String> {
+    let program = resolve_program(&req.program, &req.cwd)?;
+    let lldb = require_tool(layout, "lldb")?;
+    let warnings: Vec<String> = path_fallback_warning(layout, "lldb", &lldb).into_iter().collect();
+    let args = lldb_args(req, &program);
+    let mut cmd = Command::new(&lldb.path);
+    cmd.args(&args).current_dir(&req.cwd);
+    if lldb.source == ToolchainSource::Anvil {
+        ToolEnv::for_layout(layout).apply(&mut cmd);
+    }
+    let out = ctx
+        .run(&mut cmd, req.timeout, "lldb", None)
+        .map_err(|e| format!("failed to run lldb: {e}"))?;
+    let transcript = clean_text(&format!("{}\n{}", out.stdout, out.stderr));
+    let outcome = parse_lldb(&transcript);
+    let summary = debug_summary(&outcome, out.timed_out(), out.cancelled, req.timeout);
+    let limit = if ctx.verbose {
+        VERBOSE_OUTPUT_CHARS
+    } else {
+        DEBUG_TRANSCRIPT_CHARS
+    };
+    let (transcript, truncated) = truncate_tail(transcript.trim(), limit);
+    Ok(DebugReport {
+        ok: outcome.launched && !out.timed_out() && !out.cancelled,
+        summary,
+        program,
+        outcome,
+        warnings,
+        timed_out: out.timed_out(),
+        cancelled: out.cancelled,
+        duration_ms: out.elapsed.as_millis() as u64,
+        transcript,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// clang-format / clang-tidy
+// ---------------------------------------------------------------------------
+
 pub struct CcLintFormatRequest {
     pub workspace: PathBuf,
     pub tool: String,
@@ -573,7 +1206,11 @@ pub struct CcLintFormatRequest {
 }
 
 /// Run `clang-format` or `clang-tidy` on one or more C/C++ files.
-pub fn run_cc_lint_format(layout: &InstallLayout, req: &CcLintFormatRequest) -> Result<ToolchainRunReport, String> {
+pub fn run_cc_lint_format(
+    layout: &InstallLayout,
+    req: &CcLintFormatRequest,
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
     if req.files.is_empty() {
         return Err("at least one file path must be passed in `files`".into());
     }
@@ -586,23 +1223,19 @@ pub fn run_cc_lint_format(layout: &InstallLayout, req: &CcLintFormatRequest) -> 
             ))
         }
     };
-    let bin = resolve_tool(layout, tool_name)
-        .ok_or_else(|| format!("{tool_name} not found in Anvil toolchains or PATH (run `anvil install`)"))?;
+    let bin = require_tool(layout, tool_name)?;
     let warnings: Vec<String> = path_fallback_warning(layout, tool_name, &bin).into_iter().collect();
 
     let mut args: Vec<String> = Vec::new();
     match (tool_name, req.mode.as_str()) {
         ("clang-format", "fix") => args.push("-i".into()),
         ("clang-format", "check") => args.extend(["--dry-run".into(), "--Werror".into()]),
-        ("clang-tidy", "fix") => {
+        ("clang-tidy", mode @ ("fix" | "check")) => {
             if let Some(bd) = &req.build_dir {
                 args.extend(["-p".into(), bd.clone()]);
             }
-            args.push("--fix".into());
-        }
-        ("clang-tidy", "check") => {
-            if let Some(bd) = &req.build_dir {
-                args.extend(["-p".into(), bd.clone()]);
+            if mode == "fix" {
+                args.push("--fix".into());
             }
         }
         (_, mode) => return Err(format!("unsupported mode '{mode}' (expected: check, fix)")),
@@ -615,238 +1248,22 @@ pub fn run_cc_lint_format(layout: &InstallLayout, req: &CcLintFormatRequest) -> 
         ToolEnv::for_layout(layout).apply(&mut cmd);
     }
 
-    let out = run_with_timeout(&mut cmd, req.timeout).map_err(|e| format!("failed to run {tool_name}: {e}"))?;
-    let diagnostics = parse_clang_diagnostics(&format!("{}\n{}", out.stdout, out.stderr));
-    let (stdout, t1) = truncate_output(&out.stdout, MAX_OUTPUT_CHARS);
-    let (stderr, t2) = truncate_output(&out.stderr, MAX_OUTPUT_CHARS);
-    let mut full = vec![bin.path.display().to_string()];
-    full.extend(args);
-
-    Ok(ToolchainRunReport {
-        ok: out.success(),
-        tool: tool_name.into(),
-        toolchain: bin.source,
-        warnings,
-        command: full,
-        cwd: req.workspace.clone(),
-        exit_code: out.status.and_then(|s| s.code()),
-        timed_out: out.timed_out(),
-        duration_ms: out.elapsed.as_millis() as u64,
-        diagnostics,
-        compile_commands: None,
-        stdout,
-        stderr,
-        truncated: t1 || t2,
-    })
-}
-
-/// Parse Cargo `--message-format=json*` lines into clean structured diagnostics.
-pub fn parse_cargo_json_diagnostics(raw: &str) -> (Vec<CompilerDiagnostic>, String) {
-    let mut diags = Vec::new();
-    let mut non_json_lines = Vec::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            if !trimmed.is_empty() {
-                non_json_lines.push(line);
-            }
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            non_json_lines.push(line);
-            continue;
-        };
-        match val.get("reason").and_then(Value::as_str) {
-            Some("compiler-message") => {}
-            Some("compiler-artifact" | "build-script-executed" | "build-finished") => continue,
-            _ => {
-                // Not a Cargo JSON message (e.g. JSON printed by a test): preserve in stdout.
-                non_json_lines.push(line);
-                continue;
-            }
-        }
-        let Some(msg) = val.get("message") else {
-            continue;
-        };
-        let level = msg.get("level").and_then(Value::as_str).unwrap_or("info").to_string();
-        if level == "failure-note" {
-            continue;
-        }
-        let text = msg.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-        let code = msg.pointer("/code/code").and_then(Value::as_str).map(str::to_string);
-        let primary = msg.get("spans").and_then(Value::as_array).and_then(|spans| {
-            spans
-                .iter()
-                .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
-                .or_else(|| spans.first())
-        });
-        let file = primary
-            .and_then(|s| s.get("file_name"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let line_no = primary
-            .and_then(|s| s.get("line_start"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32);
-        let col_no = primary
-            .and_then(|s| s.get("column_start"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32);
-
-        let diag = CompilerDiagnostic {
-            file,
-            line: line_no,
-            col: col_no,
-            level,
-            code,
-            message: text,
-        };
-        if diags.len() < MAX_DIAGNOSTICS && !diags.contains(&diag) {
-            diags.push(diag);
-        }
-    }
-
-    (diags, non_json_lines.join("\n"))
-}
-
-/// Parse Clang / clang-tidy lines of the form `<file>:<line>:<col>: <error|warning|note>: <message>`.
-pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        if out.len() >= MAX_DIAGNOSTICS {
-            break;
-        }
-        if let Some(diag) = parse_clang_line(line) {
-            out.push(diag);
-        }
-    }
-    out
-}
-
-fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
-    for level in ["fatal error", "error", "warning"] {
-        let marker = format!(": {level}: ");
-        let Some((lhs, rhs)) = line.split_once(&marker) else {
-            continue;
-        };
-        // lhs is `<file>:<line>:<col>` or `<file>:<line>`; the file may itself
-        // contain ':' (Windows `C:\...`), so peel numbers off the right only.
-        let Some((rest, last)) = lhs.rsplit_once(':') else {
-            continue;
-        };
-        let Ok(last) = last.trim().parse::<u32>() else {
-            continue;
-        };
-        let with_line = rest
-            .rsplit_once(':')
-            .and_then(|(file, l)| Some((file, l.trim().parse::<u32>().ok()?)));
-        let (file, line_no, col_no) = match with_line {
-            Some((file, l)) if !file.is_empty() => (file, l, Some(last)),
-            _ => (rest, last, None),
-        };
-        if file.trim().is_empty() {
-            continue;
-        }
-        return Some(CompilerDiagnostic {
-            file: Some(file.to_string()),
-            line: Some(line_no),
-            col: col_no,
-            level: if level == "fatal error" {
-                "error".into()
-            } else {
-                level.into()
-            },
-            code: None,
-            message: rhs.trim().to_string(),
-        });
-    }
-    None
-}
-
-fn truncate_output(text: &str, max_chars: usize) -> (String, bool) {
-    if text.len() <= max_chars {
-        return (text.to_string(), false);
-    }
-    // Keep the tail (compiler errors and test summaries are usually at the end).
-    let mut start = text.len() - max_chars;
-    while !text.is_char_boundary(start) && start < text.len() {
-        start += 1;
-    }
-    (format!("...[truncated]...\n{}", &text[start..]), true)
+    let out = ctx
+        .run(&mut cmd, req.timeout, tool_name, None)
+        .map_err(|e| format!("failed to run {tool_name}: {e}"))?;
+    let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", out.stdout, out.stderr));
+    absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+    let label = format!("{tool_name} {}", req.mode);
+    let mut parts = RunParts::new(label, tool_name, bin.source, &req.workspace).captured(&out, req.timeout);
+    parts.warnings = warnings;
+    parts.command = full_command(&bin.path, &args);
+    parts.diagnostics = diagnostics;
+    Ok(finish_report(ctx, parts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_cargo_compiler_messages() {
-        let sample = concat!(
-            "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"demo\"}}\n",
-            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0425\"},\"message\":\"cannot find value `x`\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":4,\"column_start\":9,\"is_primary\":true}]}}\n",
-            "{\"reason\":\"build-finished\",\"success\":false}\n"
-        );
-        let (diags, rest) = parse_cargo_json_diagnostics(sample);
-        assert!(rest.is_empty());
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].file.as_deref(), Some("src/main.rs"));
-        assert_eq!(diags[0].line, Some(4));
-        assert_eq!(diags[0].col, Some(9));
-        assert_eq!(diags[0].code.as_deref(), Some("E0425"));
-    }
-
-    #[test]
-    fn parses_windows_and_unix_clang_lines() {
-        let sample = "C:\\proj\\main.c:12:5: error: use of undeclared identifier 'foo'\n/src/app.cpp:3:1: warning: unused variable 'x'\n";
-        let diags = parse_clang_diagnostics(sample);
-        assert_eq!(diags.len(), 2);
-        assert_eq!(diags[0].file.as_deref(), Some(r"C:\proj\main.c"));
-        assert_eq!(diags[0].line, Some(12));
-        assert_eq!(diags[0].col, Some(5));
-        assert_eq!(diags[0].level, "error");
-        assert_eq!(diags[1].file.as_deref(), Some("/src/app.cpp"));
-        assert_eq!(diags[1].level, "warning");
-    }
-
-    #[test]
-    fn parses_clang_lines_without_column() {
-        let sample = "C:\\proj\\main.c:7: error: boom\n/src/a.c:3: warning: hm\nerror: no location\n";
-        let diags = parse_clang_diagnostics(sample);
-        assert_eq!(diags.len(), 2, "{diags:?}");
-        assert_eq!(diags[0].file.as_deref(), Some(r"C:\proj\main.c"));
-        assert_eq!((diags[0].line, diags[0].col), (Some(7), None));
-        assert_eq!(diags[1].file.as_deref(), Some("/src/a.c"));
-        assert_eq!((diags[1].line, diags[1].col), (Some(3), None));
-    }
-
-    #[test]
-    fn parses_cargo_test_json_separating_harness_and_deduplicating() {
-        let warn = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"code\":{\"code\":\"unused_variables\"},\"message\":\"unused variable: `x`\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":2,\"column_start\":9,\"is_primary\":true}]}}\n";
-        let sample = format!(
-            concat!(
-                "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"demo\"}}}}\n",
-                "{warn}",
-                "{warn}",
-                "{{\"reason\":\"build-finished\",\"success\":true}}\n",
-                "running 1 test\n",
-                "{{\"custom_test_output\":true}}\n",
-                "test works ... ok\n",
-                "test result: ok. 1 passed; 0 failed; 0 ignored\n",
-            ),
-            warn = warn
-        );
-        let (diags, rest) = parse_cargo_json_diagnostics(&sample);
-        assert_eq!(diags.len(), 1, "duplicate lib/test diagnostic should be deduplicated");
-        assert_eq!(diags[0].level, "warning");
-        assert_eq!(diags[0].code.as_deref(), Some("unused_variables"));
-        assert_eq!(diags[0].file.as_deref(), Some("src/lib.rs"));
-        assert_eq!(diags[0].line, Some(2));
-        assert!(rest.contains("running 1 test"), "{rest}");
-        assert!(rest.contains("{\"custom_test_output\":true}"), "{rest}");
-        assert!(rest.contains("test result: ok."), "{rest}");
-        assert!(!rest.contains("compiler-message"), "{rest}");
-    }
 
     #[test]
     fn resolve_tool_distinguishes_anvil_and_path_sources() {
@@ -913,6 +1330,20 @@ mod tests {
     }
 
     #[test]
+    fn cmake_seeds_warning_flags_unless_user_sets_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let seeded = cmake_flag_init_args(&[]);
+        assert_eq!(seeded.len(), 2);
+        assert!(
+            seeded[1].starts_with("-DCMAKE_CXX_FLAGS_INIT=-Wall -Wextra"),
+            "{seeded:?}"
+        );
+        assert!(cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS=-O2"])).is_empty());
+        assert!(cmake_flag_init_args(&s(&["-DCMAKE_C_FLAGS_DEBUG:STRING=-g3"])).is_empty());
+        assert_eq!(cmake_flag_init_args(&s(&["-DBUILD_TESTING=ON"])).len(), 2);
+    }
+
+    #[test]
     fn single_file_static_link_defaults_safely() {
         let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         // C++ defaults to -static so standalone Windows .exe runs without libc++.dll/libunwind.dll.
@@ -955,5 +1386,146 @@ mod tests {
             resolve_single_file_static_link(true, None, &s(&["-static"])),
             StaticLinkDecision::Skip
         );
+    }
+
+    fn diag(level: &str, msg: &str) -> CompilerDiagnostic {
+        let (mut d, _) = parse_cargo_json_diagnostics(&format!(
+            "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"{level}\",\"message\":\"{msg}\",\"spans\":[{{\"file_name\":\"src/a.rs\",\"line_start\":3,\"column_start\":5,\"is_primary\":true}}],\"children\":[]}}}}"
+        ));
+        d.remove(0)
+    }
+
+    #[test]
+    fn report_summarizes_and_drops_redundant_output() {
+        let ok_status = Command::new("cmd").args(["/C", "exit 0"]).status().unwrap();
+        let fail_status = Command::new("cmd").args(["/C", "exit 1"]).status().unwrap();
+        let ctx = CallContext::default();
+        let base = |status| {
+            let mut p = RunParts::new("cargo check", "cargo", ToolchainSource::Anvil, Path::new("C:\\w"));
+            p.status = Some(status);
+            p.stdout = "line1\r\nline2\r\n".into();
+            p.stderr = "Compiling x\r\n".into();
+            p
+        };
+
+        let mut p = base(ok_status);
+        p.diagnostics = vec![diag("warning", "unused variable: `x`")];
+        let r = finish_report(&ctx, p);
+        assert!(r.ok);
+        assert_eq!((r.error_count, r.warning_count), (0, 1));
+        assert!(
+            r.summary
+                .starts_with("cargo check succeeded, 1 warning. First warning: src/a.rs:3:5"),
+            "{}",
+            r.summary
+        );
+        assert!(
+            r.stdout.is_empty() && r.stderr.is_empty() && r.truncated,
+            "success drops raw output"
+        );
+
+        let mut p = base(fail_status);
+        p.diagnostics = vec![diag("error", "mismatched types")];
+        let r = finish_report(&ctx, p);
+        assert!(!r.ok);
+        assert!(
+            r.summary
+                .contains("failed with 1 error. First error: src/a.rs:3:5: mismatched types"),
+            "{}",
+            r.summary
+        );
+        assert!(r.stdout.is_empty() && r.truncated, "diagnostics explain the failure");
+
+        let r = finish_report(&ctx, base(fail_status));
+        assert!(r.summary.contains("without structured diagnostics"), "{}", r.summary);
+        assert_eq!(
+            r.stdout, "line1\nline2",
+            "unexplained failure keeps output, CRs stripped"
+        );
+
+        let verbose = CallContext {
+            verbose: true,
+            ..CallContext::default()
+        };
+        let r = finish_report(&verbose, base(ok_status));
+        assert_eq!(r.stderr, "Compiling x", "verbose keeps output");
+
+        let mut p = base(fail_status);
+        p.tests = Some(TestSummary {
+            passed: 2,
+            failed: 1,
+            ignored: 0,
+            failures: vec![TestFailure {
+                name: "tests::t".into(),
+                message: "assertion failed\nleft: 1".into(),
+                file: None,
+                line: None,
+                col: None,
+                output: None,
+            }],
+        });
+        let r = finish_report(&ctx, p);
+        assert_eq!(
+            r.summary,
+            "cargo check: 1 of 3 tests failed. First failure: tests::t: assertion failed"
+        );
+    }
+
+    #[test]
+    fn program_reports_decode_crashes() {
+        let crash = Command::new("cmd").args(["/C", "exit -1073741819"]).status().unwrap();
+        let mut p = RunParts::new("crash.exe", "program", ToolchainSource::Path, Path::new("C:\\w"));
+        p.program = true;
+        p.status = Some(crash);
+        p.stdout = "before\r\n".into();
+        let r = finish_report(&CallContext::default(), p);
+        assert!(r.crash.as_deref().unwrap().contains("access violation"), "{r:?}");
+        assert!(
+            r.summary.starts_with("program crashed: access violation"),
+            "{}",
+            r.summary
+        );
+        assert_eq!(r.stdout, "before", "program output is always kept");
+    }
+
+    #[test]
+    fn lldb_arguments_cover_breakpoints_and_crashes() {
+        let req = DebugRequest {
+            program: PathBuf::from("app.exe"),
+            args: vec!["--x".into()],
+            cwd: PathBuf::from("C:\\w"),
+            breakpoints: vec!["C:\\w\\src\\main.cpp:7".into(), "compute".into()],
+            commands: vec!["p total".into()],
+            timeout: Duration::from_secs(5),
+        };
+        let args = lldb_args(&req, Path::new("C:\\w\\app.exe"));
+        let joined = args.join(" | ");
+        assert!(joined.starts_with("-b | -o | breakpoint set --file \"main.cpp\" --line 7 | -o | breakpoint set --name \"compute\" | -o | run"), "{joined}");
+        assert!(
+            joined.contains("-o | p total") && joined.contains("-k | p total"),
+            "{joined}"
+        );
+        assert!(joined.ends_with("-k | quit | -- | C:\\w\\app.exe | --x"), "{joined}");
+
+        let no_bp = DebugRequest {
+            breakpoints: vec![],
+            commands: vec![],
+            ..req
+        };
+        let args = lldb_args(&no_bp, Path::new("app.exe"));
+        assert_eq!(args.iter().filter(|a| *a == "-o").count(), 1, "only `run`: {args:?}");
+    }
+
+    #[test]
+    fn resolve_program_accepts_missing_exe_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("app.exe"), b"x").unwrap();
+        assert_eq!(
+            resolve_program(Path::new("app"), tmp.path()).unwrap(),
+            tmp.path().join("app.exe")
+        );
+        assert!(resolve_program(Path::new("nope"), tmp.path())
+            .unwrap_err()
+            .contains("program not found"));
     }
 }

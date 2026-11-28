@@ -127,6 +127,13 @@ pub struct DiagnosticItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     pub message: String,
+    /// Related locations (`relatedInformation`): "file:line:col: message".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+    /// Titles of quick fixes the server offers for this diagnostic
+    /// (apply them with `lsp_code_actions`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

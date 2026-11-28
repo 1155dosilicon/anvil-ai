@@ -1,42 +1,228 @@
 //! MCP JSON-RPC 2.0 over stdio (newline-delimited JSON messages).
+//!
+//! Tool calls run on a worker thread while the main loop keeps reading stdin, so
+//! `notifications/cancelled` can stop a long build and `notifications/progress`
+//! can be streamed back (when the client sends a `progressToken`). Other requests
+//! that arrive during a tool call are answered afterwards, in order (`ping` is
+//! answered at once).
 
-use std::io::{BufRead, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::tools::ToolRegistry;
+use crate::toolchain::CallContext;
+use crate::tools::{ToolCallOutcome, ToolRegistry};
 
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
+const SKILL_URI_PREFIX: &str = "anvil://skills/";
+
+/// Sent in `initialize`: how an agent should drive this server.
+pub const INSTRUCTIONS: &str = "Anvil: offline native toolchain for Windows x86_64 (Clang/LLVM, Rust, CMake/Ninja/CTest, LLDB, clangd, rust-analyzer). \
+All line and column numbers are 1-based; returned file paths are absolute. \
+Workflow: build with rust_cargo (check/build/test/clippy) or cc_build (CMake project, or `files` for a few sources); \
+read `summary` first, then `diagnostics` (each may carry `label`, `notes` with help, and `fixes` = exact replacement edits you can apply). \
+Test with rust_cargo action=test or cc_test (structured `tests.failures`). Run binaries with run_program; on a crash use debug_run for a backtrace. \
+Navigate/refactor with lsp_hover, lsp_definition, lsp_references, lsp_symbols, lsp_rename and lsp_code_actions. \
+If a response has `indexing` or `complete: false`, the language server was still loading: call again. \
+Raw stdout/stderr are dropped on success and shortened on failure; pass verbose: true to see them. \
+Coding guides: skill_list / skill_read (also exposed as MCP prompts and resources).";
+
+type Shared<'a, W> = Arc<Mutex<&'a mut W>>;
+
+fn write_msg<W: Write>(writer: &Mutex<&mut W>, msg: &Value) -> io::Result<()> {
+    let mut encoded = serde_json::to_string(msg).expect("JSON-RPC message serializes");
+    encoded.push('\n');
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    w.write_all(encoded.as_bytes())?;
+    w.flush()
+}
+
 /// Run the MCP stdio loop reading line-delimited JSON-RPC from `reader` and writing responses to `writer`.
-pub fn serve_stdio<R: BufRead, W: Write>(
+pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     registry: &ToolRegistry,
-) -> std::io::Result<()> {
-    let mut line = String::new();
+) -> io::Result<()> {
+    let writer: Shared<'_, W> = Arc::new(Mutex::new(writer));
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+
+    thread::scope(|scope| -> io::Result<()> {
+        let reader_handle = scope.spawn(move || -> io::Result<()> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && line_tx.send(trimmed.to_string()).is_err() {
+                    return Ok(());
+                }
+            }
+        });
+
+        let mut queue: VecDeque<String> = VecDeque::new();
+        loop {
+            let line = match queue.pop_front() {
+                Some(l) => l,
+                None => match line_rx.recv() {
+                    Ok(l) => l,
+                    Err(_) => break,
+                },
+            };
+            if let Some(call) = parse_tool_call(&line) {
+                run_tool_call(scope, registry, &writer, &line_rx, &mut queue, call)?;
+                continue;
+            }
+            if let Some(response) = handle_line(&line, registry) {
+                write_msg(&writer, &response)?;
+            }
+        }
+        reader_handle.join().unwrap_or(Ok(()))
+    })
+}
+
+struct ToolCall {
+    id: Value,
+    name: String,
+    args: Value,
+    progress_token: Option<Value>,
+}
+
+fn parse_tool_call(raw: &str) -> Option<ToolCall> {
+    let msg: Value = serde_json::from_str(raw).ok()?;
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let id = msg.get("id").cloned()?;
+    let params = msg.get("params")?;
+    Some(ToolCall {
+        id,
+        name: params.get("name")?.as_str()?.to_string(),
+        args: params.get("arguments").cloned().unwrap_or_else(|| json!({})),
+        progress_token: params.pointer("/_meta/progressToken").cloned(),
+    })
+}
+
+/// `notifications/cancelled` for request `id`?
+fn cancels(raw: &str, id: &Value) -> bool {
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+        && msg.pointer("/params/requestId") == Some(id)
+}
+
+fn is_ping(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .is_some_and(|m| m.get("method").and_then(Value::as_str) == Some("ping") && m.get("id").is_some())
+}
+
+fn tool_result(id: Value, outcome: &ToolCallOutcome) -> Value {
+    // Compact JSON: pretty-printing costs agents ~30% more tokens for nothing.
+    let text = serde_json::to_string(&outcome.payload).expect("tool payload serializes");
+    json_ok(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": outcome.is_error
+        }),
+    )
+}
+
+fn run_tool_call<'scope, 'env, W: Write + Send>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    registry: &'env ToolRegistry,
+    writer: &Shared<'_, W>,
+    line_rx: &mpsc::Receiver<String>,
+    queue: &mut VecDeque<String>,
+    call: ToolCall,
+) -> io::Result<()> {
+    let (progress_tx, progress_rx) = mpsc::channel::<String>();
+    let mut ctx = CallContext::default();
+    if call.progress_token.is_some() {
+        let tx = Mutex::new(progress_tx);
+        ctx.progress = Some(Arc::new(move |msg: &str| {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(msg.to_string());
+        }));
+    }
+    let cancel = Arc::clone(&ctx.cancel);
+    let ToolCall {
+        id,
+        name,
+        args,
+        progress_token,
+    } = call;
+    let worker = scope.spawn(move || registry.call_tool_with(&name, &args, &ctx));
+
+    let mut progress_n: u64 = 0;
+    let mut stdin_open = true;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        for msg in progress_rx.try_iter() {
+            if let Some(token) = &progress_token {
+                progress_n += 1;
+                write_msg(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": { "progressToken": token, "progress": progress_n, "message": msg }
+                    }),
+                )?;
+            }
+        }
+        if worker.is_finished() {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if !stdin_open {
+            thread::sleep(Duration::from_millis(20));
             continue;
         }
-        if let Some(response) = handle_line(trimmed, registry) {
-            let mut encoded = serde_json::to_string(&response).expect("JSON-RPC response serializes");
-            encoded.push('\n');
-            writer.write_all(encoded.as_bytes())?;
-            writer.flush()?;
+        match line_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(l) if cancels(&l, &id) => cancel.store(true, Ordering::Relaxed),
+            Ok(l) if is_ping(&l) => {
+                if let Some(resp) = handle_line(&l, registry) {
+                    write_msg(writer, &resp)?;
+                }
+            }
+            Ok(l) => queue.push_back(l),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
         }
+    }
+    let outcome = worker
+        .join()
+        .unwrap_or_else(|_| ToolCallOutcome::err_internal("tool panicked"));
+    // A cancelled request gets no response (MCP spec).
+    if !cancel.load(Ordering::Relaxed) {
+        write_msg(writer, &tool_result(id, &outcome))?;
     }
     Ok(())
 }
 
+impl ToolCallOutcome {
+    fn err_internal(message: &str) -> Self {
+        Self {
+            payload: json!({ "ok": false, "error": message }),
+            is_error: true,
+        }
+    }
+}
+
+fn skill_resource_uri(name: &str) -> String {
+    format!("{SKILL_URI_PREFIX}{name}")
+}
+
 /// Process one JSON-RPC line and return `Some(response)` for requests, or `None` for notifications.
+/// (`tools/call` is executed synchronously here, without cancellation or progress.)
 pub fn handle_line(raw: &str, registry: &ToolRegistry) -> Option<Value> {
     let msg: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -78,13 +264,15 @@ pub fn handle_line(raw: &str, registry: &ToolRegistry) -> Option<Value> {
                 json!({
                     "protocolVersion": version,
                     "capabilities": {
-                        "tools": {}
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {}
                     },
                     "serverInfo": {
                         "name": "anvil",
                         "version": anvil_core::ANVIL_VERSION
                     },
-                    "instructions": "Anvil offline native toolchain server (Clang/LLVM, Rust, CMake/Ninja, clangd, rust-analyzer, and coding skills). All line and column numbers are 1-based."
+                    "instructions": INSTRUCTIONS
                 }),
             ))
         }
@@ -96,14 +284,60 @@ pub fn handle_line(raw: &str, registry: &ToolRegistry) -> Option<Value> {
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let outcome = registry.call_tool(name, &args);
-            let text = serde_json::to_string_pretty(&outcome.payload).expect("tool payload serializes");
-            Some(json_ok(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": outcome.is_error
-                }),
-            ))
+            Some(tool_result(id, &outcome))
+        }
+        "resources/list" => {
+            let resources: Vec<Value> = registry
+                .skill_catalog()
+                .into_iter()
+                .map(|(name, title, description)| {
+                    json!({
+                        "uri": skill_resource_uri(&name),
+                        "name": name,
+                        "title": title,
+                        "description": description,
+                        "mimeType": "text/markdown"
+                    })
+                })
+                .collect();
+            Some(json_ok(id, json!({ "resources": resources })))
+        }
+        "resources/templates/list" => Some(json_ok(id, json!({ "resourceTemplates": [] }))),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let skill = uri
+                .strip_prefix(SKILL_URI_PREFIX)
+                .and_then(|name| registry.read_skill(name));
+            match skill {
+                Some((_, _, text)) => Some(json_ok(
+                    id,
+                    json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }] }),
+                )),
+                None => Some(json_error(id, -32002, format!("Resource not found: {uri}"))),
+            }
+        }
+        "prompts/list" => {
+            let prompts: Vec<Value> = registry
+                .skill_catalog()
+                .into_iter()
+                .map(|(name, title, description)| {
+                    json!({ "name": name, "title": title, "description": description, "arguments": [] })
+                })
+                .collect();
+            Some(json_ok(id, json!({ "prompts": prompts })))
+        }
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            match registry.read_skill(name) {
+                Some((_, description, text)) => Some(json_ok(
+                    id,
+                    json!({
+                        "description": description,
+                        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+                    }),
+                )),
+                None => Some(json_error(id, -32602, format!("Unknown prompt: {name}"))),
+            }
         }
         other => Some(json_error(id, -32601, format!("Method not found: {other}"))),
     }

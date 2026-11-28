@@ -44,6 +44,9 @@ pub const MANAGED_TOOLS: &[ManagedTool] = &[
     tool("cargo-clippy", "rust"),
     tool("rust-analyzer", "rust"),
     tool("rustdoc", "rust"),
+    // binutils `dlltool` from `rust-mingw` (see `binutils_dlltool`): import libraries for
+    // `raw-dylib` that GNU ld links correctly next to MinGW's own import libraries.
+    tool("dlltool", "rust"),
     // Build tools
     tool("cmake", "build-tools"),
     tool("ctest", "build-tools"),
@@ -94,8 +97,38 @@ pub fn toolchain_bin_dirs(layout: &InstallLayout) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The binutils `dlltool` shipped by `rust-mingw` (self-contained MinGW of the
+/// `x86_64-pc-windows-gnu` toolchain).
+///
+/// `llvm/bin/dlltool.exe` is LLVM's `llvm-dlltool`: its short-format import
+/// libraries make GNU ld (the self-contained linker of `windows-gnu`) emit a broken
+/// import table when the same DLL is also imported through MinGW's binutils-made
+/// `libkernel32.a` - binaries then crash at startup (DEP violation in std's TLS
+/// init, e.g. any program using `tokio`/`windows-sys` >= 0.60).
+pub fn binutils_dlltool(layout: &InstallLayout) -> PathBuf {
+    layout
+        .toolchain_dir("rust")
+        .join("lib")
+        .join("rustlib")
+        .join("x86_64-pc-windows-gnu")
+        .join("bin")
+        .join("self-contained")
+        .join(format!("dlltool{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// llvm-mingw's assembler driver, used by the binutils `dlltool` (it has no `as` of its own).
+pub fn llvm_mingw_as(layout: &InstallLayout) -> PathBuf {
+    layout
+        .toolchain_dir("llvm")
+        .join("bin")
+        .join(format!("x86_64-w64-mingw32-as{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// Candidate locations of the real binary, preferred toolchain first.
 pub fn real_tool_candidates(layout: &InstallLayout, tool: &ManagedTool) -> Vec<PathBuf> {
+    if tool.name == "dlltool" {
+        return vec![binutils_dlltool(layout)];
+    }
     let file = format!("{}{}", tool.name, std::env::consts::EXE_SUFFIX);
     std::iter::once(tool.toolchain)
         .chain(TOOLCHAINS.iter().copied().filter(|tc| *tc != tool.toolchain))

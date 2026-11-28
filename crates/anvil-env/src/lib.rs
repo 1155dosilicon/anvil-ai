@@ -11,6 +11,7 @@
 pub mod dispatch;
 pub mod doctor;
 pub mod error;
+pub mod net;
 pub mod process;
 pub mod shell;
 pub mod shim;

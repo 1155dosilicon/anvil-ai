@@ -107,6 +107,11 @@ pub fn run(args: &BundleArgs) -> Result<Outcome> {
                     cache_dir,
                     level: a.level,
                     dry_run: a.dry_run,
+                    crates_projects: a
+                        .crates_projects
+                        .iter()
+                        .map(|p| absolutize(p))
+                        .collect::<std::result::Result<_, _>>()?,
                 },
             )?;
             let mut human = String::new();
@@ -122,6 +127,16 @@ pub fn run(args: &BundleArgs) -> Result<Outcome> {
                     "  {:<12} {:<15} {:<24} {}",
                     item.id, item.platform, item.version, item.status
                 );
+            }
+            if let Some(c) = &report.crates {
+                for f in c.curated.iter().chain(&c.projects).filter(|f| !f.ok) {
+                    let _ = writeln!(
+                        human,
+                        "  warning: crates: {} not fetched: {}",
+                        f.name,
+                        f.error.as_deref().unwrap_or("?")
+                    );
+                }
             }
             Ok(Outcome {
                 json: Some(json!({ "ok": report.ok, "command": "bundle sync", "report": report })),

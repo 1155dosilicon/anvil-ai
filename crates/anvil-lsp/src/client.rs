@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,12 +13,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::edit::{apply_workspace_edit, touched_files};
 use crate::error::{LspError, Result};
 use crate::protocol::{read_message, write_message};
 use crate::types::{
     severity_name, symbol_kind_name, DiagnosticItem, HoverInfo, LanguageKind, LocationItem, SymbolItem,
 };
 use crate::uri::{normalize_uri, path_to_uri, uri_to_path};
+
+/// How long a rust-analyzer that never sends `experimental/serverStatus` is
+/// considered "starting up" before falling back to `$/progress` tracking.
+const STATUS_GRACE: Duration = Duration::from_secs(20);
 
 /// Specification for launching a language server process.
 #[derive(Debug, Clone)]
@@ -39,10 +45,30 @@ enum SyncState {
     Changed,
 }
 
+/// Result of [`LspClient::diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsResult {
+    pub items: Vec<DiagnosticItem>,
+    /// `false` when the wait ended before the server finished analysing (cold start,
+    /// slow `cargo check`): the list may be missing entries, so call again.
+    pub complete: bool,
+}
+
 #[derive(Default)]
 struct DiagStore {
     by_uri: HashMap<String, (u64, Vec<DiagnosticItem>)>,
+    /// Raw LSP diagnostics per URI (sent back as `codeAction` context).
+    raw_by_uri: HashMap<String, Vec<Value>>,
     seq: u64,
+    /// `experimental/serverStatus` (rust-analyzer) was received at least once.
+    status_seen: bool,
+    /// Last `quiescent` flag from `experimental/serverStatus`.
+    quiescent: bool,
+    status_message: Option<String>,
+    /// Non-flycheck `$/progress` tokens in flight → title (indexing, loading, ...).
+    active_progress: HashMap<String, String>,
+    /// Files changed by server-initiated `workspace/applyEdit` requests.
+    applied_files: Vec<PathBuf>,
     /// Number of `rust-analyzer/flycheck/*` progress runs currently in flight.
     flycheck_active: usize,
     /// Incremented each time a `rust-analyzer/flycheck/*` progress run finishes.
@@ -68,6 +94,9 @@ pub struct LspClient {
     shared: Arc<SharedState>,
     open_docs: Mutex<HashMap<String, OpenDoc>>,
     uses_flycheck: bool,
+    /// rust-analyzer: readiness comes from `experimental/serverStatus`.
+    expects_status: Arc<AtomicBool>,
+    started: Instant,
     last_used: Mutex<Instant>,
     _reader: Option<JoinHandle<()>>,
     _stderr: Option<JoinHandle<()>>,
@@ -111,6 +140,7 @@ impl LspClient {
         let reader = thread::spawn(move || {
             reader_loop(stdout, reader_shared, reader_stdin);
         });
+        let expects_status = Arc::new(AtomicBool::new(false));
 
         let stderr_handle = stderr.map(|mut err| {
             thread::spawn(move || {
@@ -132,6 +162,8 @@ impl LspClient {
             shared,
             open_docs: Mutex::new(HashMap::new()),
             uses_flycheck: false,
+            expects_status,
+            started: Instant::now(),
             last_used: Mutex::new(Instant::now()),
             _reader: Some(reader),
             _stderr: stderr_handle,
@@ -157,13 +189,32 @@ impl LspClient {
                     "definition": { "linkSupport": true },
                     "references": {},
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-                    "publishDiagnostics": { "relatedInformation": true },
-                    "synchronization": { "didSave": true }
+                    // `codeActionsInline`: clangd attaches its quick fixes to each diagnostic.
+                    "publishDiagnostics": { "relatedInformation": true, "codeActionsInline": true },
+                    "synchronization": { "didSave": true },
+                    "rename": { "prepareSupport": false },
+                    "codeAction": {
+                        "isPreferredSupport": true,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                                             "refactor.rewrite", "source", "source.organizeImports"]
+                            }
+                        }
+                    }
                 },
                 "workspace": {
                     "symbol": {},
-                    "workspaceFolders": true
-                }
+                    "workspaceFolders": true,
+                    "applyEdit": true,
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"]
+                    },
+                    "executeCommand": {}
+                },
+                // rust-analyzer: report readiness via `experimental/serverStatus`.
+                "experimental": { "serverStatusNotification": true }
             },
             "clientInfo": {
                 "name": "anvil",
@@ -177,9 +228,72 @@ impl LspClient {
             .and_then(Value::as_str)
             .unwrap_or("");
         client.uses_flycheck = kind == LanguageKind::Rust && server_name.eq_ignore_ascii_case("rust-analyzer");
+        client.expects_status.store(client.uses_flycheck, Ordering::Relaxed);
 
         client.notify("initialized", json!({}))?;
         Ok(client)
+    }
+
+    /// Why the server cannot give complete answers yet (`None` = ready).
+    ///
+    /// rust-analyzer reports readiness explicitly (`experimental/serverStatus`
+    /// `quiescent`); for other servers any in-flight `$/progress` (clangd background
+    /// indexing) counts as busy.
+    pub fn busy(&self) -> Option<String> {
+        let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        self.busy_locked(&store)
+    }
+
+    fn busy_locked(&self, store: &DiagStore) -> Option<String> {
+        let server = self.kind.server_tool();
+        if self.expects_status.load(Ordering::Relaxed) {
+            if store.status_seen {
+                if !store.quiescent {
+                    let detail = store
+                        .status_message
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                        .map(|m| format!(": {}", m.trim()))
+                        .unwrap_or_default();
+                    return Some(format!("{server} is still loading/indexing the workspace{detail}"));
+                }
+                return None;
+            }
+            // Servers that never send a status fall back to progress tracking after a grace period.
+            if self.started.elapsed() < STATUS_GRACE {
+                return Some(format!("{server} is starting up"));
+            }
+        }
+        if store.active_progress.is_empty() {
+            return None;
+        }
+        let mut titles: Vec<&str> = store.active_progress.values().map(String::as_str).collect();
+        titles.sort_unstable();
+        titles.dedup();
+        Some(format!("{server} is still working ({})", titles.join(", ")))
+    }
+
+    /// Wait up to `budget` for [`Self::busy`] to clear; returns `true` when ready.
+    pub fn wait_ready(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.busy_locked(&store).is_none() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            // Re-check at least every 250 ms (the status grace period elapses without a notification).
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            let (guard, _) = self
+                .shared
+                .diag_cv
+                .wait_timeout(store, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            store = guard;
+        }
     }
 
     pub fn kind(&self) -> LanguageKind {
@@ -261,7 +375,14 @@ impl LspClient {
     }
 
     /// Fetch diagnostics for `file`, waiting for `publishDiagnostics` (and `rust-analyzer` flycheck when active).
-    pub fn diagnostics(&self, file: &Path, wait: Duration, _timeout: Duration) -> Result<Vec<DiagnosticItem>> {
+    pub fn diagnostics(&self, file: &Path, wait: Duration, _timeout: Duration) -> Result<DiagnosticsResult> {
+        let items_of = |store: &DiagStore, key: &str| -> Vec<DiagnosticItem> {
+            store
+                .by_uri
+                .get(key)
+                .map(|(_, items)| items.clone())
+                .unwrap_or_default()
+        };
         let key = normalize_uri(&path_to_uri(file)?);
         let (prev_seq, prev_flycheck) = {
             let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,11 +421,10 @@ impl LspClient {
                     let settle_until = *flycheck_settle_deadline
                         .get_or_insert_with(|| (Instant::now() + Duration::from_millis(250)).min(deadline));
                     if already_flushed || Instant::now() >= settle_until {
-                        return Ok(store
-                            .by_uri
-                            .get(&key)
-                            .map(|(_, items)| items.clone())
-                            .unwrap_or_default());
+                        return Ok(DiagnosticsResult {
+                            items: items_of(&store, &key),
+                            complete: true,
+                        });
                     }
                     let wait_for = settle_until.saturating_duration_since(Instant::now());
                     let (guard, _) = self
@@ -317,16 +437,19 @@ impl LspClient {
                 }
             } else if let Some((seq, items)) = store.by_uri.get(&key) {
                 if state == SyncState::Unchanged || *seq > prev_seq {
-                    return Ok(items.clone());
+                    return Ok(DiagnosticsResult {
+                        items: items.clone(),
+                        complete: true,
+                    });
                 }
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(store
-                    .by_uri
-                    .get(&key)
-                    .map(|(_, items)| items.clone())
-                    .unwrap_or_default());
+                // Timed out before the server finished: whatever we have may be partial.
+                return Ok(DiagnosticsResult {
+                    items: items_of(&store, &key),
+                    complete: false,
+                });
             }
             let (guard, _) = self
                 .shared
@@ -437,6 +560,94 @@ impl LspClient {
             }
         }
         Ok(out)
+    }
+
+    /// `textDocument/rename` at 1-based `(line, col)`; returns the raw `WorkspaceEdit` (or `null`).
+    pub fn rename(&self, file: &Path, line: u32, col: u32, new_name: &str, timeout: Duration) -> Result<Value> {
+        let (uri, _) = self.sync_document(file)?;
+        self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) },
+                "newName": new_name
+            }),
+            timeout,
+        )
+    }
+
+    /// `textDocument/codeAction` for a 1-based range (inclusive start, exclusive end),
+    /// with the server's own diagnostics on those lines as context.
+    pub fn code_actions(
+        &self,
+        file: &Path,
+        (line, col): (u32, u32),
+        (end_line, end_col): (u32, u32),
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
+        let (uri, _) = self.sync_document(file)?;
+        let (l0, l1) = (line.saturating_sub(1), end_line.saturating_sub(1));
+        let context_diags: Vec<Value> = {
+            let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .raw_by_uri
+                .get(&normalize_uri(&uri))
+                .map(|all| {
+                    all.iter()
+                        .filter(|d| {
+                            let s = d.pointer("/range/start/line").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let e = d.pointer("/range/end/line").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            s <= l1 && e >= l0
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let val = self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": l0, "character": col.saturating_sub(1) },
+                    "end": { "line": l1, "character": end_col.saturating_sub(1) }
+                },
+                "context": { "diagnostics": context_diags }
+            }),
+            timeout,
+        )?;
+        Ok(val.as_array().cloned().unwrap_or_default())
+    }
+
+    /// `codeAction/resolve` (fills in a lazily computed `edit`).
+    pub fn resolve_code_action(&self, action: &Value, timeout: Duration) -> Result<Value> {
+        self.request("codeAction/resolve", action.clone(), timeout)
+    }
+
+    /// `workspace/executeCommand`; edits the server sends back via `workspace/applyEdit`
+    /// are applied by the reader thread (see [`Self::take_applied_files`]).
+    pub fn execute_command(&self, command: &Value, timeout: Duration) -> Result<Value> {
+        let mut params = json!({ "command": command.get("command").cloned().unwrap_or(Value::Null) });
+        if let Some(args) = command.get("arguments") {
+            params["arguments"] = args.clone();
+        }
+        self.request("workspace/executeCommand", params, timeout)
+    }
+
+    /// Files written by server-initiated `workspace/applyEdit` since the last call.
+    pub fn take_applied_files(&self) -> Vec<PathBuf> {
+        let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut store.applied_files)
+    }
+
+    /// Send the on-disk content of edited `files` to the server (`didOpen`/`didChange`),
+    /// so later queries see the edit.
+    pub fn resync(&self, files: &[&Path]) {
+        for f in files {
+            if f.is_file() && LanguageKind::from_path(f) == Some(self.kind) {
+                let _ = self.sync_document(f);
+            }
+        }
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
@@ -558,14 +769,27 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
             // Server-to-client request: reply immediately so servers never deadlock.
             (true, Some(req_method)) => {
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                let result = if req_method == "workspace/configuration" {
-                    let count = msg
-                        .pointer("/params/items")
-                        .and_then(Value::as_array)
-                        .map_or(1, Vec::len);
-                    Value::Array(vec![json!({}); count])
-                } else {
-                    Value::Null
+                let result = match req_method {
+                    "workspace/configuration" => {
+                        let count = msg
+                            .pointer("/params/items")
+                            .and_then(Value::as_array)
+                            .map_or(1, Vec::len);
+                        Value::Array(vec![json!({}); count])
+                    }
+                    // Edits from `workspace/executeCommand` (clangd tweaks, rust-analyzer commands).
+                    "workspace/applyEdit" => match msg.pointer("/params/edit").map(apply_workspace_edit) {
+                        Some(Ok(changes)) => {
+                            let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                            store
+                                .applied_files
+                                .extend(touched_files(&changes).into_iter().map(Path::to_path_buf));
+                            json!({ "applied": true })
+                        }
+                        Some(Err(e)) => json!({ "applied": false, "failureReason": e.to_string() }),
+                        None => json!({ "applied": false, "failureReason": "missing edit" }),
+                    },
+                    _ => Value::Null,
                 };
                 let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
                 if let Ok(mut guard) = stdin.lock() {
@@ -576,26 +800,58 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
             (false, Some("textDocument/publishDiagnostics")) => {
                 if let Some(params) = msg.get("params") {
                     if let Some(uri) = params.get("uri").and_then(Value::as_str) {
-                        let items: Vec<DiagnosticItem> = params
+                        let raw: Vec<Value> = params
                             .get("diagnostics")
                             .and_then(Value::as_array)
-                            .map(|arr| arr.iter().filter_map(parse_diagnostic).collect())
+                            .cloned()
                             .unwrap_or_default();
+                        let items: Vec<DiagnosticItem> = raw.iter().filter_map(parse_diagnostic).collect();
                         let key = normalize_uri(uri);
                         let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
                         store.seq += 1;
                         let seq = store.seq;
-                        store.by_uri.insert(key, (seq, items));
+                        store.by_uri.insert(key.clone(), (seq, items));
+                        store.raw_by_uri.insert(key, raw);
                         shared.diag_cv.notify_all();
                     }
                 }
             }
+            (false, Some("experimental/serverStatus")) => {
+                if let Some(params) = msg.get("params") {
+                    let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                    store.status_seen = true;
+                    store.quiescent = params.get("quiescent").and_then(Value::as_bool).unwrap_or(true);
+                    store.status_message = params.get("message").and_then(Value::as_str).map(str::to_string);
+                    shared.diag_cv.notify_all();
+                }
+            }
             (false, Some("$/progress")) => {
                 if let Some(params) = msg.get("params") {
-                    let is_flycheck = params
-                        .get("token")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t.starts_with("rust-analyzer/flycheck"));
+                    let token = match params.get("token") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    let is_flycheck = token.starts_with("rust-analyzer/flycheck");
+                    if !is_flycheck {
+                        let kind = params.pointer("/value/kind").and_then(Value::as_str);
+                        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                        match kind {
+                            Some("begin") => {
+                                let title = params
+                                    .pointer("/value/title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("working")
+                                    .to_string();
+                                store.active_progress.insert(token.clone(), title);
+                            }
+                            Some("end") => {
+                                store.active_progress.remove(&token);
+                                shared.diag_cv.notify_all();
+                            }
+                            _ => {}
+                        }
+                    }
                     if is_flycheck {
                         if let Some(kind) = params.pointer("/value/kind").and_then(Value::as_str) {
                             let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,6 +908,29 @@ fn parse_diagnostic(val: &Value) -> Option<DiagnosticItem> {
         _ => None,
     });
     let source = val.get("source").and_then(Value::as_str).map(str::to_string);
+    let related = val
+        .get("relatedInformation")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let msg = r.get("message")?.as_str()?;
+                    let loc = parse_one_location(r.get("location")?)?;
+                    Some(format!("{}:{}:{}: {msg}", loc.file.display(), loc.line, loc.col))
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let fixes = val
+        .get("codeActions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("title").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     Some(DiagnosticItem {
         line,
         col,
@@ -661,6 +940,8 @@ fn parse_diagnostic(val: &Value) -> Option<DiagnosticItem> {
         code,
         source,
         message,
+        related,
+        fixes,
     })
 }
 
