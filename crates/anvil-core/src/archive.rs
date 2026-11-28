@@ -349,7 +349,10 @@ pub fn check_symlink_target(rel: &Path, target: &Path) -> Result<(), &'static st
     let mut descended = false;
     for component in target.components() {
         match component {
-            Component::Normal(_) => {
+            Component::Normal(part) => {
+                if part.to_string_lossy().contains(':') {
+                    return Err("':' is not allowed in symlink targets (drive / alternate data stream)");
+                }
                 depth += 1;
                 descended = true;
             }
@@ -583,5 +586,8 @@ mod tests {
         // `s/..` is resolved through `s`, which may itself be a symlink.
         assert!(check_symlink_target(Path::new("d/t"), Path::new("s/..")).is_err());
         assert!(check_symlink_target(rel, Path::new("../lib/../bin/clang")).is_err());
+        // Alternate data streams and drive-relative targets are rejected.
+        assert!(check_symlink_target(rel, Path::new("clang:stream")).is_err());
+        assert!(check_symlink_target(rel, Path::new("C:relative")).is_err());
     }
 }

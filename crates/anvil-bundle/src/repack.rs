@@ -357,6 +357,14 @@ fn path_key(p: &Path) -> String {
 }
 
 fn record_tool(mapped: &Path, exe_suffix: &str, found: &mut HashSet<String>) {
+    // Binutils `dlltool` lives under `lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/`,
+    // NOT `bin/dlltool.exe` (which in `llvm-mingw` is `llvm-dlltool`, incompatible with GNU ld).
+    let binutils_rel = anvil_env::tools::binutils_dlltool_rel_path(exe_suffix);
+    if path_key(mapped).eq_ignore_ascii_case(&path_key(&binutils_rel)) {
+        found.insert("dlltool".to_string());
+        return;
+    }
+
     let mut comps = mapped.components();
     let Some(Component::Normal(first)) = comps.next() else {
         return;
@@ -372,6 +380,9 @@ fn record_tool(mapped: &Path, exe_suffix: &str, found: &mut HashSet<String>) {
     }
     let file_str = file.to_string_lossy();
     for tool in MANAGED_TOOLS {
+        if tool.name == "dlltool" {
+            continue;
+        }
         let expected = format!("{}{exe_suffix}", tool.name);
         if file_str.eq_ignore_ascii_case(&expected) {
             found.insert(tool.name.to_string());
@@ -413,6 +424,27 @@ mod tests {
                 UpstreamLayout::RustComponent
             ),
             None
+        );
+    }
+
+    #[test]
+    fn record_tool_detects_binutils_dlltool_only_at_rust_self_contained_path() {
+        let mut found = HashSet::new();
+        // llvm-mingw's bin/dlltool.exe is llvm-dlltool and must NOT be recorded.
+        record_tool(Path::new("bin/dlltool.exe"), ".exe", &mut found);
+        record_tool(Path::new("bin/clang.exe"), ".exe", &mut found);
+        assert!(found.contains("clang"));
+        assert!(!found.contains("dlltool"), "llvm-dlltool must be ignored: {found:?}");
+
+        // rust-mingw's self-contained binutils dlltool MUST be recorded.
+        record_tool(
+            Path::new("lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/dlltool.exe"),
+            ".exe",
+            &mut found,
+        );
+        assert!(
+            found.contains("dlltool"),
+            "binutils dlltool must be detected: {found:?}"
         );
     }
 }

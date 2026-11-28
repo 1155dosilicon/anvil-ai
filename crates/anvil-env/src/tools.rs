@@ -97,6 +97,17 @@ pub fn toolchain_bin_dirs(layout: &InstallLayout) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Relative path inside the `rust` toolchain to the binutils `dlltool` shipped
+/// by `rust-mingw` (self-contained MinGW of the `x86_64-pc-windows-gnu` toolchain).
+pub fn binutils_dlltool_rel_path(exe_suffix: &str) -> PathBuf {
+    PathBuf::from("lib")
+        .join("rustlib")
+        .join("x86_64-pc-windows-gnu")
+        .join("bin")
+        .join("self-contained")
+        .join(format!("dlltool{exe_suffix}"))
+}
+
 /// The binutils `dlltool` shipped by `rust-mingw` (self-contained MinGW of the
 /// `x86_64-pc-windows-gnu` toolchain).
 ///
@@ -108,12 +119,7 @@ pub fn toolchain_bin_dirs(layout: &InstallLayout) -> Vec<PathBuf> {
 pub fn binutils_dlltool(layout: &InstallLayout) -> PathBuf {
     layout
         .toolchain_dir("rust")
-        .join("lib")
-        .join("rustlib")
-        .join("x86_64-pc-windows-gnu")
-        .join("bin")
-        .join("self-contained")
-        .join(format!("dlltool{}", std::env::consts::EXE_SUFFIX))
+        .join(binutils_dlltool_rel_path(std::env::consts::EXE_SUFFIX))
 }
 
 /// llvm-mingw's assembler driver, used by the binutils `dlltool` (it has no `as` of its own).

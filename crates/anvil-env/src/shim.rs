@@ -119,33 +119,48 @@ pub fn remove_shims(layout: &InstallLayout) -> Result<Vec<String>> {
         .chain(["anvil"])
     {
         let path = layout.shim_path(name);
+        cleanup_set_aside(&path);
         if fs::symlink_metadata(&path).is_ok() {
             fs::remove_file(&path).at(&path)?;
             removed.push(name.to_string());
         }
     }
+    cleanup_legacy_anvil_old(&layout.anvil_exe());
     Ok(removed)
 }
 
 /// Copy the anvil binary into place without ever leaving a half-written file.
 fn install_binary(source: &Path, dest: &Path) -> Result<()> {
+    cleanup_legacy_anvil_old(dest);
+    cleanup_set_aside(dest);
     if same_file(source, dest) {
         return Ok(()); // re-running the installed copy
     }
     let staging = dest.with_extension("new");
-    fs::copy(source, &staging).at(&staging)?;
+    if let Err(e) = fs::copy(source, &staging) {
+        let _ = fs::remove_file(&staging);
+        return Err(e).at(&staging).map_err(Into::into);
+    }
     if fs::symlink_metadata(dest).is_ok() {
         // Windows cannot overwrite a running executable but can rename it.
-        let mut old = dest.with_extension("old");
-        if fs::remove_file(&old).is_err() && old.exists() {
+        let mut old = aside_path(dest, false);
+        if fs::symlink_metadata(&old).is_ok() && fs::remove_file(&old).is_err() {
             // A previous copy is still running: pick a unique name.
-            old = dest.with_extension(format!("old-{}", std::process::id()));
+            old = aside_path(dest, true);
         }
-        fs::rename(dest, &old).at(dest)?;
-        fs::rename(&staging, dest).at(dest)?;
+        if let Err(e) = fs::rename(dest, &old) {
+            let _ = fs::remove_file(&staging);
+            return Err(e).at(dest).map_err(Into::into);
+        }
+        if let Err(e) = fs::rename(&staging, dest) {
+            let _ = fs::rename(&old, dest);
+            let _ = fs::remove_file(&staging);
+            return Err(e).at(dest).map_err(Into::into);
+        }
         let _ = fs::remove_file(&old);
-    } else {
-        fs::rename(&staging, dest).at(dest)?;
+    } else if let Err(e) = fs::rename(&staging, dest) {
+        let _ = fs::remove_file(&staging);
+        return Err(e).at(dest).map_err(Into::into);
     }
     Ok(())
 }
@@ -183,9 +198,45 @@ fn remove_or_set_aside(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Best-effort cleanup of `<shim>.old` left behind by a previous live upgrade.
+/// Best-effort cleanup of `<shim>.old` and stale `<shim>.old-<pid>` files left
+/// behind by earlier live upgrades.
 fn cleanup_set_aside(path: &Path) {
     let _ = fs::remove_file(aside_path(path, false));
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{file_name}.old-").to_ascii_lowercase();
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().to_ascii_lowercase().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Best-effort cleanup of `anvil.old` / `anvil.old-<pid>` written by earlier versions.
+fn cleanup_legacy_anvil_old(dest: &Path) {
+    let _ = fs::remove_file(dest.with_extension("old"));
+    let Some(parent) = dest.parent() else {
+        return;
+    };
+    let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prefix = format!("{stem}.old-").to_ascii_lowercase();
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().to_ascii_lowercase().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn link_shim(anvil: &Path, shim: &Path) -> Result<ShimKind> {
@@ -318,8 +369,34 @@ mod tests {
         let _ = crate::process::kill_tree(&mut child2);
         let _ = child.wait();
         let _ = child2.wait();
-        // Once nothing runs, the next install cleans up `.old`.
+        // Once nothing runs, the next install cleans up both `.old` and `.old-<pid>`.
         link_shim(&anvil, &shim).unwrap();
         assert!(!aside_path(&shim, false).exists());
+        assert!(!aside_path(&shim, true).exists());
+    }
+
+    #[test]
+    fn install_cleans_stale_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(dir.path().join("home"));
+        let source = dir.path().join("anvil-src.exe");
+        fs::write(&source, b"fresh anvil").unwrap();
+        touch(&layout.toolchain_dir("build-tools").join("bin/ninja.exe"));
+        touch(&layout.bin_dir().join("anvil.old"));
+        touch(&layout.bin_dir().join("anvil.old-99999"));
+        touch(&layout.bin_dir().join("anvil.exe.old-99999"));
+        touch(&layout.bin_dir().join("ninja.exe.old"));
+        touch(&layout.bin_dir().join("ninja.exe.old-99999"));
+
+        install_shims(&layout, &source, &["ninja"]).unwrap();
+        for stale in [
+            "anvil.old",
+            "anvil.old-99999",
+            "anvil.exe.old-99999",
+            "ninja.exe.old",
+            "ninja.exe.old-99999",
+        ] {
+            assert!(!layout.bin_dir().join(stale).exists(), "{stale} should be cleaned");
+        }
     }
 }

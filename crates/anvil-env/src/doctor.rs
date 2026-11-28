@@ -120,7 +120,7 @@ pub struct ToolCheck {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SmokeTest {
-    /// `c`, `c++` or `rust`.
+    /// `c`, `c++`, `rust`, `rust-raw-dylib` or `rust-gnullvm`.
     pub language: String,
     pub status: Status,
     pub compiler: Option<PathBuf>,

@@ -233,7 +233,11 @@ fn detect_tools_in_source(source_dir: &Path, platform: Platform) -> Vec<String> 
     let bin_dir = source_dir.join("bin");
     let mut found = Vec::new();
     for tool in MANAGED_TOOLS {
-        let candidate = bin_dir.join(format!("{}{suffix}", tool.name));
+        let candidate = if tool.name == "dlltool" {
+            source_dir.join(anvil_env::tools::binutils_dlltool_rel_path(suffix))
+        } else {
+            bin_dir.join(format!("{}{suffix}", tool.name))
+        };
         if candidate.is_file() {
             found.push(tool.name.to_string());
         }
@@ -790,5 +794,25 @@ mod tests {
             all.items[3]
         );
         assert!(!tmp.path().join("usb").exists(), "dry run writes nothing");
+    }
+
+    #[test]
+    fn detect_tools_tracks_binutils_dlltool_not_llvm_dlltool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llvm = tmp.path().join("llvm");
+        fs::create_dir_all(llvm.join("bin")).unwrap();
+        fs::write(llvm.join("bin/clang.exe"), b"x").unwrap();
+        fs::write(llvm.join("bin/dlltool.exe"), b"llvm-dlltool").unwrap();
+        let llvm_tools = detect_tools_in_source(&llvm, Platform::WindowsX86_64);
+        assert_eq!(llvm_tools, vec!["clang"]);
+
+        let rust = tmp.path().join("rust");
+        fs::create_dir_all(rust.join("bin")).unwrap();
+        fs::write(rust.join("bin/rustc.exe"), b"x").unwrap();
+        let dlltool = rust.join("lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/dlltool.exe");
+        fs::create_dir_all(dlltool.parent().unwrap()).unwrap();
+        fs::write(&dlltool, b"binutils-dlltool").unwrap();
+        let rust_tools = detect_tools_in_source(&rust, Platform::WindowsX86_64);
+        assert_eq!(rust_tools, vec!["rustc", "dlltool"]);
     }
 }

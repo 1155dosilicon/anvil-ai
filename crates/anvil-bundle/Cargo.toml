@@ -15,11 +15,13 @@ flate2 = "1"
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 xz2 = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

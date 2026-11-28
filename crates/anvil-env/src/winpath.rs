@@ -1,6 +1,4 @@
 //! Pure manipulation of Windows `PATH` strings (`;`-separated, case-insensitive).
-//!
-//! Compiled on every platform so the logic is unit-tested everywhere.
 
 /// Split a Windows PATH value, dropping empty segments.
 pub fn split_path(value: &str) -> Vec<&str> {
@@ -24,16 +22,6 @@ pub fn entries_equal(a: &str, b: &str) -> bool {
 
 pub fn contains_entry(value: &str, dir: &str) -> bool {
     split_path(value).iter().any(|e| entries_equal(e, dir))
-}
-
-/// Remove duplicate entries (keeping the first occurrence and its original spelling).
-pub fn dedup_path(value: &str) -> String {
-    let mut seen = std::collections::HashSet::new();
-    split_path(value)
-        .into_iter()
-        .filter(|e| seen.insert(normalize_entry(e)))
-        .collect::<Vec<_>>()
-        .join(";")
 }
 
 /// Result of an edit: the new value and whether anything changed.
@@ -125,11 +113,6 @@ mod tests {
         let again = remove_entry(&edit.value, BIN);
         assert!(!again.changed);
         assert_eq!(again.value, edit.value);
-    }
-
-    #[test]
-    fn dedup_keeps_first_spelling() {
-        assert_eq!(dedup_path(r"C:\A;c:\a\;C:\B;;C:/b"), r"C:\A;C:\B");
     }
 
     #[test]

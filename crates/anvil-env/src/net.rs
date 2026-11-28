@@ -49,14 +49,19 @@ fn read_cached(path: &Path, now: u64) -> Option<bool> {
 }
 
 /// DNS + TCP connect to crates.io, bounded by [`PROBE_TIMEOUT`] even when DNS hangs.
+///
+/// Tries IPv4 addresses before IPv6 so IPv4-only networks with `AAAA` records do not
+/// waste the probe budget on an unreachable IPv6 route.
 pub fn probe_crates_io() -> bool {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let ok = PROBE_HOST
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.next())
-            .is_some_and(|addr| TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok());
+        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+        let mut addrs: Vec<_> = PROBE_HOST.to_socket_addrs().map(Iterator::collect).unwrap_or_default();
+        addrs.sort_by_key(|a| a.is_ipv6());
+        let ok = addrs.into_iter().take(4).any(|addr| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            !left.is_zero() && TcpStream::connect_timeout(&addr, left).is_ok()
+        });
         let _ = tx.send(ok);
     });
     rx.recv_timeout(PROBE_TIMEOUT + Duration::from_millis(200))

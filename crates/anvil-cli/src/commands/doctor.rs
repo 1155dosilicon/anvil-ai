@@ -64,7 +64,7 @@ fn render(r: &DoctorReport) -> String {
         for t in &r.smoke_tests {
             let _ = writeln!(
                 s,
-                "  {:<12} {:<8} {}",
+                "  {:<14} {:<8} {}",
                 t.language,
                 mark(t.status),
                 t.detail.as_deref().unwrap_or("")

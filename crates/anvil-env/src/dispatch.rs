@@ -96,10 +96,7 @@ pub fn prepare_command(
     // targeting `gnullvm`), it disables its own self-contained MinGW linker and fails
     // looking for `-lgcc_eh`. Removing `llvm/bin` from `rustc`'s PATH (unless targeting
     // `gnullvm`) lets `rustc` use its bundled self-contained linker automatically.
-    if tool.name == "rustc"
-        && has_windows_gnu_self_contained(layout)
-        && !args.iter().any(|a| a.to_string_lossy().contains("gnullvm"))
-    {
+    if tool.name == "rustc" && has_windows_gnu_self_contained(layout) && !is_gnullvm_target(args) {
         env.strip_dir_from_path(&layout.toolchain_dir("llvm").join("bin"));
     }
     env.apply(&mut cmd);
@@ -197,8 +194,8 @@ impl ToolEnv {
         let clang = layout.toolchain_dir("llvm").join("bin").join(exe_name("clang"));
         if self_contained_gnu {
             vars.push((
-                "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS".to_string(),
-                OsString::from("-C link-self-contained=yes"),
+                GNU_RUSTFLAGS_VAR.to_string(),
+                merge_gnu_rustflags(std::env::var_os(GNU_RUSTFLAGS_VAR).as_deref()),
             ));
             if clang.is_file() {
                 vars.push((
@@ -238,58 +235,89 @@ impl ToolEnv {
     }
 }
 
+/// Whether `args` explicitly targets a `gnullvm` triple (`--target <triple>` or `--target=<triple>`).
+pub fn is_gnullvm_target(args: &[OsString]) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--target" && w[1].to_string_lossy().contains("gnullvm"))
+        || args.iter().any(|a| {
+            a.to_string_lossy()
+                .strip_prefix("--target=")
+                .is_some_and(|t| t.contains("gnullvm"))
+        })
+}
+
+/// Preserve user-supplied `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` while
+/// ensuring `-C link-self-contained=yes` is present unless the caller explicitly
+/// set `link-self-contained`.
+pub fn merge_gnu_rustflags(existing: Option<&OsStr>) -> OsString {
+    match existing.filter(|v| !v.is_empty()) {
+        None => OsString::from(GNU_RUSTFLAGS),
+        Some(val) if val.to_string_lossy().contains("link-self-contained") => val.to_os_string(),
+        Some(val) => {
+            let mut out = OsString::from(GNU_RUSTFLAGS);
+            out.push(" ");
+            out.push(val);
+            out
+        }
+    }
+}
+
 /// Arguments for the binutils `dlltool` (see [`crate::tools::binutils_dlltool`]):
 /// it has no assembler of its own, so `-S` points it at llvm-mingw's, and the
 /// assembler flags `rustc` passes (`-f --64`) become `-f -c` - that driver is
 /// already x86_64, rejects `--64`, and would link without `-c`.
 pub fn dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
     let asm = crate::tools::llvm_mingw_as(layout);
-    let has_as = args
-        .iter()
-        .any(|a| a == "-S" || a.to_string_lossy().starts_with("--as"));
-    let mut out = Vec::with_capacity(args.len() + 4);
-    if !has_as && asm.is_file() {
-        out.push(OsString::from("-S"));
-        out.push(asm.into_os_string());
+    let has_as = args.iter().any(|a| {
+        let s = a.to_string_lossy();
+        s == "-S" || s == "--as" || s.starts_with("--as=") || (s.starts_with("-S") && s.len() > 2)
+    });
+    // Respect a caller-chosen assembler (and leave flags untouched when llvm-mingw's
+    // assembler is unavailable).
+    if has_as || !asm.is_file() {
+        return args.to_vec();
     }
+    let rewrite_as_flags = |raw: &str| -> OsString {
+        let kept = raw.split_whitespace().filter(|f| !matches!(*f, "--64" | "--32" | "-c"));
+        OsString::from(std::iter::once("-c").chain(kept).collect::<Vec<_>>().join(" "))
+    };
+    let mut out = Vec::with_capacity(args.len() + 4);
+    out.push(OsString::from("-S"));
+    out.push(asm.into_os_string());
     let mut saw_flags = false;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         if a == "-f" || a == "--as-flags" {
             saw_flags = true;
-            let kept: Vec<String> = iter
+            let raw = iter
                 .next()
                 .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_default()
-                .split_whitespace()
-                .filter(|f| !matches!(*f, "--64" | "--32" | "-c"))
-                .map(str::to_string)
-                .collect();
+                .unwrap_or_default();
             out.push(OsString::from("-f"));
-            out.push(OsString::from(
-                std::iter::once("-c".to_string())
-                    .chain(kept)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ));
+            out.push(rewrite_as_flags(&raw));
+        } else if let Some(raw) = a.to_string_lossy().strip_prefix("--as-flags=") {
+            saw_flags = true;
+            out.push(OsString::from("-f"));
+            out.push(rewrite_as_flags(raw));
         } else {
             out.push(a.clone());
         }
     }
-    if !saw_flags && !has_as {
+    if !saw_flags {
         out.push(OsString::from("-f"));
         out.push(OsString::from("-c"));
     }
     out
 }
 
-/// `-C dlltool=<ANVIL_HOME\bin\dlltool.exe>` for `rustc` (unless the caller chose one).
+/// `-C dlltool=<ANVIL_HOME\bin\dlltool.exe>` for `rustc` (unless the caller chose one
+/// or is targeting `gnullvm`).
 ///
 /// `windows-gnu` crates using `raw-dylib` (e.g. `windows-sys` >= 0.60, pulled in by
 /// most of the ecosystem) need `dlltool.exe` to create import libraries. `rustc` only
 /// looks for it on `PATH`, where `llvm/bin` is deliberately absent (see
 /// [`prepare_command`]); the `dlltool` shim runs the binutils `dlltool` with
-/// llvm-mingw's assembler ([`dlltool_args`]). The flag is ignored for other targets.
+/// llvm-mingw's assembler ([`dlltool_args`]).
 pub fn rustc_dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
     let has_dlltool = args
         .windows(2)
@@ -303,7 +331,7 @@ pub fn rustc_dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsSt
             .iter()
             .all(|a| matches!(a.to_str(), Some("-V" | "-vV" | "--version" | "-v")));
     let usable = dlltool.is_file() && crate::tools::binutils_dlltool(layout).is_file();
-    if has_dlltool || probe || !has_windows_gnu_self_contained(layout) || !usable {
+    if has_dlltool || probe || is_gnullvm_target(args) || !has_windows_gnu_self_contained(layout) || !usable {
         return Vec::new();
     }
     let mut flag = OsString::from("dlltool=");
@@ -326,6 +354,10 @@ pub fn has_windows_gnu_self_contained(layout: &InstallLayout) -> bool {
 /// See [`ToolEnv::with_base_path`].
 pub const CMAKE_POLICY_MIN_VAR: &str = "CMAKE_POLICY_VERSION_MINIMUM";
 pub const CMAKE_POLICY_MIN: &str = "3.5";
+
+/// Cargo flags for the default `x86_64-pc-windows-gnu` target: keep self-contained linking enabled.
+pub const GNU_RUSTFLAGS_VAR: &str = "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS";
+pub const GNU_RUSTFLAGS: &str = "-C link-self-contained=yes";
 
 /// Optional Rust target linked through llvm-mingw.
 pub const GNULLVM_TRIPLE: &str = "x86_64-pc-windows-gnullvm";
@@ -526,9 +558,58 @@ mod tests {
         assert_eq!(args[0], "-C");
         assert_eq!(PathBuf::from(&args[1].to_string_lossy()["dlltool=".len()..]), dlltool);
 
-        for user in [&["-C", "dlltool=mine.exe"][..], &["-Cdlltool=mine.exe"], &["-vV"], &[]] {
+        for user in [
+            &["-C", "dlltool=mine.exe"][..],
+            &["-Cdlltool=mine.exe"],
+            &["--target", GNULLVM_TRIPLE, "main.rs"],
+            &["--target=x86_64-pc-windows-gnullvm", "main.rs"],
+            &["-vV"],
+            &[],
+        ] {
             assert!(rustc_dlltool_args(&layout, &os(user)).is_empty(), "{user:?}");
         }
+        // Source filenames containing "gnullvm" without `--target` still get binutils dlltool.
+        assert_eq!(
+            rustc_dlltool_args(&layout, &os(&["hello_gnullvm.rs"])).len(),
+            2,
+            "filename mentioning gnullvm is not a gnullvm target"
+        );
+    }
+
+    #[test]
+    fn gnullvm_target_detection_ignores_filenames_and_paths() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(is_gnullvm_target(&os(&[
+            "--target",
+            "x86_64-pc-windows-gnullvm",
+            "a.rs"
+        ])));
+        assert!(is_gnullvm_target(&os(&["--target=x86_64-pc-windows-gnullvm", "a.rs"])));
+        assert!(!is_gnullvm_target(&os(&["hello_gnullvm.rs"])));
+        assert!(!is_gnullvm_target(&os(&[r"D:\gnullvm-bench\src\main.rs"])));
+        assert!(!is_gnullvm_target(&os(&[
+            "--target",
+            "x86_64-pc-windows-gnu",
+            "gnullvm.rs"
+        ])));
+    }
+
+    #[test]
+    fn gnu_rustflags_preserves_user_flags_without_duplicating() {
+        assert_eq!(merge_gnu_rustflags(None), OsString::from(GNU_RUSTFLAGS));
+        assert_eq!(merge_gnu_rustflags(Some(OsStr::new(""))), OsString::from(GNU_RUSTFLAGS));
+        assert_eq!(
+            merge_gnu_rustflags(Some(OsStr::new("-C link-self-contained=yes"))),
+            OsString::from("-C link-self-contained=yes")
+        );
+        assert_eq!(
+            merge_gnu_rustflags(Some(OsStr::new("-C link-self-contained=no"))),
+            OsString::from("-C link-self-contained=no")
+        );
+        assert_eq!(
+            merge_gnu_rustflags(Some(OsStr::new("-C target-cpu=native"))),
+            OsString::from("-C link-self-contained=yes -C target-cpu=native")
+        );
     }
 
     #[test]
@@ -565,9 +646,20 @@ mod tests {
         assert!(!got.contains(&"--64".to_string()), "{got:?}");
         assert!(got.ends_with(&["--temp-prefix".to_string(), "kernel32.dll".to_string()]));
 
-        // A caller-chosen assembler is respected.
-        let custom = s(dlltool_args(&layout, &os(&["-S", "my-as.exe", "-d", "x.def"])));
-        assert_eq!(custom, ["-S", "my-as.exe", "-d", "x.def"]);
+        // `--as-flags=...` form is rewritten the same way.
+        let eq_form = s(dlltool_args(
+            &layout,
+            &os(&["--as-flags=--64 --fatal-warnings", "-d", "k.def"]),
+        ));
+        let f = eq_form.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(eq_form[f + 1], "-c --fatal-warnings", "{eq_form:?}");
+
+        // A caller-chosen assembler is respected verbatim, including its `-f` flags.
+        let custom = s(dlltool_args(
+            &layout,
+            &os(&["-S", "my-as.exe", "-f", "--64", "-d", "x.def"]),
+        ));
+        assert_eq!(custom, ["-S", "my-as.exe", "-f", "--64", "-d", "x.def"]);
     }
 
     #[test]

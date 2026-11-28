@@ -82,13 +82,31 @@ impl InstallState {
         std::fs::create_dir_all(parent).at(parent)?;
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(self).expect("state serialization cannot fail");
-        {
+        let write_result = (|| -> Result<()> {
             let mut f = std::fs::File::create(&tmp).at(&tmp)?;
             f.write_all(json.as_bytes()).at(&tmp)?;
             f.write_all(b"\n").at(&tmp)?;
             f.sync_all().at(&tmp)?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, path).at(path)
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e).at(path);
+                }
+            }
+        }
     }
 
     /// Insert or replace a bundle record (matched by id) and refresh `installed_at`.
