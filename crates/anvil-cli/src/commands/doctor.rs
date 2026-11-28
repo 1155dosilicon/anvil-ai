@@ -14,7 +14,7 @@ pub fn run(args: &DoctorArgs) -> Result<Outcome> {
     opts.smoke_test = args.smoke_test;
     opts.env_mode = EnvMode::from_process_env();
     if args.smoke_test && !args.json {
-        eprintln!("running smoke tests (C, C++, Rust, Rust gnullvm)...");
+        eprintln!("running smoke tests (C, C++, Rust, Rust raw-dylib, Rust gnullvm)...");
     }
     let report = run_doctor(&opts);
     Ok(Outcome {

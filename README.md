@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#escopo)
 [![Rust](https://img.shields.io/badge/Rust-%3E%3D1.85-orange.svg)](Cargo.toml)
+[![Toolchain](https://img.shields.io/badge/toolchain-Rust%201.100%20%7C%20LLVM%2023%20%7C%20CMake%204.5-blue.svg)](#escopo)
 
 **Canivete suíço portátil e 100% offline em USB para agentes de IA no Windows x86_64.**
 
@@ -16,13 +17,15 @@ Sempre que você reinstala o Windows, perde horas baixando e configurando Visual
 ### O que o Anvil faz
 - **Pendrive mínimo + instalação rápida no SSD interno (sem admin):** em vez de carregar 50.000 arquivos soltos num pendrive lento (5 MB/s), os toolchains ficam compactados em pacotes `.tar.zst` lidos em **uma única passada sequencial com verificação SHA-256 on-the-fly** direto para o SSD do PC (`%LOCALAPPDATA%\anvil` por padrão, ou `ANVIL_HOME` / `--dest`).
 - **Zero Visual Studio Build Tools:**
-  - **C / C++:** `llvm-mingw` (UCRT x86_64 com Clang 20, `libc++`, `ld.lld`, `lldb`, `clangd`, `clang-tidy`, `clang-format`, `llvm-ar`, `llvm-windres`/`windres`, `llvm-objdump`, `llvm-nm`, `llvm-strip`). Executáveis C++ standalone usam `-static` (padrão automático no MCP `cc_build`, tanto para arquivo único quanto para diretórios de build CMake novos, exceto com sanitizers ou `BUILD_SHARED_LIBS=ON`) para rodar em qualquer PC Windows sem `libc++.dll`/`libunwind.dll`.
+  - **C / C++:** `llvm-mingw` 20261117 (UCRT x86_64 com Clang/LLVM 23.1, `libc++`, `ld.lld`, `lldb`, `clangd`, `clang-tidy`, `clang-format`, `llvm-ar`, `llvm-windres`/`windres`, `llvm-objdump`, `llvm-nm`, `llvm-strip`). Executáveis C++ standalone usam `-static` (padrão automático no MCP `cc_build`, tanto para arquivo único quanto para diretórios de build CMake novos, exceto com sanitizers ou `BUILD_SHARED_LIBS=ON`) para rodar em qualquer PC Windows sem `libc++.dll`/`libunwind.dll`.
   - **Rust:** toolchain host `x86_64-pc-windows-gnu` com bibliotecas MinGW **self-contained** (`-C link-self-contained=yes`), gerando `.exe` 100% standalone (zero DLLs extras) e compatível com build scripts em C (`CC=clang.exe`), além do `rust-std` opcional para `x86_64-pc-windows-gnullvm` linkando via `llvm-mingw`/`lld` — também standalone, pois o Anvil define `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-C target-feature=+crt-static` (a menos que você já tenha definido essa variável).
-  - **Build tools:** CMake, CTest e Ninja.
-- **Shims multicall isolados:** um único `anvil.exe` em `ANVIL_HOME\bin\` vinculado via NTFS hard links (`clang`, `clang++`, `clangd`, `clang-tidy`, `clang-format`, `ld.lld`, `lldb`, `llvm-ar`, `llvm-ranlib`, `llvm-windres`, `windres`, `llvm-objdump`, `llvm-nm`, `llvm-strip`, `rustc`, `cargo`, `rustfmt`, `clippy-driver`, `cargo-clippy`, `rust-analyzer`, `rustdoc`, `cmake`, `ctest`, `ninja`) que injeta automaticamente `PATH`, `CC`, `CXX`, `RUSTC`, `RUST_SRC_PATH`, `CARGO_HOME`, `CMAKE_GENERATOR=Ninja` e as variáveis de linkagem do Cargo — inclusive para **apps GUI** via `HKCU\Environment`.
+  - **Rust 1.100.1** (`x86_64-pc-windows-gnu`, com `rust-src`, clippy, rustfmt e rust-analyzer).
+  - **Build tools:** CMake 4.5, CTest e Ninja 1.13. Projetos antigos com `cmake_minimum_required(VERSION <3.5)` continuam configurando (o Anvil define `CMAKE_POLICY_VERSION_MINIMUM=3.5`, a menos que você já tenha definido).
+  - **Crates offline:** o pendrive leva um cache do Cargo com ~60 crates populares (serde, tokio, clap, anyhow, windows-sys/windows, rayon, regex, reqwest/ureq com rustls, axum, rusqlite, eframe/egui, image, ratatui, proptest, criterion...) e **as versões exatas do `Cargo.lock` dos seus projetos** registrados com `--crates-project`. Sem internet, o shim `cargo` e o MCP `rust_cargo` entram em modo offline sozinhos; com internet tudo funciona normalmente.
+- **Shims multicall isolados:** um único `anvil.exe` em `ANVIL_HOME\bin\` vinculado via NTFS hard links (`clang`, `clang++`, `clangd`, `clang-tidy`, `clang-format`, `ld.lld`, `lldb`, `llvm-ar`, `llvm-ranlib`, `llvm-windres`, `windres`, `llvm-objdump`, `llvm-nm`, `llvm-strip`, `rustc`, `cargo`, `rustfmt`, `clippy-driver`, `cargo-clippy`, `rust-analyzer`, `rustdoc`, `dlltool`, `cmake`, `ctest`, `ninja`) que injeta automaticamente `PATH`, `CC`, `CXX`, `RUSTC`, `RUST_SRC_PATH`, `CARGO_HOME`, `CMAKE_GENERATOR=Ninja` e as variáveis de linkagem do Cargo — inclusive para **apps GUI** via `HKCU\Environment`.
 - **Auto-configuração segura de agentes (CLI + GUI):** registra o MCP `anvil mcp` com caminho absoluto e sincroniza as skills no formato nativo de cada agente, preservando chaves, outros MCPs e comentários, com backup automático antes de editar.
-- **Servidor MCP unificado com Ponte LSP embutida (`anvil mcp`):** expõe 11 tools enxutas em JSON-RPC 2.0 sobre `stdio` (compilação estruturada, diagnósticos, hover, go-to-definition, referências, símbolos e leitura de skills) — assim até modelos pequenos que não dominam LSP bruto usam `clangd` e `rust-analyzer` facilmente.
-- **Smoke-test à prova de DLL faltando:** `anvil doctor --smoke-test` compila C, C++ (`-static`), Rust e Rust `gnullvm` e executa cada `.exe` com um `PATH` mínimo do Windows (`%SystemRoot%\System32;%SystemRoot%`), detectando imediatamente regressões de DLL.
+- **Servidor MCP unificado com Ponte LSP embutida (`anvil mcp`):** expõe 16 tools em JSON-RPC 2.0 sobre `stdio` (build e testes com diagnósticos estruturados e correções prontas, execução e depuração com LLDB, hover, go-to-definition, referências, símbolos, rename e code actions, skills) — assim até modelos pequenos que não dominam LSP bruto usam `clangd` e `rust-analyzer` facilmente.
+- **Smoke-test à prova de DLL faltando:** `anvil doctor --smoke-test` compila C, C++ (`-static`), Rust, Rust com `raw-dylib` (import libraries geradas pelo shim `dlltool`) e Rust `gnullvm` e executa cada `.exe` com um `PATH` mínimo do Windows (`%SystemRoot%\System32;%SystemRoot%`), detectando imediatamente regressões de DLL.
 - **Modo offline + atualizador sob demanda (`anvil bundle sync`):** monta ou atualiza o pendrive quando houver internet e valida toda a integridade com `anvil bundle verify`.
 
 ### O que NÃO entra neste repositório
@@ -101,21 +104,33 @@ templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
 
 ## 🧰 Servidor MCP Unificado (`anvil mcp`)
 
-Todos os números de linha e coluna são **1-based** (como em compiladores e editores) para evitar erros off-by-one em LLMs.
+Todos os números de linha e coluna são **1-based** (como em compiladores e editores) e todos os caminhos retornados são **absolutos** no formato do Windows, para evitar erros em LLMs.
 
 | Tool | Descrição |
 | :--- | :--- |
-| `anvil_doctor` | Verifica toolchains, versões, agentes e (opcional) compila/executa smoke-tests em C, C++ standalone, Rust e Rust `gnullvm` sob `PATH` limpo. |
-| `rust_cargo` | Roda `check`, `build`, `test`, `clippy`, `fmt_check` ou `fmt` com diagnósticos JSON estruturados (`file`, `line`, `col`, `code`, `message`). |
-| `cc_build` | Configura e compila C/C++ com CMake + Ninja (gerando `compile_commands.json` para o `clangd`) ou compila arquivo único direto com Clang. C++ sai standalone por padrão: `-static` no arquivo único e `CMAKE_EXE_LINKER_FLAGS_INIT=-static` em diretórios de build CMake novos (sem sobrescrever flags já em cache), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON`; `static_link: true\|false` força ou desliga. |
+| `anvil_doctor` | Verifica toolchains, versões e agentes (resumo só com problemas; `verbose: true` para tudo) e, opcionalmente, compila/executa smoke-tests em C, C++ standalone, Rust, Rust `raw-dylib` e Rust `gnullvm` sob `PATH` limpo. |
+| `rust_cargo` | `check`, `build`, `test`, `clippy`, `fmt_check` ou `fmt`. Diagnósticos com `label` ("expected `String`, found `i32`"), `notes` (help/note) e `fixes` (substituição exata). Em `test`, resultado estruturado em `tests` (falhas com mensagem do panic, arquivo/linha e saída impressa). |
+| `cc_build` | CMake + Ninja (gera `compile_commands.json` para o `clangd`) ou `files: [...]` compilados direto com Clang. Builds novos recebem `-Wall -Wextra` e fix-its do Clang; C++ sai standalone por padrão (`-static`), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON` (`static_link: true\|false` força ou desliga). Erros de compilação, **de link** (`code: "linker"`) e do CMake viram diagnósticos. |
+| `cc_test` | Compila o projeto CMake e roda o CTest (`--output-on-failure`), com falhas estruturadas em `tests`. |
 | `cc_lint_format` | Roda `clang-format` ou `clang-tidy` em modo `check` ou `fix`. |
-| `lsp_diagnostics` | Diagnósticos em tempo real via `rust-analyzer` ou `clangd`. |
+| `run_program` | Executa um binário com argumentos, `stdin` e timeout; crashes do Windows são decodificados em `crash` (access violation, stack overflow, DLL faltando...). |
+| `debug_run` | Executa sob o LLDB em modo batch: para em `breakpoints` (`main.cpp:12` ou nome de função) ou no crash e devolve `stop_reason`, `backtrace` (função, arquivo, linha) e `variables`. |
+| `lsp_diagnostics` | Diagnósticos em tempo real via `rust-analyzer` ou `clangd`; `complete: false` avisa quando o servidor ainda estava analisando. |
 | `lsp_hover` | Tipo, assinatura e documentação em `(file, line, col)`. |
 | `lsp_definition` | Ir para definição em `(file, line, col)`. |
 | `lsp_references` | Listar referências do símbolo em `(file, line, col)`. |
 | `lsp_symbols` | Listar símbolos do arquivo (`file`) ou buscar no workspace (`query`). |
+| `lsp_rename` | Rename semântico em todos os arquivos (`apply: false` só mostra as edições). |
+| `lsp_code_actions` | Lista quick fixes e refatorações (assists do rust-analyzer, fix-its/tweaks do clangd) e aplica uma com `apply: <índice>` ou `title`. |
 | `skill_list` | Lista as 5 skills embutidas. |
 | `skill_read` | Lê o conteúdo completo de uma skill (`anvil-toolkit`, `rust-systems`, `c-modern`, `cpp-modern`, `cmake-ninja-debug`). |
+
+Para os agentes:
+
+- **`summary` primeiro.** Toda resposta de build/teste traz uma linha como `cargo check failed with 1 error. First error: src\main.rs:4:21: mismatched types (expected `String`, found `i32`)`.
+- **Saída enxuta.** O stdout/stderr bruto é omitido quando `diagnostics`/`tests` já explicam o resultado (`verbose: true` traz de volta); o JSON é compacto; o `anvil_doctor` resume a ~600 bytes.
+- **Sem falso "0 erros".** As tools LSP esperam o servidor terminar de carregar (até 15 s no primeiro uso) e marcam `indexing`/`complete: false` quando ainda não dá para confiar no resultado.
+- **Protocolo MCP completo.** `annotations` (`readOnlyHint`/`destructiveHint`) em cada tool, cancelamento (`notifications/cancelled` mata a árvore de processos), progresso (`notifications/progress` com a linha atual do Ninja/Cargo quando o cliente envia `progressToken`) e as skills também como **prompts** e **resources** (`anvil://skills/<nome>`).
 
 ---
 
@@ -143,6 +158,7 @@ cargo build --release --bin anvil
 > **Dicas:**
 > - **Pendrive montado com o Anvil 0.1 (Windows + Linux)?** Rode `anvil.exe bundle init-usb --usb E:\anvil` com o binário novo: ele remove `install.sh`, o binário Linux `anvil`, `bundles\linux-x86_64\` e as entradas Linux do `manifest.json` (o `install`/`verify` já ignoram essas entradas com um aviso).
 > - Para personalizar versões/URLs sem recompilar, exporte a receita padrão com `anvil bundle print-recipe > recipe.json`, edite e passe `--recipe recipe.json`.
+> - **Crates offline dos seus projetos:** `anvil bundle sync --usb E:\anvil --only crates --crates-project D:\meu-projeto` (repetível) inclui as versões exatas do `Cargo.lock` desse projeto; a lista fica salva em `crates-projects.json` no pendrive e é refeita em todo `sync`.
 > - Para empacotar manualmente qualquer pasta de toolchain local: `anvil bundle pack --usb E:\anvil --id llvm --version 20.1 --source C:\caminho\llvm`.
 
 ### 2. Instalar em um PC Windows recém-formatado (100% offline)
@@ -175,7 +191,7 @@ Depois reinicie os agentes de IA abertos para carregarem o novo servidor `anvil 
 
 ```text
 anvil install         Instala bundles .tar.zst em streaming, cria shims, configura PATH e agentes
-anvil doctor          Verifica instalação, versões, agentes e (--smoke-test) compila/roda C, C++, Rust e Rust gnullvm
+anvil doctor          Verifica instalação, versões, agentes e (--smoke-test) compila/roda C, C++, Rust, Rust raw-dylib e Rust gnullvm
 anvil env             Imprime comandos PowerShell (ou JSON) para a sessão atual
 anvil agents          detect | setup | remove | print-config
 anvil skills          list | read <nome> | sync

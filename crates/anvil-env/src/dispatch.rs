@@ -75,7 +75,20 @@ pub fn prepare_command(
         return Err(EnvError::ShimRecursion { path: real });
     }
     let mut cmd = Command::new(&real);
-    cmd.args(args);
+    if tool.name == "dlltool" {
+        cmd.args(dlltool_args(layout, args));
+    } else {
+        cmd.args(args);
+    }
+    if tool.name == "rustc" {
+        cmd.args(rustc_dlltool_args(layout, args));
+    }
+    if tool.name == "cargo" {
+        if let Some((k, v)) = crate::net::cargo_offline_env(layout, args) {
+            eprintln!("anvil: crates.io is unreachable, running cargo offline (Anvil offline crates cache)");
+            cmd.env(k, v);
+        }
+    }
     let mut env = ToolEnv::for_layout(layout);
     // `llvm-mingw` ships a Clang wrapper named `x86_64-w64-mingw32-gcc.exe`
     // that uses compiler-rt instead of libgcc. If `rustc` sees it on PATH while compiling
@@ -148,6 +161,11 @@ impl ToolEnv {
             }
         }
         vars.push(("CMAKE_GENERATOR".to_string(), OsString::from("Ninja")));
+        // CMake 4 rejects `cmake_minimum_required(VERSION <3.5)`, common in older
+        // third-party projects; this keeps them configuring (a user value wins).
+        if std::env::var_os(CMAKE_POLICY_MIN_VAR).is_none() {
+            vars.push((CMAKE_POLICY_MIN_VAR.to_string(), OsString::from(CMAKE_POLICY_MIN)));
+        }
 
         let rust = layout.toolchain_dir("rust");
         let rustc = rust.join("bin").join(exe_name("rustc"));
@@ -220,6 +238,79 @@ impl ToolEnv {
     }
 }
 
+/// Arguments for the binutils `dlltool` (see [`crate::tools::binutils_dlltool`]):
+/// it has no assembler of its own, so `-S` points it at llvm-mingw's, and the
+/// assembler flags `rustc` passes (`-f --64`) become `-f -c` - that driver is
+/// already x86_64, rejects `--64`, and would link without `-c`.
+pub fn dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
+    let asm = crate::tools::llvm_mingw_as(layout);
+    let has_as = args
+        .iter()
+        .any(|a| a == "-S" || a.to_string_lossy().starts_with("--as"));
+    let mut out = Vec::with_capacity(args.len() + 4);
+    if !has_as && asm.is_file() {
+        out.push(OsString::from("-S"));
+        out.push(asm.into_os_string());
+    }
+    let mut saw_flags = false;
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "-f" || a == "--as-flags" {
+            saw_flags = true;
+            let kept: Vec<String> = iter
+                .next()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter(|f| !matches!(*f, "--64" | "--32" | "-c"))
+                .map(str::to_string)
+                .collect();
+            out.push(OsString::from("-f"));
+            out.push(OsString::from(
+                std::iter::once("-c".to_string())
+                    .chain(kept)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ));
+        } else {
+            out.push(a.clone());
+        }
+    }
+    if !saw_flags && !has_as {
+        out.push(OsString::from("-f"));
+        out.push(OsString::from("-c"));
+    }
+    out
+}
+
+/// `-C dlltool=<ANVIL_HOME\bin\dlltool.exe>` for `rustc` (unless the caller chose one).
+///
+/// `windows-gnu` crates using `raw-dylib` (e.g. `windows-sys` >= 0.60, pulled in by
+/// most of the ecosystem) need `dlltool.exe` to create import libraries. `rustc` only
+/// looks for it on `PATH`, where `llvm/bin` is deliberately absent (see
+/// [`prepare_command`]); the `dlltool` shim runs the binutils `dlltool` with
+/// llvm-mingw's assembler ([`dlltool_args`]). The flag is ignored for other targets.
+pub fn rustc_dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
+    let has_dlltool = args
+        .windows(2)
+        .any(|w| w[0] == "-C" && w[1].to_string_lossy().starts_with("dlltool="))
+        || args.iter().any(|a| a.to_string_lossy().starts_with("-Cdlltool="));
+    let dlltool = layout.shim_path("dlltool");
+    // `rustc -` / `--print` / `-vV` queries accept codegen options too, but skip the bare
+    // version probes so their output stays byte-identical.
+    let probe = args.is_empty()
+        || args
+            .iter()
+            .all(|a| matches!(a.to_str(), Some("-V" | "-vV" | "--version" | "-v")));
+    let usable = dlltool.is_file() && crate::tools::binutils_dlltool(layout).is_file();
+    if has_dlltool || probe || !has_windows_gnu_self_contained(layout) || !usable {
+        return Vec::new();
+    }
+    let mut flag = OsString::from("dlltool=");
+    flag.push(dlltool.as_os_str());
+    vec![OsString::from("-C"), flag]
+}
+
 /// Whether the isolated Rust toolchain ships `x86_64-pc-windows-gnu` self-contained MinGW libs.
 pub fn has_windows_gnu_self_contained(layout: &InstallLayout) -> bool {
     layout
@@ -231,6 +322,10 @@ pub fn has_windows_gnu_self_contained(layout: &InstallLayout) -> bool {
         .join("self-contained")
         .is_dir()
 }
+
+/// See [`ToolEnv::with_base_path`].
+pub const CMAKE_POLICY_MIN_VAR: &str = "CMAKE_POLICY_VERSION_MINIMUM";
+pub const CMAKE_POLICY_MIN: &str = "3.5";
 
 /// Optional Rust target linked through llvm-mingw.
 pub const GNULLVM_TRIPLE: &str = "x86_64-pc-windows-gnullvm";
@@ -324,6 +419,9 @@ mod tests {
         assert_eq!(env.get("CC"), Some(clang.as_os_str()));
         assert_eq!(env.get("CXX"), None, "clang++ is not installed");
         assert_eq!(env.get("CMAKE_GENERATOR"), Some(OsStr::new("Ninja")));
+        if std::env::var_os(CMAKE_POLICY_MIN_VAR).is_none() {
+            assert_eq!(env.get(CMAKE_POLICY_MIN_VAR), Some(OsStr::new(CMAKE_POLICY_MIN)));
+        }
         assert_eq!(env.get("RUSTC"), None, "rust toolchain is not installed");
         assert_eq!(env.get("RUST_SRC_PATH"), None);
         for var in WINDOWS_LINKER_VARS {
@@ -399,6 +497,77 @@ mod tests {
         std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
         std::fs::write(&elsewhere, b"x").unwrap();
         assert_eq!(ToolEnv::with_base_path(&layout, None).get("RUSTC"), None);
+    }
+
+    #[test]
+    fn rustc_gets_llvm_dlltool_for_raw_dylib() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(dir.path());
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let rust = layout.toolchain_dir("rust");
+        std::fs::create_dir_all(rust.join("lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained")).unwrap();
+        assert!(
+            rustc_dlltool_args(&layout, &os(&["--crate-name", "x"])).is_empty(),
+            "no dlltool"
+        );
+
+        let binutils = crate::tools::binutils_dlltool(&layout);
+        std::fs::create_dir_all(binutils.parent().unwrap()).unwrap();
+        std::fs::write(&binutils, b"x").unwrap();
+        assert!(
+            rustc_dlltool_args(&layout, &os(&["--crate-name", "x"])).is_empty(),
+            "no shim yet"
+        );
+        let dlltool = layout.shim_path("dlltool");
+        std::fs::create_dir_all(dlltool.parent().unwrap()).unwrap();
+        std::fs::write(&dlltool, b"x").unwrap();
+        let args = rustc_dlltool_args(&layout, &os(&["--crate-name", "x"]));
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-C");
+        assert_eq!(PathBuf::from(&args[1].to_string_lossy()["dlltool=".len()..]), dlltool);
+
+        for user in [&["-C", "dlltool=mine.exe"][..], &["-Cdlltool=mine.exe"], &["-vV"], &[]] {
+            assert!(rustc_dlltool_args(&layout, &os(user)).is_empty(), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn dlltool_gets_llvm_mingw_assembler_and_c_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(dir.path());
+        let asm = crate::tools::llvm_mingw_as(&layout);
+        std::fs::create_dir_all(asm.parent().unwrap()).unwrap();
+        std::fs::write(&asm, b"x").unwrap();
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let s = |v: Vec<OsString>| v.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+
+        // Exactly what rustc 1.100 passes for raw-dylib on windows-gnu.
+        let rustc = os(&[
+            "-d",
+            "k.def",
+            "-D",
+            "kernel32.dll",
+            "-l",
+            "k.lib",
+            "-m",
+            "i386:x86-64",
+            "-f",
+            "--64",
+            "--no-leading-underscore",
+            "--temp-prefix",
+            "kernel32.dll",
+        ]);
+        let got = s(dlltool_args(&layout, &rustc));
+        assert_eq!(got[0], "-S");
+        assert_eq!(PathBuf::from(&got[1]), asm);
+        let f = got.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(got[f + 1], "-c", "{got:?}");
+        assert!(!got.contains(&"--64".to_string()), "{got:?}");
+        assert!(got.ends_with(&["--temp-prefix".to_string(), "kernel32.dll".to_string()]));
+
+        // A caller-chosen assembler is respected.
+        let custom = s(dlltool_args(&layout, &os(&["-S", "my-as.exe", "-d", "x.def"])));
+        assert_eq!(custom, ["-S", "my-as.exe", "-d", "x.def"]);
     }
 
     #[test]

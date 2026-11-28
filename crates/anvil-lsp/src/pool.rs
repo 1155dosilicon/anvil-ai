@@ -9,15 +9,81 @@ use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
 use anvil_env::tools::{find_real_tool, managed_tool};
 
-use crate::client::{LspClient, ServerCommand};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::client::{DiagnosticsResult, LspClient, ServerCommand};
+use crate::edit::{
+    apply_changes, describe_changes, edit_items, plan_workspace_edit, touched_files, EditItem, FileChange,
+};
 use crate::error::{LspError, Result};
-use crate::types::{discover_workspace_root, DiagnosticItem, HoverInfo, LanguageKind, LocationItem, SymbolItem};
+use crate::types::{discover_workspace_root, HoverInfo, LanguageKind, LocationItem, SymbolItem};
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REQ_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_DIAG_WAIT: Duration = Duration::from_millis(1200);
-const DEFAULT_RUST_DIAG_WAIT: Duration = Duration::from_millis(10_000);
+// Returns as soon as clangd publishes; a cold parse of <iostream> alone takes 1-3 s.
+const DEFAULT_DIAG_WAIT: Duration = Duration::from_millis(8_000);
+const DEFAULT_RUST_DIAG_WAIT: Duration = Duration::from_millis(15_000);
+/// Longest wait for a cold server to finish loading before a position query.
+const DEFAULT_READY_WAIT: Duration = Duration::from_secs(15);
+const MAX_LISTED_EDITS: usize = 100;
+
+/// Result of [`LspPool::rename`].
+#[derive(Debug, Clone, Serialize)]
+pub struct RenameOutcome {
+    pub applied: bool,
+    pub total_edits: usize,
+    pub changes: Vec<FileChange>,
+    /// Individual edits (first 100), 1-based.
+    pub edits: Vec<EditItem>,
+}
+
+/// One entry of [`LspPool::code_actions`].
+#[derive(Debug, Clone, Serialize)]
+pub struct CodeActionItem {
+    pub index: usize,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preferred: bool,
+    /// Messages of the diagnostics this action fixes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<String>,
+}
+
+/// Result of [`LspPool::apply_code_action`].
+#[derive(Debug, Clone, Serialize)]
+pub struct CodeActionOutcome {
+    pub title: String,
+    pub applied: bool,
+    pub changes: Vec<FileChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+fn action_title(a: &Value) -> &str {
+    a.get("title").and_then(Value::as_str).unwrap_or("")
+}
+
+fn describe_action(index: usize, a: &Value) -> CodeActionItem {
+    CodeActionItem {
+        index,
+        title: action_title(a).to_string(),
+        kind: a.get("kind").and_then(Value::as_str).map(str::to_string),
+        preferred: a.get("isPreferred").and_then(Value::as_bool).unwrap_or(false),
+        fixes: a
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .map(|d| {
+                d.iter()
+                    .filter_map(|x| x.get("message").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
 
 /// Manages live `rust-analyzer` and `clangd` instances across workspaces.
 pub struct LspPool {
@@ -28,6 +94,7 @@ pub struct LspPool {
     idle_timeout: Duration,
     init_timeout: Duration,
     req_timeout: Duration,
+    ready_wait: Duration,
 }
 
 impl LspPool {
@@ -40,7 +107,14 @@ impl LspPool {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             init_timeout: DEFAULT_INIT_TIMEOUT,
             req_timeout: DEFAULT_REQ_TIMEOUT,
+            ready_wait: DEFAULT_READY_WAIT,
         }
+    }
+
+    /// Longest wait for a cold server before position queries (default 15 s).
+    pub fn with_ready_wait(mut self, wait: Duration) -> Self {
+        self.ready_wait = wait;
+        self
     }
 
     /// Override the server command for a language (used in tests or custom setups).
@@ -85,7 +159,7 @@ impl LspPool {
         }
     }
 
-    pub fn diagnostics(&self, file: &Path, wait: Option<Duration>) -> Result<Vec<DiagnosticItem>> {
+    pub fn diagnostics(&self, file: &Path, wait: Option<Duration>) -> Result<DiagnosticsResult> {
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         let client = self.client_for(kind, &root)?;
@@ -96,31 +170,62 @@ impl LspPool {
         client.diagnostics(&abs, wait.unwrap_or(default_wait), self.req_timeout)
     }
 
-    pub fn hover(&self, file: &Path, line: u32, col: u32) -> Result<Option<HoverInfo>> {
+    /// Why the language server for `file` cannot answer completely yet (`None` = ready
+    /// or not started). Never starts a server.
+    pub fn busy(&self, file: &Path) -> Option<String> {
+        let abs = resolve_file(file, self.default_workspace.as_deref()).ok()?;
+        let (kind, root) = self.classify_file(&abs).ok()?;
+        self.existing_client(kind, &root)?.busy()
+    }
+
+    /// [`Self::busy`] for a workspace-wide query.
+    pub fn busy_workspace(&self, workspace: Option<&Path>, language_hint: Option<LanguageKind>) -> Option<String> {
+        let (kind, root) = self.workspace_target(workspace, language_hint).ok()?;
+        self.existing_client(kind, &root)?.busy()
+    }
+
+    /// Wait (bounded) for the server to finish loading before position queries, so a
+    /// cold rust-analyzer does not answer `null`.
+    fn settle(&self, client: &LspClient, cross_file: bool) {
+        let budget = match (client.kind(), cross_file) {
+            (LanguageKind::Rust, _) => self.ready_wait,
+            // clangd answers single-file queries from the AST; cross-file ones need the index.
+            (LanguageKind::Cpp, true) => self.ready_wait.min(Duration::from_secs(10)),
+            (LanguageKind::Cpp, false) => Duration::ZERO,
+        };
+        if !budget.is_zero() {
+            client.wait_ready(budget);
+        }
+    }
+
+    fn file_client(&self, file: &Path) -> Result<(PathBuf, Arc<LspClient>)> {
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         let client = self.client_for(kind, &root)?;
+        Ok((abs, client))
+    }
+
+    pub fn hover(&self, file: &Path, line: u32, col: u32) -> Result<Option<HoverInfo>> {
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, false);
         client.hover(&abs, line, col, self.req_timeout)
     }
 
     pub fn definition(&self, file: &Path, line: u32, col: u32) -> Result<Vec<LocationItem>> {
-        let abs = resolve_file(file, self.default_workspace.as_deref())?;
-        let (kind, root) = self.classify_file(&abs)?;
-        let client = self.client_for(kind, &root)?;
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, false);
         client.definition(&abs, line, col, self.req_timeout)
     }
 
     pub fn references(&self, file: &Path, line: u32, col: u32, include_declaration: bool) -> Result<Vec<LocationItem>> {
-        let abs = resolve_file(file, self.default_workspace.as_deref())?;
-        let (kind, root) = self.classify_file(&abs)?;
-        let client = self.client_for(kind, &root)?;
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, true);
         client.references(&abs, line, col, include_declaration, self.req_timeout)
     }
 
     pub fn document_symbols(&self, file: &Path) -> Result<Vec<SymbolItem>> {
-        let abs = resolve_file(file, self.default_workspace.as_deref())?;
-        let (kind, root) = self.classify_file(&abs)?;
-        let client = self.client_for(kind, &root)?;
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, false);
         client.document_symbols(&abs, self.req_timeout)
     }
 
@@ -130,6 +235,148 @@ impl LspPool {
         workspace: Option<&Path>,
         language_hint: Option<LanguageKind>,
     ) -> Result<Vec<SymbolItem>> {
+        let (kind, root) = self.workspace_target(workspace, language_hint)?;
+        let client = self.client_for(kind, &root)?;
+        self.settle(&client, true);
+        client.workspace_symbols(query, self.req_timeout)
+    }
+
+    /// Rename the symbol at 1-based `(line, col)` across the workspace. With
+    /// `apply == false` only the planned edits are returned.
+    pub fn rename(&self, file: &Path, line: u32, col: u32, new_name: &str, apply: bool) -> Result<RenameOutcome> {
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, true);
+        let edit = client.rename(&abs, line, col, new_name, self.req_timeout)?;
+        if edit.is_null() {
+            return Err(LspError::Invalid(format!(
+                "nothing to rename at {}:{line}:{col} (put line/col on an identifier)",
+                abs.display()
+            )));
+        }
+        let plan = plan_workspace_edit(&edit)?;
+        let mut edits = edit_items(&plan);
+        let total_edits = edits.len();
+        edits.truncate(MAX_LISTED_EDITS);
+        let changes = if apply {
+            let changes = apply_changes(&plan)?;
+            client.resync(&touched_files(&changes));
+            changes
+        } else {
+            describe_changes(&plan)
+        };
+        Ok(RenameOutcome {
+            applied: apply,
+            total_edits,
+            changes,
+            edits,
+        })
+    }
+
+    /// List the code actions (quick fixes, refactorings) available for a 1-based range.
+    pub fn code_actions(&self, file: &Path, start: (u32, u32), end: (u32, u32)) -> Result<Vec<CodeActionItem>> {
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, false);
+        let actions = client.code_actions(&abs, start, end, self.req_timeout)?;
+        Ok(actions.iter().enumerate().map(|(i, a)| describe_action(i, a)).collect())
+    }
+
+    /// Apply the code action picked by `index` (from [`Self::code_actions`]) or by `title`.
+    pub fn apply_code_action(
+        &self,
+        file: &Path,
+        start: (u32, u32),
+        end: (u32, u32),
+        index: Option<usize>,
+        title: Option<&str>,
+    ) -> Result<CodeActionOutcome> {
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, false);
+        let actions = client.code_actions(&abs, start, end, self.req_timeout)?;
+        let picked = match (index, title) {
+            (Some(i), _) => actions.get(i),
+            (None, Some(t)) => {
+                let t_low = t.to_lowercase();
+                actions
+                    .iter()
+                    .find(|a| action_title(a) == t)
+                    .or_else(|| actions.iter().find(|a| action_title(a).to_lowercase().contains(&t_low)))
+            }
+            (None, None) => actions
+                .iter()
+                .find(|a| a.get("isPreferred").and_then(Value::as_bool) == Some(true))
+                .or(if actions.len() == 1 { actions.first() } else { None }),
+        };
+        let Some(action) = picked else {
+            let titles: Vec<String> = actions.iter().map(action_title).map(str::to_string).collect();
+            return Err(LspError::Invalid(if titles.is_empty() {
+                "no code actions available at this range".to_string()
+            } else {
+                format!(
+                    "pick an action with `apply` (index) or `title`; available: {}",
+                    titles
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| format!("[{i}] {t}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            }));
+        };
+
+        let title = action_title(action).to_string();
+        let mut changes = Vec::new();
+        let mut command_name = None;
+        // A bare `Command` (no CodeAction literal).
+        if let Some(cmd) = action.get("command").and_then(Value::as_str) {
+            command_name = Some(cmd.to_string());
+            client.execute_command(action, self.req_timeout)?;
+        } else {
+            let mut action = action.clone();
+            if action.get("edit").is_none() && action.get("data").is_some() {
+                action = client.resolve_code_action(&action, self.req_timeout)?;
+            }
+            if let Some(edit) = action.get("edit") {
+                changes = apply_changes(&plan_workspace_edit(edit)?)?;
+            }
+            if let Some(cmd) = action.get("command").filter(|c| c.is_object()) {
+                command_name = cmd.get("command").and_then(Value::as_str).map(str::to_string);
+                client.execute_command(cmd, self.req_timeout)?;
+            }
+        }
+        // Edits the server pushed back through `workspace/applyEdit`.
+        let pushed = client.take_applied_files();
+        for f in &pushed {
+            if !changes.iter().any(|c: &FileChange| &c.file == f) {
+                changes.push(FileChange {
+                    file: f.clone(),
+                    kind: "edit".into(),
+                    edits: 0,
+                    new_file: None,
+                });
+            }
+        }
+        client.resync(&touched_files(&changes));
+        Ok(CodeActionOutcome {
+            title,
+            applied: !changes.is_empty() || command_name.is_some(),
+            changes,
+            command: command_name,
+        })
+    }
+
+    fn classify_file(&self, abs_file: &Path) -> Result<(LanguageKind, PathBuf)> {
+        let kind = LanguageKind::from_path(abs_file).ok_or_else(|| LspError::UnsupportedFile {
+            path: abs_file.to_path_buf(),
+        })?;
+        let root = discover_workspace_root(abs_file, self.default_workspace.as_deref());
+        Ok((kind, root))
+    }
+
+    fn workspace_target(
+        &self,
+        workspace: Option<&Path>,
+        language_hint: Option<LanguageKind>,
+    ) -> Result<(LanguageKind, PathBuf)> {
         let root = workspace
             .map(Path::to_path_buf)
             .or_else(|| self.default_workspace.clone())
@@ -139,16 +386,12 @@ impl LspPool {
         let kind = language_hint
             .or_else(|| detect_workspace_language(&root))
             .ok_or_else(|| LspError::UnsupportedFile { path: root.clone() })?;
-        let client = self.client_for(kind, &root)?;
-        client.workspace_symbols(query, self.req_timeout)
+        Ok((kind, root))
     }
 
-    fn classify_file(&self, abs_file: &Path) -> Result<(LanguageKind, PathBuf)> {
-        let kind = LanguageKind::from_path(abs_file).ok_or_else(|| LspError::UnsupportedFile {
-            path: abs_file.to_path_buf(),
-        })?;
-        let root = discover_workspace_root(abs_file, self.default_workspace.as_deref());
-        Ok((kind, root))
+    fn existing_client(&self, kind: LanguageKind, root: &Path) -> Option<Arc<LspClient>> {
+        let map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&(kind, root.to_path_buf())).filter(|c| c.is_alive()).cloned()
     }
 
     fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<Arc<LspClient>> {

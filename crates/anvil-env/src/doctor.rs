@@ -405,6 +405,16 @@ const SMOKE_CASES: &[SmokeCase] = &[
         extra_args: &["--edition", "2021"],
         rust_target: None,
     },
+    // `raw-dylib` imports of kernel32 next to std's own (MinGW import library):
+    // catches broken import libraries (see `tools::binutils_dlltool`).
+    SmokeCase {
+        language: "rust-raw-dylib",
+        compiler: "rustc",
+        file: "hello_raw_dylib.rs",
+        source: "#[link(name = \"kernel32\", kind = \"raw-dylib\")]\nextern \"system\" {\n    fn TlsAlloc() -> u32;\n    fn TlsGetValue(index: u32) -> *mut core::ffi::c_void;\n    fn GetCurrentProcessId() -> u32;\n}\nfn main() {\n    let slot = unsafe { TlsAlloc() };\n    let empty = unsafe { TlsGetValue(slot) }.is_null();\n    let joined = std::thread::spawn(|| 7).join().unwrap();\n    let pid = unsafe { GetCurrentProcessId() };\n    println!(\"hello from anvil (rust-raw-dylib) tls_empty={empty} thread={joined} pid={pid}\");\n}\n",
+        extra_args: &["--edition", "2021"],
+        rust_target: None,
+    },
     SmokeCase {
         language: "rust-gnullvm",
         compiler: "rustc",
@@ -485,8 +495,14 @@ fn run_smoke_case(opts: &DoctorOptions, case: &SmokeCase, dir: &Path) -> SmokeTe
     let mut env = ToolEnv::for_layout(&opts.layout);
     let mut compile = Command::new(&compiler);
     compile.current_dir(dir).args(case.extra_args);
-    if case.language == "rust" && crate::dispatch::has_windows_gnu_self_contained(&opts.layout) {
+    let gnu_rust = matches!(case.language, "rust" | "rust-raw-dylib");
+    if gnu_rust && crate::dispatch::has_windows_gnu_self_contained(&opts.layout) {
         compile.args(["-C", "link-self-contained=yes"]);
+        // Same `-C dlltool=` the rustc shim adds.
+        compile.args(crate::dispatch::rustc_dlltool_args(
+            &opts.layout,
+            &[src.clone().into_os_string()],
+        ));
         env.strip_dir_from_path(&opts.layout.toolchain_dir("llvm").join("bin"));
     }
     compile.arg(&src).arg("-o").arg(&exe);
@@ -566,7 +582,7 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.state.status, Status::Missing);
         assert!(report.tools.is_empty());
-        assert_eq!(report.smoke_tests.len(), 4);
+        assert_eq!(report.smoke_tests.len(), 5);
         assert!(report.smoke_tests.iter().all(|s| s.status == Status::Skipped));
         assert_eq!(report.path.in_user_env, Some(false));
         // Must serialize to JSON.

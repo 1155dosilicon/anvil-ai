@@ -56,6 +56,10 @@ For more than one source file, use CMake (`cmake-ninja-debug` skill).
 #include <memory>
 #include <span>
 #include <vector>
+// libc++ 22+ no longer includes headers transitively: include every header you
+// use (<string>, <vector>, <algorithm>, ...). Old code failing with "no member
+// named X in namespace std" usually needs one more #include (temporary escape
+// hatch: -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23).
 
 [[nodiscard]] int sum(std::span<const int> xs) {
     int total = 0;

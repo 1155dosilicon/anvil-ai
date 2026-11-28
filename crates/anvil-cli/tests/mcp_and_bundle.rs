@@ -93,7 +93,9 @@ fn full_usb_build_install_and_live_mcp_stdio_round_trip() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["report"]["items"].as_array().unwrap().len(), 3);
+    // llvm, rust, build-tools + the offline crates bundle.
+    assert_eq!(v["report"]["items"].as_array().unwrap().len(), 4);
+    assert_eq!(v["report"]["items"][3]["id"], "crates");
 
     // 5. Install from the newly built USB into the SSD (sandboxed env & agent configs).
     let out = Command::new(anvil_bin())
@@ -166,7 +168,7 @@ fn full_usb_build_install_and_live_mcp_stdio_round_trip() {
         .collect();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "anvil");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
 
     let skill_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let skill_json: Value = serde_json::from_str(skill_text).unwrap();
@@ -174,7 +176,7 @@ fn full_usb_build_install_and_live_mcp_stdio_round_trip() {
 
     let doc_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
     let doc_json: Value = serde_json::from_str(doc_text).unwrap();
-    assert_eq!(doc_json["state"]["status"], "ok");
+    assert_eq!(doc_json["state"], "ok", "compact doctor: {doc_json:#}");
 }
 
 #[test]
@@ -316,7 +318,7 @@ fn installed_binary_finds_custom_dest_without_anvil_home() {
     assert_eq!(lines.len(), 2);
     let doc_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
     let doc_json: Value = serde_json::from_str(doc_text).unwrap();
-    assert_eq!(doc_json["state"]["status"], "ok", "{doc_json:#}");
+    assert_eq!(doc_json["state"], "ok", "{doc_json:#}");
     assert_eq!(
         std::fs::canonicalize(doc_json["install_dir"].as_str().unwrap()).unwrap(),
         std::fs::canonicalize(&custom_home).unwrap()

@@ -32,7 +32,10 @@ Otherwise report `errors[]` to the user.
 - Do NOT install compilers with rustup, winget, choco or Visual Studio.
 - Guides: `anvil skills list` then `anvil skills read <name>`.
 - Agents (Claude, Codex, Antigravity, SiliconFlower) are configured by
-  step 1 automatically (MCP server `anvil mcp` + skills).
+  step 1 automatically (MCP server `anvil mcp` + skills). Through MCP, build
+  with `rust_cargo` / `cc_build`, test with `rust_cargo` (test) / `cc_test`,
+  run with `run_program`, debug crashes with `debug_run`; read each result's
+  `summary`, then `diagnostics` (with exact `fixes`) or `tests.failures`.
   Check with `anvil agents detect --json`.
 
 ## Rules

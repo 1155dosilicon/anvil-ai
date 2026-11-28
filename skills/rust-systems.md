@@ -15,9 +15,12 @@ cargo test                       # unit + integration + doc tests
 cargo build --release
 ```
 
-- Offline machine: add `--offline` (or `--frozen` with a committed
-  `Cargo.lock`). Dependencies must already be in `CARGO_HOME` or vendored
-  (`cargo vendor`).
+- Offline machine: Anvil ships an offline crates cache (serde, tokio, clap,
+  windows-sys, egui/eframe, reqwest, rusqlite, ... plus the exact `Cargo.lock`
+  versions of registered projects). When crates.io is unreachable, the `cargo`
+  shim and the MCP `rust_cargo` tool switch to offline mode automatically; you
+  can also pass `--offline`. A crate missing from the cache fails with
+  "no matching package" - choose a cached crate or a version already in use.
 - Read the FIRST compiler error only, fix it, rebuild. Later errors are often
   consequences of the first.
 - `rust-analyzer` works offline: Anvil sets `RUST_SRC_PATH`, so `std`/`core`

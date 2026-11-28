@@ -139,6 +139,15 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
         }));
     }
 
+    // Offline crates: merge the registry snapshot into CARGO_HOME (Cargo's own,
+    // possibly newer, files are never overwritten), so `cargo --offline` finds them.
+    let mut crates_merge = None;
+    if let Some(b) = bundles.iter().find(|b| b.id == "crates") {
+        let report = anvil_bundle::merge_registry(&layout.bundle_dir(&b.target_subdir), &layout.cargo_home())
+            .context("failed to merge the offline crates into CARGO_HOME")?;
+        crates_merge = Some(report);
+    }
+
     let exe = std::env::current_exe().context("cannot locate the running anvil executable")?;
     let tool_names: Vec<&str> = MANAGED_TOOLS.iter().map(|t| t.name).collect();
     let shims = install_shims(&layout, &exe, &tool_names)?;
@@ -210,6 +219,11 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
         "install_dir": install_dir,
         "state_file": state_path,
         "bundles": results,
+        "offline_crates": crates_merge.as_ref().map(|m| json!({
+            "cargo_home": layout.cargo_home(),
+            "files_copied": m.copied,
+            "files_already_present": m.skipped_existing,
+        })),
         "shims": {
             "bin_dir": layout.bin_dir(),
             "created": shims.tool_names(),
