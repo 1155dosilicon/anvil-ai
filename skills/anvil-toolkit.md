@@ -17,9 +17,9 @@ anvil doctor --smoke-test --json
 ```
 
 - `ok: true` -> ready. `tools[]` lists every shim with its version;
-  `smoke_tests[]` compiles C, C++ (`-static`), Rust and Rust `gnullvm` and runs
-  each `.exe` with a clean Windows system `PATH` to catch missing-DLL
-  regressions. `"skipped"` only means that toolchain is not installed
+  `smoke_tests[]` compiles C, C++ (`-static`), Rust, Rust `raw-dylib` and Rust
+  `gnullvm` and runs each `.exe` with a clean Windows system `PATH` to catch
+  missing-DLL regressions. `"skipped"` only means that toolchain is not installed
   (e.g. after `install --only`); `"failed"` is a real problem.
 - `ok: false` -> read `errors[]` and fix them; the most common fix is step 2.
 - Command not found -> run `.\anvil.exe` from the USB drive root or use the

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.4
+
+Reliability, dispatch, bundle-packing, and documentation fixes.
+
+- **Bundle tool detection for `dlltool`:** `anvil bundle sync` and `anvil bundle pack` now detect `dlltool` exclusively from the `rust` bundle's self-contained MinGW binutils path (`lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/dlltool.exe`) instead of `llvm`'s `bin/dlltool.exe` (`llvm-dlltool`), preventing missing-shim warnings on `install --only llvm` and accurately recording `dlltool` on `rust` bundles.
+- **Safer `rustc` and `dlltool` shim dispatch:**
+  - `rustc` now checks `--target` specifically for `gnullvm` instead of matching any argument containing `"gnullvm"`, avoiding false positives when source paths or crate names include `"gnullvm"`, and skips injecting binutils `-C dlltool=` when targeting `gnullvm`.
+  - `dlltool` shim now leaves arguments untouched when the caller specifies `-S`/`--as` (or when `llvm-mingw`'s assembler is absent) and supports `--as-flags=<flags>`.
+  - `ToolEnv` now preserves user-supplied `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` while keeping `-C link-self-contained=yes` active unless explicitly overridden.
+- **Dual-stack offline detection:** `probe_crates_io` now tries IPv4 addresses before IPv6 across multiple resolved addresses within the probe timeout instead of failing on a single unreachable IPv6 record.
+- **Live-upgrade shim rollback and cleanup:** `install_binary` restores the previous binary and removes staging files if replacement fails, and shim upgrades now clean up stale `.old` / `.old-<pid>` files from previous live upgrades.
+- **Hardened archive extraction & state persistence:** `check_symlink_target` rejects `:` (Windows ADS / drive-relative paths) in symlink target components; `InstallState::save` retries transient `PermissionDenied` renames and cleans up temporary files on failure.
+- **LSP & MCP fixes:**
+  - `anvil-lsp` orders zero-length insertions before non-empty replacements at the same start position regardless of server order.
+  - `anvil-mcp` PE import parsing validates file-backed raw section bounds (`raw_ptr != 0` and `raw_size`), `cc_build` avoids duplicating `-o` when supplied via `extra_args` (and reports the right `output` path), and `cc_lint_format` (`clang-tidy`) auto-detects `out/build/` and `cmake-build-debug/` alongside `build/`.
+- **CLI, hygiene & docs:** aligned the `rust-raw-dylib` column in `anvil doctor --smoke-test`, removed dead `winpath::dedup_path`, moved `tempfile` in `anvil-bundle` to `[dev-dependencies]`, synced `skills/anvil-toolkit.md`, `templates/AGENTS.md`, and `README.md`, and updated CI GitHub Release notes to clear English sourced from `CHANGELOG.md`.
+
 ## 0.3.3
 
 Correções do teste ponta a ponta do MCP.

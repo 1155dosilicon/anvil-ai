@@ -1,6 +1,6 @@
 //! Files placed at the root of the Anvil USB drive (`templates/` in the repository).
 //!
-//! Embedded so the drive builder (Phase 4) can materialise them from the binary.
+//! Embedded so `anvil-bundle` can materialise them from the binary.
 
 /// A file for the root of the USB drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

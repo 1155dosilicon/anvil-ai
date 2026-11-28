@@ -97,7 +97,7 @@ templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
 | **SiliconFlower** (GUI + CLI) | `%USERPROFILE%\.siliconflower\config.json` (ou `$SILICONFLOWER_DATA_DIR\config.json`) | Flat `.md` em `%USERPROFILE%\.siliconflower\skills\<nome>.md` | Preserva `apiKey`, `baseURL`, `hooks` e outros MCPs; caminho absoluto garante funcionamento no app Electron. |
 | **Claude Code / Desktop** | `%USERPROFILE%\.claude.json` + `%APPDATA%\Claude\claude_desktop_config.json` | Pasta em `%USERPROFILE%\.claude\skills\<nome>\SKILL.md` | Desktop só é tocado se já existir (ou com `--all`). |
 | **Codex** (CLI + GUI) | `%USERPROFILE%\.codex\config.toml` (ou `$CODEX_HOME\config.toml`; `[mcp_servers.anvil]`) | Pasta em `%USERPROFILE%\.codex\skills\<nome>\SKILL.md` (+ `%USERPROFILE%\.agents\skills\` se existir) | Edição via `toml_edit` preservando comentários e formatação. |
-| **Antigravity** (CLI + GUI) | `%USERPROFILE%\.gemini\antigravity\mcp_config.json` | Pasta em `%USERPROFILE%\.gemini\antigravity\skills\<nome>\SKILL.md` (+ `%USERPROFILE%\.gemini\config\skills\`) | Compatível com descoberta nativa de skills. |
+| **Antigravity** (CLI + GUI) | `%USERPROFILE%\.gemini\config\mcp_config.json` (+ `%USERPROFILE%\.gemini\antigravity\mcp_config.json` se existir) | Pasta em `%USERPROFILE%\.gemini\config\skills\<nome>\SKILL.md` (+ `%USERPROFILE%\.gemini\antigravity\skills\` se existir) | Compatível com descoberta global nativa e caminho legado. |
 | **Qualquer outro cliente / modelo aberto** | `anvil agents print-config --format json\|toml` | `anvil skills list/read` ou tools MCP `skill_list`/`skill_read` | Basta ler `AGENTS.md` na raiz do USB. |
 
 > **Segurança:** toda modificação em config existente gera backup automático em `ANVIL_HOME\backups\`. Skills gravadas pelo Anvil carregam um marcador gerenciado; skills escritas por você nunca são sobrescritas nem apagadas no `uninstall`.
@@ -161,7 +161,7 @@ cargo build --release --bin anvil
 > - **Pendrive montado com o Anvil 0.1 (Windows + Linux)?** Rode `anvil.exe bundle init-usb --usb E:\anvil` com o binário novo: ele remove `install.sh`, o binário Linux `anvil`, `bundles\linux-x86_64\` e as entradas Linux do `manifest.json` (o `install`/`verify` já ignoram essas entradas com um aviso).
 > - Para personalizar versões/URLs sem recompilar, exporte a receita padrão com `anvil bundle print-recipe > recipe.json`, edite e passe `--recipe recipe.json`.
 > - **Crates offline dos seus projetos:** `anvil bundle sync --usb E:\anvil --only crates --crates-project D:\meu-projeto` (repetível) inclui as versões exatas do `Cargo.lock` desse projeto; a lista fica salva em `crates-projects.json` no pendrive e é refeita em todo `sync`.
-> - Para empacotar manualmente qualquer pasta de toolchain local: `anvil bundle pack --usb E:\anvil --id llvm --version 20.1 --source C:\caminho\llvm`.
+> - Para empacotar manualmente qualquer pasta de toolchain local: `anvil bundle pack --usb E:\anvil --id llvm --version 23.1 --source C:\caminho\llvm`.
 
 ### 2. Instalar em um PC Windows recém-formatado (100% offline)
 

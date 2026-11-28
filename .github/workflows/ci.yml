@@ -98,18 +98,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          @'
-          Toolchain nativo portátil e offline para agentes de IA no Windows x86_64: Clang/LLVM (llvm-mingw),
-          Rust, CMake/Ninja, clangd e rust-analyzer atrás de um único binário multicall e de um servidor MCP.
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?ms)^## v?$([regex]::Escape($version))\b[^\r\n]*\r?\n(.*?)(?=^## |\z)"
+          $section = if ($changelog -match $pattern) { $Matches[1].Trim() } else { "" }
 
+          $header = @'
+          Portable, 100% offline native toolchain for AI agents on Windows x86_64: Clang/LLVM (`llvm-mingw`), Rust, CMake/CTest/Ninja, LLDB, `clangd`, and `rust-analyzer` behind a single multicall binary (`anvil.exe`) and unified MCP server.
+          '@
+
+          $footer = @'
           ## Downloads
 
-          | Arquivo | Plataforma |
-          |---------|------------|
+          | File | Platform |
+          |------|----------|
           | `anvil-windows-x86_64.exe` | Windows x86_64 |
-          | `SHA256SUMS` | SHA-256 do binário |
+          | `SHA256SUMS` | SHA-256 checksum |
 
-          Monte o pendrive a partir das fontes oficiais:
+          ## Quick Start
+
+          Build or refresh an offline USB drive from official upstream releases:
 
           ```powershell
           anvil.exe bundle init-usb --usb E:\anvil
@@ -117,9 +125,15 @@ jobs:
           anvil.exe bundle verify --usb E:\anvil
           ```
 
-          Depois rode `install.ps1` (ou `.\anvil.exe install --yes`) a partir do pendrive.
-          Detalhes no README.
-          '@ | Set-Content -Encoding utf8 notes.md
+          Then install offline from the drive via `install.ps1` (or `.\anvil.exe install --yes --json`). See [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md) for full details.
+          '@
+
+          $parts = @($header)
+          if ($section) {
+            $parts += "## What's New in $($env:GITHUB_REF_NAME)`n`n$section"
+          }
+          $parts += $footer
+          ($parts -join "`n`n") + "`n" | Set-Content -Encoding utf8 notes.md
           gh release create $env:GITHUB_REF_NAME `
             --verify-tag `
             --title "anvil $($env:GITHUB_REF_NAME)" `
