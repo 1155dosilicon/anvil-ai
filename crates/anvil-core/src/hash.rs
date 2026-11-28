@@ -27,11 +27,6 @@ impl<R> HashingReader<R> {
         }
     }
 
-    /// Bytes read so far.
-    pub fn bytes_read(&self) -> u64 {
-        self.bytes
-    }
-
     /// Lower-case hex digest and total byte count.
     pub fn finalize(self) -> (String, u64) {
         (hex::encode(self.hasher.finalize()), self.bytes)

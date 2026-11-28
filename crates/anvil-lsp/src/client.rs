@@ -375,7 +375,7 @@ impl LspClient {
     }
 
     /// Fetch diagnostics for `file`, waiting for `publishDiagnostics` (and `rust-analyzer` flycheck when active).
-    pub fn diagnostics(&self, file: &Path, wait: Duration, _timeout: Duration) -> Result<DiagnosticsResult> {
+    pub fn diagnostics(&self, file: &Path, wait: Duration) -> Result<DiagnosticsResult> {
         let items_of = |store: &DiagStore, key: &str| -> Vec<DiagnosticItem> {
             store
                 .by_uri

@@ -49,10 +49,12 @@ flowchart LR
 
     subgraph PC["SSD Interno (Sem Admin)"]
         SHIM["ANVIL_HOME/bin/ (shims multicall)"]
-        TC["toolchains/ (llvm, rust, build-tools)"]
+        TC["toolchains/ (llvm, rust, build-tools, crates)"]
+        CH["cargo-home/ (cache de crates offline)"]
         MCP["anvil.exe mcp (JSON-RPC stdio)"]
         LSP["Ponte LSP (rust-analyzer + clangd)"]
         SHIM --> TC
+        TC -->|"install mescla o bundle crates"| CH
         MCP --> TC
         MCP --> LSP
     end
@@ -76,11 +78,11 @@ flowchart LR
 ```text
 crates/
 ├── anvil-core/     # Manifest, State, Platform (Windows x86_64), Paths, EnvMode sandbox, extrator streaming .tar.zst + SHA-256
-├── anvil-env/      # Dispatch multicall, shims NTFS, HKCU\Environment, anvil env (PowerShell/JSON), doctor + smoke-tests
+├── anvil-env/      # Dispatch multicall, shims NTFS (incl. dlltool binutils), HKCU\Environment, anvil env, modo offline do Cargo, doctor + smoke-tests
 ├── anvil-agents/   # Adaptadores SiliconFlower, Claude, Codex e Antigravity + emissor dual de skills + templates USB
-├── anvil-lsp/      # Cliente LSP (Content-Length JSON-RPC) com pool lazy para rust-analyzer e clangd (1-based)
-├── anvil-mcp/      # Servidor MCP stdio com wrappers estruturados Cargo/Clang/CMake e ponte LSP
-├── anvil-bundle/   # Construtor de pendrive (init-usb, pack, sync com receitas JSON, verify SHA-256)
+├── anvil-lsp/      # Cliente LSP (Content-Length JSON-RPC) com pool lazy para rust-analyzer e clangd (1-based), prontidão, rename/code actions (WorkspaceEdit em UTF-16)
+├── anvil-mcp/      # Servidor MCP stdio: build/teste/execução/LLDB com diagnósticos estruturados (diag.rs), ponte LSP, cancelamento e progresso
+├── anvil-bundle/   # Construtor de pendrive (init-usb, pack, sync com receitas JSON, bundle de crates offline, verify SHA-256)
 └── anvil-cli/      # Binário único `anvil.exe` integrando dispatch multicall e todos os subcomandos
 skills/             # 5 skills canônicas em Markdown (embutidas no binário via include_str!)
 templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
@@ -196,7 +198,7 @@ anvil env             Imprime comandos PowerShell (ou JSON) para a sessão atual
 anvil agents          detect | setup | remove | print-config
 anvil skills          list | read <nome> | sync
 anvil mcp             Sobe o servidor MCP unificado sobre stdio (toolchains + ponte LSP + skills)
-anvil bundle          init-usb | pack | sync | verify | print-recipe (init-usb também remove restos de Linux da 0.1)
+anvil bundle          init-usb | pack | sync [--crates-project DIR] | verify | print-recipe (init-usb também remove restos de Linux da 0.1)
 anvil uninstall       Remove instalação, shims, PATH e entradas do Anvil nos agentes
 ```
 
@@ -214,6 +216,7 @@ cargo build --release --bin anvil
 ```
 
 Os testes nunca alteram o Registry do Windows nem o `%USERPROFILE%` real — toda a suíte roda isolada via `ANVIL_ENV_SANDBOX`.
+Os testes `real_*` usam a instalação em `ANVIL_HOME` (ou `D:\anvil-home`) e são pulados quando ela não existe; para um diretório de build alternativo use `--target-dir` (um `CARGO_TARGET_DIR` exportado é herdado pelo rust-analyzer dos testes, que fica esperando o lock do `cargo test`).
 O workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) compila, testa e anexa `anvil-windows-x86_64.exe` como artefato a cada push/PR. Uma tag `v*` igual à versão do `Cargo.toml` publica o [release](https://github.com/1155dosilicon/anvil-ai/releases) com o binário e o `SHA256SUMS`.
 
 ---
@@ -231,3 +234,5 @@ Os toolchains baixados localmente pelo comando `anvil bundle sync` pertencem aos
 | Rust / Cargo / Clippy / rustfmt / rust-analyzer | MIT OR Apache-2.0 |
 | CMake / CTest | BSD-3-Clause |
 | Ninja | Apache-2.0 |
+| MinGW-w64 / binutils (`rust-mingw`: `dlltool`, `ld`) | ZPL / GPL-3.0 (ferramentas, não ligadas ao seu código) |
+| Crates do bundle `crates` (crates.io) | Licença própria de cada crate (em geral MIT OR Apache-2.0) |

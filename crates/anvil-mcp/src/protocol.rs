@@ -198,23 +198,12 @@ fn run_tool_call<'scope, 'env, W: Write + Send>(
             Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
         }
     }
-    let outcome = worker
-        .join()
-        .unwrap_or_else(|_| ToolCallOutcome::err_internal("tool panicked"));
+    let outcome = worker.join().unwrap_or_else(|_| ToolCallOutcome::err("tool panicked"));
     // A cancelled request gets no response (MCP spec).
     if !cancel.load(Ordering::Relaxed) {
         write_msg(writer, &tool_result(id, &outcome))?;
     }
     Ok(())
-}
-
-impl ToolCallOutcome {
-    fn err_internal(message: &str) -> Self {
-        Self {
-            payload: json!({ "ok": false, "error": message }),
-            is_error: true,
-        }
-    }
 }
 
 fn skill_resource_uri(name: &str) -> String {

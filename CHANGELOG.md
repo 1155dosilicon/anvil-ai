@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+Documentação completa da 0.3.0 e limpeza de código.
+
+- README: arquitetura com o bundle `crates` e o `cargo-home`, estrutura do workspace atualizada, `bundle sync --crates-project` na referência da CLI, licenças do MinGW/binutils e dos crates, nota sobre `--target-dir` nos testes `real_*`.
+- `START_HERE.md`, `AGENTS.md` e skill `cmake-ninja-debug`: crates offline, CMake 4 (`CMAKE_POLICY_VERSION_MINIMUM`), `-Wall -Wextra` semeado pelo `cc_build` e `cc_test`.
+- Código morto removido: `HashingReader::bytes_read`, `Platform::is_windows` (resto do suporte Linux), `ToolRegistry::with_lsp_pool`, `LspPool::with_ready_wait`, parâmetro sem uso de `LspClient::diagnostics`, reexportações redundantes de `anvil_mcp::toolchain` e helpers duplicados.
+
 ## 0.3.0
 
 MCP pensado para agentes: respostas que dizem o que corrigir, ciclo completo (build → teste → execução → depuração) e nada de "0 erros" falso.

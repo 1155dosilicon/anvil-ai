@@ -16,6 +16,11 @@ no internet connection are needed.
 Installed to `%LOCALAPPDATA%\anvil` (`bin\` is added to your user `Path` in
 `HKCU\Environment`).
 
+Rust crates work offline too: the drive carries a Cargo cache with common
+crates (serde, tokio, clap, windows-sys, egui/eframe, reqwest, rusqlite, ...)
+and the exact `Cargo.lock` versions of the projects it was built for. Without
+internet, `cargo` switches to offline mode automatically.
+
 To update an existing install, run `install.ps1` again from a drive with the
 newer `anvil.exe`: toolchains that did not change are skipped, shims and agent
 configuration are refreshed. Restart open AI agents afterwards so they load
