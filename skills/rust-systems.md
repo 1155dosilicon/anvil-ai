@@ -27,7 +27,7 @@ cargo build --release
   resolve without `rustup`.
 - rustup next to Anvil: Anvil's `cargo`/`rustc` come first on `PATH`, but
   `cargo +nightly ...` and projects with a `rust-toolchain(.toml)` are handed to
-  rustup's proxies when rustup is installed (set `ANVIL_IGNORE_RUST_TOOLCHAIN=1`
+  rustup's proxies when rustup is installed (rust-analyzer only for `+toolchain`) (set `ANVIL_IGNORE_RUST_TOOLCHAIN=1`
   to keep Anvil's toolchain). Without rustup, `+stable` runs Anvil's toolchain and
   other `+toolchain` names fail with a clear message. The MCP `rust_cargo` tool
   always uses Anvil's toolchain and warns when a toolchain file is present.

@@ -117,6 +117,9 @@ pub fn prepare_command(
     // default target since 0.4) links with llvm-mingw's `clang` and keeps it.
     if tool.name == "rustc" && has_windows_gnu_self_contained(layout) && compiles_for_gnu(layout, args) {
         env.strip_dir_from_path(&layout.toolchain_dir("llvm").join("bin"));
+        // rustc only puts its *host*'s self-contained tools on the linker's PATH: with a
+        // gnullvm host, `x86_64-w64-mingw32-gcc` (and the `ld` it runs) must be found here.
+        env.prepend_dir_to_path(&gnu_self_contained_bin(layout));
     }
     env.apply(&mut cmd);
     Ok(cmd)
@@ -251,6 +254,14 @@ impl ToolEnv {
     pub fn apply(&self, cmd: &mut Command) {
         for (k, v) in &self.vars {
             cmd.env(k, v);
+        }
+    }
+
+    /// Put `dir` first on the `PATH` entry in this environment.
+    pub fn prepend_dir_to_path(&mut self, dir: &Path) {
+        if let Some((_, val)) = self.vars.iter_mut().find(|(k, _)| k == "PATH") {
+            let joined = prepend_path(&[dir.to_path_buf()], Some(val.clone()));
+            *val = joined;
         }
     }
 
@@ -425,6 +436,18 @@ pub fn rustc_dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsSt
     let mut flag = OsString::from("dlltool=");
     flag.push(dlltool.as_os_str());
     vec![OsString::from("-C"), flag]
+}
+
+/// `lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained` (`rust-mingw`): the MinGW `gcc`
+/// driver, `ld` and binutils `dlltool` that link the `windows-gnu` target.
+pub fn gnu_self_contained_bin(layout: &InstallLayout) -> PathBuf {
+    layout
+        .toolchain_dir("rust")
+        .join("lib")
+        .join("rustlib")
+        .join(GNU_TRIPLE)
+        .join("bin")
+        .join("self-contained")
 }
 
 /// Whether the isolated Rust toolchain ships `x86_64-pc-windows-gnu` self-contained MinGW libs.
@@ -776,6 +799,18 @@ mod tests {
         assert!(
             !path_of(&["--target", GNU_TRIPLE, "main.rs"]),
             "gnu: self-contained linker"
+        );
+        // ... whose directory comes first (rustc only adds its host's own).
+        let args: Vec<OsString> = ["--target", GNU_TRIPLE, "main.rs"].iter().map(OsString::from).collect();
+        let cmd = prepare_command(&layout, tool, &args, None).unwrap();
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+            .unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).next(),
+            Some(gnu_self_contained_bin(&layout))
         );
     }
 

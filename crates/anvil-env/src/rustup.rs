@@ -95,7 +95,9 @@ pub fn decide(tool: &str, args: &[OsString], ctx: &Context) -> Decision {
             )),
         };
     }
-    if ctx.nested || ctx.ignore_file {
+    // rust-analyzer is not in rustup's default profile: a pinned toolchain often lacks
+    // it, and an editor is better served by Anvil's than by rustup's "not installed".
+    if ctx.nested || ctx.ignore_file || tool == "rust-analyzer" {
         return Decision::Anvil;
     }
     let reason = match (&ctx.rustup_toolchain, &ctx.toolchain_file) {
@@ -127,10 +129,20 @@ pub fn route(layout: &InstallLayout, tool: &str, args: &[OsString]) -> Route {
     if !RUSTUP_PROXIES.contains(&tool) {
         return Route::Anvil;
     }
+    // Inside a build (`cargo` -> `rustc` for every crate) only `+toolchain` can change
+    // anything: skip the file-system probing.
+    let nested = std::env::var_os(TOOL_ENV_MARKER).is_some();
+    let plus = args
+        .first()
+        .and_then(|a| a.to_str())
+        .is_some_and(|a| a.starts_with('+'));
+    if nested && !plus {
+        return Route::Anvil;
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let ctx = Context {
         rustup_bin: find_rustup_bin(layout),
-        nested: std::env::var_os(TOOL_ENV_MARKER).is_some(),
+        nested,
         ignore_file: std::env::var_os(IGNORE_TOOLCHAIN_FILE_VAR).is_some_and(|v| !v.is_empty() && v != "0"),
         rustup_toolchain: std::env::var("RUSTUP_TOOLCHAIN").ok(),
         toolchain_file: find_toolchain_file(&cwd),
@@ -296,6 +308,18 @@ mod tests {
         assert!(matches!(
             decide("rustfmt", &os(&["a.rs"]), &ctx),
             Decision::Rustup { note: None, .. }
+        ));
+        // rust-analyzer keeps Anvil's (rustup's default profile does not include it).
+        std::fs::write(
+            dir.path()
+                .join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX)),
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(decide("rust-analyzer", &[], &ctx), Decision::Anvil);
+        assert!(matches!(
+            decide("rust-analyzer", &os(&["+nightly"]), &ctx),
+            Decision::Rustup { .. }
         ));
         // Nested in an Anvil build, or opted out: Anvil's toolchain.
         let nested = Context {

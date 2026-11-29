@@ -321,8 +321,12 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// Arguments that make a tool print its version and exit.
-fn version_args(_tool: &str) -> &'static [&'static str] {
-    &["--version"]
+fn version_args(tool: &str) -> &'static [&'static str] {
+    match tool {
+        // `llvm-rc --version` fails ("Exactly one input file should be provided").
+        "llvm-rc" => &["-h"],
+        _ => &["--version"],
+    }
 }
 
 fn check_tool(opts: &DoctorOptions, name: &str) -> ToolCheck {
@@ -579,6 +583,7 @@ fn run_smoke_case(opts: &DoctorOptions, case: &SmokeCase, dir: &Path) -> SmokeTe
         {
             compile.args(["-C", "link-self-contained=yes"]);
             env.strip_dir_from_path(&opts.layout.toolchain_dir("llvm").join("bin"));
+            env.prepend_dir_to_path(&crate::dispatch::gnu_self_contained_bin(&opts.layout));
         }
     }
     if let Some(c_source) = case.c_helper {
