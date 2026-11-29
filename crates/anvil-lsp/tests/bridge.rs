@@ -479,9 +479,10 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
     )
     .unwrap();
     let file = ws.join("src").join("main.rs");
+    // Saved with a UTF-8 BOM (Notepad / PowerShell 5.1): no syntax error at 1:1, same positions.
     std::fs::write(
         &file,
-        "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let x = 5;\n    println!(\"{}\", add(2, 3));\n}\n",
+        "\u{feff}fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let x = 5;\n    println!(\"{}\", add(2, 3));\n}\n",
     )
     .unwrap();
 
@@ -504,6 +505,10 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
     assert!(
         diags.items.iter().any(unused_x),
         "expected unused_variables warning at 6:9 from real rust-analyzer, got: {diags:?}"
+    );
+    assert!(
+        !diags.items.iter().any(|d| d.severity == "error"),
+        "the BOM must not reach rust-analyzer: {diags:?}"
     );
 
     // Bug D: real rust-analyzer references on Windows must have an uppercase drive letter.

@@ -172,7 +172,13 @@ fn line_starts(text: &str) -> Vec<usize> {
 }
 
 /// Apply LSP text edits to `text` (edits must not overlap).
+///
+/// Documents are synced without their UTF-8 BOM (as editors do), so positions are
+/// relative to the text after it; a BOM present on disk is kept.
 pub fn apply_text_edits(text: &str, edits: &[RawEdit]) -> Result<String> {
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        return Ok(format!("\u{feff}{}", apply_text_edits(rest, edits)?));
+    }
     let starts = line_starts(text);
     let mut spans: Vec<(usize, usize, &str)> = edits
         .iter()
@@ -365,6 +371,9 @@ mod tests {
         // Insertion and past-the-end clamping.
         let out = apply_text_edits("ab\ncd", &[e(0, 0, 0, 0, "// x\n"), e(1, 1, 1, 99, "")]).unwrap();
         assert_eq!(out, "// x\nab\nc");
+        // A UTF-8 BOM is not part of the coordinates and survives the edit.
+        let out = apply_text_edits("\u{feff}let a = 1;\n", &[e(0, 4, 0, 5, "b")]).unwrap();
+        assert_eq!(out, "\u{feff}let b = 1;\n");
         // Past-the-end clamping stops before the `\r` of a CRLF line.
         let out = apply_text_edits("ab\r\ncd", &[e(0, 1, 0, 99, "")]).unwrap();
         assert_eq!(out, "a\r\ncd");

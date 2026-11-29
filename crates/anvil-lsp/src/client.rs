@@ -333,7 +333,7 @@ impl LspClient {
     fn sync_document_state(&self, file: &Path) -> Result<(String, SyncState)> {
         self.touch();
         let uri = path_to_uri(file)?;
-        let content = std::fs::read_to_string(file)?;
+        let content = without_bom(std::fs::read_to_string(file)?);
         let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = docs.get_mut(&uri) {
             if doc.content == content {
@@ -889,6 +889,17 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
         let _ = tx.send(Err(LspError::Disconnected));
     }
     shared.diag_cv.notify_all();
+}
+
+/// Document text as editors sync it: without a leading UTF-8 BOM (common in files
+/// saved by Notepad or PowerShell 5.1). rust-analyzer reports a BOM it receives as
+/// `Syntax Error: expected an item` at 1:1; positions are relative to the text after
+/// it, which is how [`crate::edit::apply_text_edits`] applies edits.
+fn without_bom(text: String) -> String {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
 }
 
 fn parse_diagnostic(val: &Value) -> Option<DiagnosticItem> {

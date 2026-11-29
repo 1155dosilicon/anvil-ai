@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.6
+
+- **LSP: files saved with a UTF-8 BOM** (Notepad, PowerShell 5.1 `Set-Content -Encoding utf8`) no longer get a bogus `Syntax Error: expected an item` at 1:1 from rust-analyzer: documents are synced without the BOM, as editors do, and workspace edits (`lsp_rename`, `lsp_code_actions`) are applied relative to the text after it while keeping the BOM on disk. Found while verifying 0.3.5 end to end through the installed MCP server.
+
 ## 0.3.5
 
 Security audit and hardening release.
