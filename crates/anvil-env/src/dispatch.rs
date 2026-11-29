@@ -51,10 +51,28 @@ pub fn resolve_home_from_exe(env_home: Option<OsString>, current_exe: &Path) -> 
         .ok_or_else(|| EnvError::Environment(format!("ANVIL_HOME from executable path '{}'", current_exe.display())))
 }
 
-fn run_tool(tool: &'static ManagedTool, args: Vec<OsString>) -> Result<i32> {
+fn run_tool(tool: &'static ManagedTool, mut args: Vec<OsString>) -> Result<i32> {
     let exe = std::env::current_exe().map_err(|e| EnvError::Environment(format!("current executable: {e}")))?;
     let home = resolve_home_from_exe(std::env::var_os(ANVIL_HOME_ENV), &exe)?;
     let layout = InstallLayout::new(home);
+    match crate::rustup::route(&layout, tool.name, &args) {
+        crate::rustup::Route::Anvil => {}
+        crate::rustup::Route::AnvilNote(note) => eprintln!("anvil: {note}"),
+        crate::rustup::Route::AnvilStripped(note) => {
+            eprintln!("anvil: {note}");
+            args.remove(0);
+        }
+        crate::rustup::Route::Rustup { cmd, note } => {
+            if let Some(note) = note {
+                eprintln!("anvil: {note}");
+            }
+            return exec(*cmd);
+        }
+        crate::rustup::Route::Refuse(msg) => {
+            eprintln!("anvil: {msg}");
+            return Ok(1);
+        }
+    }
     let cmd = prepare_command(&layout, tool, &args, Some(&exe))?;
     exec(cmd)
 }
@@ -82,6 +100,7 @@ pub fn prepare_command(
     }
     if tool.name == "rustc" {
         cmd.args(rustc_dlltool_args(layout, args));
+        cmd.args(rustc_crt_static_args(layout, args));
     }
     if tool.name == "cargo" {
         if let Some((k, v)) = crate::net::cargo_offline_env(layout, args) {
@@ -92,11 +111,11 @@ pub fn prepare_command(
     let mut env = ToolEnv::for_layout(layout);
     // `llvm-mingw` ships a Clang wrapper named `x86_64-w64-mingw32-gcc.exe`
     // that uses compiler-rt instead of libgcc. If `rustc` sees it on PATH while compiling
-    // for `x86_64-pc-windows-gnu` (including host build scripts and proc-macros when
-    // targeting `gnullvm`), it disables its own self-contained MinGW linker and fails
-    // looking for `-lgcc_eh`. Removing `llvm/bin` from `rustc`'s PATH (unless targeting
-    // `gnullvm`) lets `rustc` use its bundled self-contained linker automatically.
-    if tool.name == "rustc" && has_windows_gnu_self_contained(layout) && !is_gnullvm_target(args) {
+    // for `x86_64-pc-windows-gnu`, it disables its own self-contained MinGW linker and
+    // fails looking for `-lgcc_eh`. Removing `llvm/bin` from `rustc`'s PATH for that
+    // target only lets `rustc` use its bundled self-contained linker; `gnullvm` (the
+    // default target since 0.4) links with llvm-mingw's `clang` and keeps it.
+    if tool.name == "rustc" && has_windows_gnu_self_contained(layout) && compiles_for_gnu(layout, args) {
         env.strip_dir_from_path(&layout.toolchain_dir("llvm").join("bin"));
     }
     env.apply(&mut cmd);
@@ -142,7 +161,10 @@ impl ToolEnv {
     /// * `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-self-contained=yes`
     ///   and `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=toolchains\llvm\bin\clang.exe`;
     /// * [`GNULLVM_RUSTFLAGS_VAR`] = [`GNULLVM_RUSTFLAGS`] when the `gnullvm` rust-std
-    ///   is installed and the user has not set it (standalone `.exe`, no `libunwind.dll`).
+    ///   is installed and the user has not set it (standalone `.exe`, no `libunwind.dll`);
+    /// * [`GNULLVM_CXXSTDLIB_VAR`] = [`GNULLVM_CXXSTDLIB`] (C++ compiled by the `cc`
+    ///   crate links libc++ statically, no `libc++.dll`) unless `CXXSTDLIB` is set;
+    /// * [`TOOL_ENV_MARKER`] = `1`, so nested shims know they run inside a build.
     pub fn for_layout(layout: &InstallLayout) -> Self {
         Self::with_base_path(layout, std::env::var_os("PATH"))
     }
@@ -190,6 +212,17 @@ impl ToolEnv {
         if has_gnullvm_std(layout) && std::env::var_os(GNULLVM_RUSTFLAGS_VAR).is_none() {
             vars.push((GNULLVM_RUSTFLAGS_VAR.to_string(), OsString::from(GNULLVM_RUSTFLAGS)));
         }
+        let user_cxxstdlib = [
+            "CXXSTDLIB",
+            GNULLVM_CXXSTDLIB_VAR,
+            "CXXSTDLIB_x86_64-pc-windows-gnullvm",
+        ]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+        if has_gnullvm_std(layout) && !user_cxxstdlib {
+            vars.push((GNULLVM_CXXSTDLIB_VAR.to_string(), OsString::from(GNULLVM_CXXSTDLIB)));
+        }
+        vars.push((TOOL_ENV_MARKER.to_string(), OsString::from("1")));
 
         let clang = layout.toolchain_dir("llvm").join("bin").join(exe_name("clang"));
         if self_contained_gnu {
@@ -237,13 +270,71 @@ impl ToolEnv {
 
 /// Whether `args` explicitly targets a `gnullvm` triple (`--target <triple>` or `--target=<triple>`).
 pub fn is_gnullvm_target(args: &[OsString]) -> bool {
-    args.windows(2)
-        .any(|w| w[0] == "--target" && w[1].to_string_lossy().contains("gnullvm"))
-        || args.iter().any(|a| {
-            a.to_string_lossy()
-                .strip_prefix("--target=")
-                .is_some_and(|t| t.contains("gnullvm"))
-        })
+    explicit_target(args).is_some_and(|t| t.contains("gnullvm"))
+}
+
+/// The triple of the last `--target <triple>` / `--target=<triple>` in `args`.
+pub fn explicit_target(args: &[OsString]) -> Option<String> {
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        let s = a.to_string_lossy();
+        if s == "--target" {
+            found = iter.next().map(|t| t.to_string_lossy().into_owned());
+        } else if let Some(t) = s.strip_prefix("--target=") {
+            found = Some(t.to_string());
+        }
+    }
+    found
+}
+
+/// Host triple of the isolated Rust toolchain: the one whose `lib/rustlib/<triple>/bin`
+/// holds `rust-lld` (shipped by the `rustc` component only; `rust-std`/`rust-mingw` of
+/// other targets never install it). Older installs without it but with the
+/// self-contained MinGW of `windows-gnu` were `x86_64-pc-windows-gnu` hosts.
+pub fn rust_host_triple(layout: &InstallLayout) -> Option<&'static str> {
+    let rustlib = layout.toolchain_dir("rust").join("lib").join("rustlib");
+    [GNULLVM_TRIPLE, GNU_TRIPLE]
+        .into_iter()
+        .find(|t| rustlib.join(t).join("bin").join(exe_name("rust-lld")).is_file())
+        .or_else(|| has_windows_gnu_self_contained(layout).then_some(GNU_TRIPLE))
+}
+
+/// Target `rustc` builds for with `args`: the explicit `--target`, else the host.
+fn effective_target(layout: &InstallLayout, args: &[OsString]) -> Option<String> {
+    explicit_target(args).or_else(|| rust_host_triple(layout).map(str::to_string))
+}
+
+/// Whether `rustc args` compiles for a `*-windows-gnu` target (self-contained MinGW, msvcrt).
+pub fn compiles_for_gnu(layout: &InstallLayout, args: &[OsString]) -> bool {
+    effective_target(layout, args).is_some_and(|t| t.ends_with("-windows-gnu"))
+}
+
+/// Whether `rustc args` compiles for a `*-windows-gnullvm` target (llvm-mingw, UCRT).
+pub fn compiles_for_gnullvm(layout: &InstallLayout, args: &[OsString]) -> bool {
+    effective_target(layout, args).is_some_and(|t| t.ends_with("-windows-gnullvm"))
+}
+
+/// `rustc --version` style probes, whose output must stay byte-identical.
+fn is_version_probe(args: &[OsString]) -> bool {
+    args.is_empty()
+        || args
+            .iter()
+            .all(|a| matches!(a.to_str(), Some("-V" | "-vV" | "--version" | "-v")))
+}
+
+/// `-C target-feature=+crt-static` for `rustc` builds for `gnullvm` that do not choose
+/// `crt-static` themselves.
+///
+/// Cargo builds already get it from [`GNULLVM_RUSTFLAGS_VAR`]; a direct `rustc main.rs`
+/// would otherwise link `libunwind.dll` dynamically and fail to start (0xC0000135)
+/// outside Anvil's environment.
+pub fn rustc_crt_static_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
+    let user_choice = args.iter().any(|a| a.to_string_lossy().contains("crt-static"));
+    if user_choice || is_version_probe(args) || !compiles_for_gnullvm(layout, args) || !has_gnullvm_std(layout) {
+        return Vec::new();
+    }
+    vec![OsString::from("-C"), OsString::from("target-feature=+crt-static")]
 }
 
 /// Preserve user-supplied `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` while
@@ -310,8 +401,8 @@ pub fn dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> 
     out
 }
 
-/// `-C dlltool=<ANVIL_HOME\bin\dlltool.exe>` for `rustc` (unless the caller chose one
-/// or is targeting `gnullvm`).
+/// `-C dlltool=<ANVIL_HOME\bin\dlltool.exe>` for `rustc` builds for `windows-gnu`
+/// (unless the caller chose one).
 ///
 /// `windows-gnu` crates using `raw-dylib` (e.g. `windows-sys` >= 0.60, pulled in by
 /// most of the ecosystem) need `dlltool.exe` to create import libraries. `rustc` only
@@ -326,12 +417,9 @@ pub fn rustc_dlltool_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsSt
     let dlltool = layout.shim_path("dlltool");
     // `rustc -` / `--print` / `-vV` queries accept codegen options too, but skip the bare
     // version probes so their output stays byte-identical.
-    let probe = args.is_empty()
-        || args
-            .iter()
-            .all(|a| matches!(a.to_str(), Some("-V" | "-vV" | "--version" | "-v")));
+    let probe = is_version_probe(args);
     let usable = dlltool.is_file() && crate::tools::binutils_dlltool(layout).is_file();
-    if has_dlltool || probe || is_gnullvm_target(args) || !has_windows_gnu_self_contained(layout) || !usable {
+    if has_dlltool || probe || !compiles_for_gnu(layout, args) || !has_windows_gnu_self_contained(layout) || !usable {
         return Vec::new();
     }
     let mut flag = OsString::from("dlltool=");
@@ -359,8 +447,23 @@ pub const CMAKE_POLICY_MIN: &str = "3.5";
 pub const GNU_RUSTFLAGS_VAR: &str = "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS";
 pub const GNU_RUSTFLAGS: &str = "-C link-self-contained=yes";
 
-/// Optional Rust target linked through llvm-mingw.
+/// Host and default Rust target since Anvil 0.4: linked by llvm-mingw's `clang` against
+/// the same UCRT as the C/C++ toolchain.
 pub const GNULLVM_TRIPLE: &str = "x86_64-pc-windows-gnullvm";
+
+/// Legacy Rust target (host up to Anvil 0.3): self-contained MinGW linking `msvcrt.dll`.
+/// Still installed for `--target x86_64-pc-windows-gnu`, but C compiled by Anvil's Clang
+/// targets UCRT, so mixing the two needs care (see the `rust-systems` skill).
+pub const GNU_TRIPLE: &str = "x86_64-pc-windows-gnu";
+
+/// `cc` crate setting for [`GNULLVM_TRIPLE`]: libc++ linked statically (no `libc++.dll`),
+/// matching Anvil's `clang++` default; `-bundle` defers it to the final link.
+pub const GNULLVM_CXXSTDLIB_VAR: &str = "CXXSTDLIB_x86_64_pc_windows_gnullvm";
+pub const GNULLVM_CXXSTDLIB: &str = "static:-bundle=c++";
+
+/// Set in every environment Anvil prepares for its tools (see [`ToolEnv`]): a shim
+/// that sees it was started by another Anvil tool (build scripts, `cargo` → `rustc`).
+pub const TOOL_ENV_MARKER: &str = "ANVIL_TOOL_ENV";
 
 /// Cargo flags for [`GNULLVM_TRIPLE`]: link `libunwind` and the C runtime
 /// statically so binaries run without `libunwind.dll` on `PATH`.
@@ -574,6 +677,116 @@ mod tests {
             2,
             "filename mentioning gnullvm is not a gnullvm target"
         );
+    }
+
+    /// A `rust` toolchain whose host is `triple` (rustc's `rust-lld`), with `rust-std` for
+    /// both Windows targets and the self-contained MinGW of `windows-gnu`.
+    fn rust_layout(host: &str) -> (tempfile::TempDir, InstallLayout) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(dir.path());
+        let rustlib = layout.toolchain_dir("rust").join("lib/rustlib");
+        for t in [GNU_TRIPLE, GNULLVM_TRIPLE] {
+            std::fs::create_dir_all(rustlib.join(t).join("lib")).unwrap();
+        }
+        std::fs::create_dir_all(rustlib.join(GNU_TRIPLE).join("lib/self-contained")).unwrap();
+        let lld = rustlib.join(host).join("bin").join(exe_name("rust-lld"));
+        std::fs::create_dir_all(lld.parent().unwrap()).unwrap();
+        std::fs::write(lld, b"x").unwrap();
+        (dir, layout)
+    }
+
+    #[test]
+    fn host_triple_decides_the_default_target() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let (_d, llvm) = rust_layout(GNULLVM_TRIPLE);
+        assert_eq!(rust_host_triple(&llvm), Some(GNULLVM_TRIPLE));
+        assert!(compiles_for_gnullvm(&llvm, &os(&["main.rs"])));
+        assert!(!compiles_for_gnu(&llvm, &os(&["main.rs"])));
+        assert!(compiles_for_gnu(&llvm, &os(&["--target", GNU_TRIPLE, "main.rs"])));
+        assert!(compiles_for_gnu(&llvm, &os(&["--target=x86_64-pc-windows-gnu"])));
+        assert!(!compiles_for_gnu(&llvm, &os(&["--target", "wasm32-unknown-unknown"])));
+        assert_eq!(
+            explicit_target(&os(&["--target", "a", "--target=b"])).as_deref(),
+            Some("b"),
+            "last --target wins"
+        );
+
+        let (_d, gnu) = rust_layout(GNU_TRIPLE);
+        assert_eq!(rust_host_triple(&gnu), Some(GNU_TRIPLE));
+        assert!(compiles_for_gnu(&gnu, &os(&["main.rs"])));
+        assert!(compiles_for_gnullvm(&gnu, &os(&["--target", GNULLVM_TRIPLE])));
+
+        // 0.3 installs without rust-lld detection still count as gnu hosts.
+        let dir = tempfile::tempdir().unwrap();
+        let old = InstallLayout::new(dir.path());
+        std::fs::create_dir_all(
+            old.toolchain_dir("rust")
+                .join("lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained"),
+        )
+        .unwrap();
+        assert_eq!(rust_host_triple(&old), Some(GNU_TRIPLE));
+    }
+
+    #[test]
+    fn gnullvm_builds_get_crt_static_unless_chosen() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let (_d, llvm) = rust_layout(GNULLVM_TRIPLE);
+        assert_eq!(
+            rustc_crt_static_args(&llvm, &os(&["main.rs"])),
+            os(&["-C", "target-feature=+crt-static"])
+        );
+        for none in [
+            &["-C", "target-feature=-crt-static", "main.rs"][..],
+            &["-Ctarget-feature=+crt-static", "main.rs"],
+            &["--target", GNU_TRIPLE, "main.rs"],
+            &["-vV"],
+            &[],
+        ] {
+            assert!(rustc_crt_static_args(&llvm, &os(none)).is_empty(), "{none:?}");
+        }
+        // gnu host: only an explicit gnullvm target gets it.
+        let (_d, gnu) = rust_layout(GNU_TRIPLE);
+        assert!(rustc_crt_static_args(&gnu, &os(&["main.rs"])).is_empty());
+        assert_eq!(
+            rustc_crt_static_args(&gnu, &os(&["--target", GNULLVM_TRIPLE, "main.rs"])).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn rustc_keeps_llvm_on_path_for_gnullvm_and_strips_it_for_gnu() {
+        let (_d, layout) = rust_layout(GNULLVM_TRIPLE);
+        let llvm_bin = layout.toolchain_dir("llvm").join("bin");
+        std::fs::create_dir_all(&llvm_bin).unwrap();
+        let rustc = layout.toolchain_dir("rust").join("bin").join(exe_name("rustc"));
+        std::fs::create_dir_all(rustc.parent().unwrap()).unwrap();
+        std::fs::write(&rustc, b"x").unwrap();
+        let tool = managed_tool("rustc").unwrap();
+        let path_of = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let cmd = prepare_command(&layout, tool, &args, None).unwrap();
+            let path = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "PATH")
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+                .unwrap_or_default();
+            std::env::split_paths(&path).any(|p| p == llvm_bin)
+        };
+        assert!(path_of(&["main.rs"]), "gnullvm host: clang must stay reachable");
+        assert!(
+            !path_of(&["--target", GNU_TRIPLE, "main.rs"]),
+            "gnu: self-contained linker"
+        );
+    }
+
+    #[test]
+    fn tool_env_links_cc_crate_cxx_statically_for_gnullvm() {
+        let (_d, layout) = rust_layout(GNULLVM_TRIPLE);
+        let env = ToolEnv::with_base_path(&layout, None);
+        assert_eq!(env.get(TOOL_ENV_MARKER), Some(OsStr::new("1")));
+        if std::env::var_os("CXXSTDLIB").is_none() && std::env::var_os(GNULLVM_CXXSTDLIB_VAR).is_none() {
+            assert_eq!(env.get(GNULLVM_CXXSTDLIB_VAR), Some(OsStr::new(GNULLVM_CXXSTDLIB)));
+        }
     }
 
     #[test]

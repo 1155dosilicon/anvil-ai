@@ -172,7 +172,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "rust_cargo",
-                "description": "Run Cargo with the offline Anvil Rust toolchain. Returns `summary`, structured `diagnostics` (file, line, col, code, message, label, help/note `notes`, machine-applicable `fixes`; `fmt_check` returns one diagnostic per unformatted hunk with its diff in `notes`) and, for action=test, structured `tests` (passed/failed/failures with panic message and location).",
+                "description": "Run Cargo with the offline Anvil Rust toolchain (host and default target x86_64-pc-windows-gnullvm: same UCRT as Anvil's C/C++, so `cc`-built C/C++ links cleanly; output in target\\debug|release; a rust-toolchain file is ignored, with a warning). Returns `summary`, structured `diagnostics` (file, line, col, code, message, label, help/note `notes`, machine-applicable `fixes`; `fmt_check` returns one diagnostic per unformatted hunk with its diff in `notes`) and, for action=test, structured `tests` (passed/failed/failures with panic message and location).",
                 "annotations": annotations("Cargo", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -195,7 +195,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_build",
-                "description": "Build C/C++: a CMake+Ninja project in `workspace` (writes compile_commands.json for clangd), or source `files` compiled directly with Clang (writes `<first-file-stem>.exe` alongside the source file unless `output` is set). Fresh builds get -Wall -Wextra and Clang fix-its; C++ executables default to `-static` (standalone .exe) unless sanitizers or shared libraries are used (warns in `warnings` if a built .exe is not standalone). Returns `summary`, structured `diagnostics` (compiler, linker and CMake errors, with notes and `fixes`) and `output`.",
+                "description": "Build C/C++: a CMake+Ninja project in `workspace` (writes compile_commands.json for clangd), or source `files` compiled directly with Clang (writes `<first-file-stem>.exe` alongside the source file unless `output` is set). Fresh builds get -Wall -Wextra and Clang fix-its; C++ is standalone by default (Anvil's clang++ links libc++/libunwind statically, plus `-static` unless sanitizers or shared libraries are used); warns in `warnings` if a built .exe is not standalone (ASan, OpenMP). Direct mode adds -g even with -O flags. Returns `summary`, structured `diagnostics` (compiler, linker and CMake errors, with notes and `fixes`) and `output`.",
                 "annotations": annotations("Build C/C++", false, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -207,7 +207,7 @@ impl ToolRegistry {
                         "build_dir": { "type": "string", "description": "CMake build directory relative to workspace (default 'build')." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE (default 'Debug')." },
                         "target": { "type": "string", "description": "Optional CMake target name." },
-                        "static_link": { "type": "boolean", "description": "Link C/C++ runtime statically (-static) for standalone Windows executables without libc++.dll/libunwind.dll. Default (omitted): on for single-file C++ and for fresh CMake build directories (seeds CMAKE_EXE_LINKER_FLAGS_INIT=-static, never overriding flags already cached); off with sanitizers (-fsanitize=, -D...SANITIZ...=ON) or BUILD_SHARED_LIBS=ON. true forces CMAKE_EXE_LINKER_FLAGS=-static; false disables it." },
+                        "static_link": { "type": "boolean", "description": "Add -static (also links MinGW's own libraries statically; libc++/libunwind are static anyway). Default (omitted): on for single-file C++ and for fresh CMake build directories (seeds CMAKE_EXE_LINKER_FLAGS_INIT=-static, never overriding flags already cached); off with sanitizers (-fsanitize=, -D...SANITIZ...=ON) or BUILD_SHARED_LIBS=ON. true forces CMAKE_EXE_LINKER_FLAGS=-static; false disables it and, for single-file C++, links libc++.dll/libunwind.dll dynamically." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake configure or compiler flags (direct mode adds -Wall -Wextra -fdiagnostics-parseable-fixits and -g unless already provided)." },
                         "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
@@ -339,7 +339,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_rename",
-                "description": "Rename the symbol at a 1-based (line, col) position everywhere it is used (semantic rename via rust-analyzer/clangd) and write the edits to disk. Use apply=false to preview the edits.",
+                "description": "Rename the symbol at a 1-based (line, col) position everywhere it is used (semantic rename via rust-analyzer/clangd) and write the edits to disk. Use apply=false to preview the edits. Waits for clangd's background index; if the server is still indexing, returns `complete: false` with the planned edits and writes nothing (call again). Edits outside the project (its Git work tree) and the workspace are refused.",
                 "annotations": annotations("LSP rename", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -744,9 +744,14 @@ impl ToolRegistry {
                 let mut payload = serde_json::to_value(&outcome).expect("rename outcome serializes");
                 payload["ok"] = json!(true);
                 payload["summary"] = json!(format!(
-                    "{} {} edit(s) in {files} file(s)",
-                    if apply { "applied" } else { "planned" },
-                    outcome.total_edits
+                    "{} {} edit(s) in {files} file(s){}",
+                    if outcome.applied { "applied" } else { "planned" },
+                    outcome.total_edits,
+                    if outcome.complete {
+                        ""
+                    } else {
+                        " (incomplete: the language server is still indexing, not written)"
+                    }
                 ));
                 ToolCallOutcome::ok(payload)
             }

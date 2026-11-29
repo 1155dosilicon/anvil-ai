@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::edit::{apply_workspace_edit, touched_files};
+use crate::edit::{apply_workspace_edit, project_roots, touched_files, EditPolicy};
 use crate::error::{LspError, Result};
 use crate::protocol::{read_message, write_message};
 use crate::types::{
@@ -76,12 +76,16 @@ struct DiagStore {
     /// `seq` at the time the latest flycheck began, used to detect whether a
     /// `publishDiagnostics` for that run has already arrived or is still flushing.
     flycheck_begin_seq: u64,
+    /// Non-flycheck `$/progress` runs that began so far (clangd: background index).
+    progress_begins: u64,
 }
 
 struct SharedState {
     pending: Mutex<HashMap<i64, Sender<Result<Value>>>>,
     diagnostics: Mutex<DiagStore>,
     diag_cv: Condvar,
+    /// Where server-initiated `workspace/applyEdit` requests may write.
+    server_edits: EditPolicy,
 }
 
 /// Live connection to one language server (`rust-analyzer` or `clangd`).
@@ -98,6 +102,8 @@ pub struct LspClient {
     expects_status: Arc<AtomicBool>,
     started: Instant,
     last_used: Mutex<Instant>,
+    /// When the first document was opened (clangd starts indexing after it).
+    first_open: Mutex<Option<Instant>>,
     _reader: Option<JoinHandle<()>>,
     _stderr: Option<JoinHandle<()>>,
 }
@@ -133,6 +139,7 @@ impl LspClient {
             pending: Mutex::new(HashMap::new()),
             diagnostics: Mutex::new(DiagStore::default()),
             diag_cv: Condvar::new(),
+            server_edits: EditPolicy::server_initiated(project_roots(&workspace_root)),
         });
 
         let reader_shared = Arc::clone(&shared);
@@ -165,6 +172,7 @@ impl LspClient {
             expects_status,
             started: Instant::now(),
             last_used: Mutex::new(Instant::now()),
+            first_open: Mutex::new(None),
             _reader: Some(reader),
             _stderr: stderr_handle,
         };
@@ -273,6 +281,36 @@ impl LspClient {
         Some(format!("{server} is still working ({})", titles.join(", ")))
     }
 
+    /// clangd loads `compile_commands.json` and starts its background index only after
+    /// the first `didOpen`, and announces it a moment later: `true` while that start may
+    /// still be pending (no `$/progress` yet, nothing opened or opened less than `grace`
+    /// ago). Until then cross-file answers (rename, references) cover open files only,
+    /// although [`Self::busy`] reports nothing.
+    pub fn index_start_pending(&self, grace: Duration) -> bool {
+        if self.kind != LanguageKind::Cpp {
+            return false;
+        }
+        let began = self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress_begins
+            > 0;
+        if began {
+            return false;
+        }
+        self.first_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|t| t.elapsed() < grace)
+    }
+
+    /// Directories edits for this server may touch (see [`crate::edit::project_roots`]).
+    pub fn edit_roots(&self) -> Vec<PathBuf> {
+        project_roots(&self.workspace_root)
+    }
+
     /// Wait up to `budget` for [`Self::busy`] to clear; returns `true` when ready.
     pub fn wait_ready(&self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
@@ -357,6 +395,10 @@ impl LspClient {
         }
 
         let language_id = self.kind.lsp_language_id(file);
+        {
+            let mut first = self.first_open.lock().unwrap_or_else(|e| e.into_inner());
+            first.get_or_insert_with(Instant::now);
+        }
         docs.insert(
             uri.clone(),
             OpenDoc {
@@ -783,7 +825,10 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
                         Value::Array(vec![json!({}); count])
                     }
                     // Edits from `workspace/executeCommand` (clangd tweaks, rust-analyzer commands).
-                    "workspace/applyEdit" => match msg.pointer("/params/edit").map(apply_workspace_edit) {
+                    "workspace/applyEdit" => match msg
+                        .pointer("/params/edit")
+                        .map(|edit| apply_workspace_edit(edit, &shared.server_edits))
+                    {
                         Some(Ok(changes)) => {
                             let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
                             store
@@ -849,6 +894,8 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
                                     .unwrap_or("working")
                                     .to_string();
                                 store.active_progress.insert(token.clone(), title);
+                                store.progress_begins += 1;
+                                shared.diag_cv.notify_all();
                             }
                             Some("end") => {
                                 store.active_progress.remove(&token);

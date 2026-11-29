@@ -146,6 +146,15 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     }
 
     let path = check_path(opts, &mut warnings);
+    warnings.extend(crate::toolchain_config::check(layout));
+    if let Some(dir) = crate::rustup::find_rustup_bin(layout) {
+        warnings.push(format!(
+            "rustup found in {}: Anvil's cargo/rustc come first on PATH; `cargo +<toolchain>` and \
+             projects with a rust-toolchain file are routed to rustup (set {}=1 to keep Anvil's)",
+            dir.display(),
+            crate::rustup::IGNORE_TOOLCHAIN_FILE_VAR
+        ));
+    }
 
     let tools: Vec<ToolCheck> = loaded
         .as_ref()
@@ -378,7 +387,39 @@ struct SmokeCase {
     extra_args: &'static [&'static str],
     /// Rust target whose `rust-std` must be installed (skipped otherwise).
     rust_target: Option<&'static str>,
+    /// C source compiled by Anvil's `clang -c` and linked into the Rust program: C and
+    /// Rust must agree on the C runtime (UCRT), or `stat` does not link and `strtod`
+    /// silently parses hex floats as 0.
+    c_helper: Option<&'static str>,
 }
+
+const CRT_HELPER_C: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+int anvil_crt_probe(const char *path, char *out, int len) {
+  struct stat st;
+  int found = stat(path, &st) == 0;
+  return snprintf(out, (size_t)len, "strtod=%g inf=%g stat=%d", strtod("0x1p-3", NULL), strtod("inf", NULL), found);
+}
+"#;
+
+const CRT_HELPER_RS: &str = r#"use std::ffi::{c_char, c_int, CString};
+extern "C" {
+    fn anvil_crt_probe(path: *const c_char, out: *mut c_char, len: c_int) -> c_int;
+}
+fn main() {
+    let me = CString::new(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    let mut buf = vec![0u8; 128];
+    let n = unsafe { anvil_crt_probe(me.as_ptr(), buf.as_mut_ptr().cast(), buf.len() as c_int) };
+    let text = String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned();
+    let expected = "strtod=0.125 inf=inf stat=1";
+    if text == expected {
+        println!("hello from anvil (rust+c) {text}");
+    } else {
+        println!("C runtime mismatch between Rust and C: got '{text}', expected '{expected}'");
+    }
+}
+"#;
 
 const SMOKE_CASES: &[SmokeCase] = &[
     SmokeCase {
@@ -388,14 +429,17 @@ const SMOKE_CASES: &[SmokeCase] = &[
         source: "#include <stdio.h>\nint main(void) { printf(\"hello from anvil (c)\\n\"); return 0; }\n",
         extra_args: &[],
         rust_target: None,
+        c_helper: None,
     },
+    // No `-static`: Anvil's `clang++.cfg` must make plain C++ builds standalone.
     SmokeCase {
         language: "c++",
         compiler: "clang++",
         file: "hello.cpp",
-        source: "#include <iostream>\nint main() { std::cout << \"hello from anvil (c++)\" << std::endl; return 0; }\n",
-        extra_args: &["-static"],
+        source: "#include <iostream>\n#include <stdexcept>\nint main() { try { throw std::runtime_error(\"x\"); } catch (const std::exception&) {} std::cout << \"hello from anvil (c++)\" << std::endl; return 0; }\n",
+        extra_args: &[],
         rust_target: None,
+        c_helper: None,
     },
     SmokeCase {
         language: "rust",
@@ -404,6 +448,16 @@ const SMOKE_CASES: &[SmokeCase] = &[
         source: "fn main() { println!(\"hello from anvil (rust)\"); }\n",
         extra_args: &["--edition", "2021"],
         rust_target: None,
+        c_helper: None,
+    },
+    SmokeCase {
+        language: "rust+c",
+        compiler: "rustc",
+        file: "hello_crt.rs",
+        source: CRT_HELPER_RS,
+        extra_args: &["--edition", "2021"],
+        rust_target: None,
+        c_helper: Some(CRT_HELPER_C),
     },
     // `raw-dylib` imports of kernel32 next to std's own (MinGW import library):
     // catches broken import libraries (see `tools::binutils_dlltool`).
@@ -414,6 +468,16 @@ const SMOKE_CASES: &[SmokeCase] = &[
         source: "#[link(name = \"kernel32\", kind = \"raw-dylib\")]\nextern \"system\" {\n    fn TlsAlloc() -> u32;\n    fn TlsGetValue(index: u32) -> *mut core::ffi::c_void;\n    fn GetCurrentProcessId() -> u32;\n}\nfn main() {\n    let slot = unsafe { TlsAlloc() };\n    let empty = unsafe { TlsGetValue(slot) }.is_null();\n    let joined = std::thread::spawn(|| 7).join().unwrap();\n    let pid = unsafe { GetCurrentProcessId() };\n    println!(\"hello from anvil (rust-raw-dylib) tls_empty={empty} thread={joined} pid={pid}\");\n}\n",
         extra_args: &["--edition", "2021"],
         rust_target: None,
+        c_helper: None,
+    },
+    SmokeCase {
+        language: "rust-gnu",
+        compiler: "rustc",
+        file: "hello_gnu.rs",
+        source: "fn main() { println!(\"hello from anvil (rust-gnu)\"); }\n",
+        extra_args: &["--edition", "2021", "--target", crate::dispatch::GNU_TRIPLE],
+        rust_target: Some(crate::dispatch::GNU_TRIPLE),
+        c_helper: None,
     },
     SmokeCase {
         language: "rust-gnullvm",
@@ -430,8 +494,20 @@ const SMOKE_CASES: &[SmokeCase] = &[
             "target-feature=+crt-static",
         ],
         rust_target: Some(crate::dispatch::GNULLVM_TRIPLE),
+        c_helper: None,
     },
 ];
+
+/// Whether the isolated Rust toolchain ships `rust-std` for `triple`.
+fn has_rust_std(layout: &InstallLayout, triple: &str) -> bool {
+    layout
+        .toolchain_dir("rust")
+        .join("lib")
+        .join("rustlib")
+        .join(triple)
+        .join("lib")
+        .is_dir()
+}
 
 fn run_smoke_tests(opts: &DoctorOptions) -> Vec<SmokeTest> {
     let workdir = match tempfile::Builder::new().prefix("anvil-smoke-").tempdir() {
@@ -471,11 +547,8 @@ fn run_smoke_case(opts: &DoctorOptions, case: &SmokeCase, dir: &Path) -> SmokeTe
         ));
         return result;
     };
-    if case.rust_target.is_some() && !crate::dispatch::has_gnullvm_std(&opts.layout) {
-        result.detail = Some(format!(
-            "rust-std for {} is not installed",
-            case.rust_target.unwrap_or_default()
-        ));
+    if let Some(triple) = case.rust_target.filter(|t| !has_rust_std(&opts.layout, t)) {
+        result.detail = Some(format!("rust-std for {triple} is not installed"));
         return result;
     }
     result.compiler = Some(compiler.clone());
@@ -495,15 +568,32 @@ fn run_smoke_case(opts: &DoctorOptions, case: &SmokeCase, dir: &Path) -> SmokeTe
     let mut env = ToolEnv::for_layout(&opts.layout);
     let mut compile = Command::new(&compiler);
     compile.current_dir(dir).args(case.extra_args);
-    let gnu_rust = matches!(case.language, "rust" | "rust-raw-dylib");
-    if gnu_rust && crate::dispatch::has_windows_gnu_self_contained(&opts.layout) {
-        compile.args(["-C", "link-self-contained=yes"]);
-        // Same `-C dlltool=` the rustc shim adds.
-        compile.args(crate::dispatch::rustc_dlltool_args(
-            &opts.layout,
-            &[src.clone().into_os_string()],
-        ));
-        env.strip_dir_from_path(&opts.layout.toolchain_dir("llvm").join("bin"));
+    if case.compiler == "rustc" {
+        // What the rustc shim adds (see `dispatch::prepare_command`).
+        let mut args: Vec<std::ffi::OsString> = case.extra_args.iter().map(Into::into).collect();
+        args.push(src.clone().into_os_string());
+        compile.args(crate::dispatch::rustc_dlltool_args(&opts.layout, &args));
+        compile.args(crate::dispatch::rustc_crt_static_args(&opts.layout, &args));
+        if crate::dispatch::has_windows_gnu_self_contained(&opts.layout)
+            && crate::dispatch::compiles_for_gnu(&opts.layout, &args)
+        {
+            compile.args(["-C", "link-self-contained=yes"]);
+            env.strip_dir_from_path(&opts.layout.toolchain_dir("llvm").join("bin"));
+        }
+    }
+    if let Some(c_source) = case.c_helper {
+        match compile_c_helper(opts, case, c_source, dir) {
+            Ok(obj) => {
+                let mut flag = std::ffi::OsString::from("link-arg=");
+                flag.push(&obj);
+                compile.arg("-C").arg(flag);
+            }
+            Err(detail) => {
+                result.status = Status::Failed;
+                result.detail = Some(detail);
+                return result;
+            }
+        }
     }
     compile.arg(&src).arg("-o").arg(&exe);
     env.apply(&mut compile);
@@ -553,6 +643,29 @@ fn run_smoke_case(opts: &DoctorOptions, case: &SmokeCase, dir: &Path) -> SmokeTe
     result
 }
 
+/// `clang -c` the C helper of a smoke case; returns the object file.
+fn compile_c_helper(opts: &DoctorOptions, case: &SmokeCase, source: &str, dir: &Path) -> Result<PathBuf, String> {
+    let clang = managed_tool("clang")
+        .and_then(|t| find_real_tool(&opts.layout, t))
+        .ok_or_else(|| "clang is not installed (needed for the C half)".to_string())?;
+    let stem = case.language.replace('+', "p").replace('-', "_");
+    let c_file = dir.join(format!("{stem}_helper.c"));
+    let obj = dir.join(format!("{stem}_helper.o"));
+    std::fs::write(&c_file, source).map_err(|e| format!("cannot write {}: {e}", c_file.display()))?;
+    let mut cmd = Command::new(clang);
+    cmd.current_dir(dir)
+        .args(["-O1", "-c"])
+        .arg(&c_file)
+        .arg("-o")
+        .arg(&obj);
+    ToolEnv::for_layout(&opts.layout).apply(&mut cmd);
+    match run_with_timeout(&mut cmd, opts.smoke_timeout) {
+        Ok(out) if out.success() => Ok(obj),
+        Ok(out) => Err(format!("C compilation failed ({})", out.describe_failure())),
+        Err(e) => Err(format!("C compilation could not start: {e}")),
+    }
+}
+
 /// Minimal Windows system `PATH` (`%SystemRoot%\System32;%SystemRoot%`) used to
 /// verify compiled smoke-test binaries run standalone without Anvil on `PATH`.
 pub fn clean_windows_path() -> std::ffi::OsString {
@@ -582,7 +695,8 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.state.status, Status::Missing);
         assert!(report.tools.is_empty());
-        assert_eq!(report.smoke_tests.len(), 5);
+        assert_eq!(report.smoke_tests.len(), SMOKE_CASES.len());
+        assert_eq!(SMOKE_CASES.len(), 7);
         assert!(report.smoke_tests.iter().all(|s| s.status == Status::Skipped));
         assert_eq!(report.path.in_user_env, Some(false));
         // Must serialize to JSON.

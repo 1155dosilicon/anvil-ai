@@ -1,4 +1,5 @@
-//! Persistent user environment (`ANVIL_HOME\bin` on the user's PATH).
+//! Persistent user environment (`ANVIL_HOME\bin` first on the user's PATH, and
+//! `ANVIL_HOME\cargo-home\bin` - where `cargo install` puts binaries - last).
 //!
 //! Modifies `HKCU\Environment\Path` (+ `ANVIL_HOME`), followed by a
 //! `WM_SETTINGCHANGE` broadcast so Explorer, new terminals and GUI apps pick
@@ -161,8 +162,15 @@ impl WinEnvStore for FileEnvStore {
 const PATH_VALUE: &str = "Path";
 const HOME_VALUE: &str = "ANVIL_HOME";
 
-/// Prepend `ANVIL_HOME\bin` to the user `Path` (preserving its registry type)
-/// and set `ANVIL_HOME`. Idempotent; broadcasts only when something changed.
+/// `ANVIL_HOME\cargo-home\bin`: `cargo install` target of Anvil's `cargo` (its
+/// `CARGO_HOME`), appended to the user `Path` so installed binaries are found.
+fn cargo_bin_dir(layout: &InstallLayout) -> String {
+    layout.cargo_home().join("bin").display().to_string()
+}
+
+/// Prepend `ANVIL_HOME\bin` and append `ANVIL_HOME\cargo-home\bin` to the user `Path`
+/// (preserving its registry type) and set `ANVIL_HOME`. Idempotent; broadcasts only
+/// when something changed.
 pub fn apply_windows_env(store: &mut dyn WinEnvStore, layout: &InstallLayout) -> Result<EnvChange> {
     let bin = layout.bin_dir().display().to_string();
     let home = layout.root().display().to_string();
@@ -170,14 +178,15 @@ pub fn apply_windows_env(store: &mut dyn WinEnvStore, layout: &InstallLayout) ->
 
     change.targets.push(store.describe(PATH_VALUE));
     let current = store.get(PATH_VALUE)?;
-    let edit = winpath::add_entry(current.as_ref().map_or("", |v| v.data.as_str()), &bin);
-    if edit.changed {
+    let first = winpath::add_entry(current.as_ref().map_or("", |v| v.data.as_str()), &bin);
+    let last = winpath::append_entry(&first.value, &cargo_bin_dir(layout));
+    if first.changed || last.changed {
         // A missing Path is created as REG_EXPAND_SZ, like Windows itself does.
         let expand = current.as_ref().is_none_or(|v| v.expand);
         store.set(
             PATH_VALUE,
             &WinEnvValue {
-                data: edit.value,
+                data: last.value,
                 expand,
             },
         )?;
@@ -202,7 +211,8 @@ pub fn apply_windows_env(store: &mut dyn WinEnvStore, layout: &InstallLayout) ->
     Ok(change)
 }
 
-/// Remove `ANVIL_HOME\bin` from the user `Path` and `ANVIL_HOME` (if it is ours).
+/// Remove `ANVIL_HOME\bin` and `ANVIL_HOME\cargo-home\bin` from the user `Path` and
+/// `ANVIL_HOME` (if it is ours).
 pub fn remove_windows_env(store: &mut dyn WinEnvStore, layout: &InstallLayout) -> Result<EnvChange> {
     let bin = layout.bin_dir().display().to_string();
     let home = layout.root().display().to_string();
@@ -210,7 +220,12 @@ pub fn remove_windows_env(store: &mut dyn WinEnvStore, layout: &InstallLayout) -
 
     change.targets.push(store.describe(PATH_VALUE));
     if let Some(current) = store.get(PATH_VALUE)? {
-        let edit = winpath::remove_entry(&current.data, &bin);
+        let without_bin = winpath::remove_entry(&current.data, &bin);
+        let cargo = winpath::remove_entry(&without_bin.value, &cargo_bin_dir(layout));
+        let edit = winpath::PathEdit {
+            changed: without_bin.changed || cargo.changed,
+            value: cargo.value,
+        };
         if edit.changed {
             if edit.value.is_empty() {
                 store.delete(PATH_VALUE)?;
@@ -409,7 +424,11 @@ mod tests {
         assert_eq!(first.modified.len(), 2);
         let path = store.get("Path").unwrap().unwrap();
         assert!(path.expand, "REG_EXPAND_SZ must be preserved");
-        assert_eq!(path.data, format!(r"{bin};%USERPROFILE%\.cargo\bin;C:\Tools"));
+        let cargo_bin = layout.cargo_home().join("bin").display().to_string();
+        assert_eq!(
+            path.data,
+            format!(r"{bin};%USERPROFILE%\.cargo\bin;C:\Tools;{cargo_bin}")
+        );
         assert_eq!(
             store.get("ANVIL_HOME").unwrap().unwrap().data,
             layout.root().display().to_string()
@@ -450,7 +469,14 @@ mod tests {
         apply_windows_env(&mut empty, &layout).unwrap();
         let created = empty.get("Path").unwrap().unwrap();
         assert!(created.expand);
-        assert_eq!(created.data, layout.bin_dir().display().to_string());
+        assert_eq!(
+            created.data,
+            format!(
+                "{};{}",
+                layout.bin_dir().display(),
+                layout.cargo_home().join("bin").display()
+            )
+        );
         // Removing our only entry deletes the value we created.
         remove_windows_env(&mut empty, &layout).unwrap();
         assert!(empty.get("Path").unwrap().is_none());

@@ -629,3 +629,73 @@ fn real_servers_rename_code_actions_and_readiness() {
     );
     pool.shutdown_all();
 }
+
+/// clangd renames across files from its background index, which starts only after
+/// the first file is opened. A rename on a cold server used to come back with 1 of
+/// 3 files and `ok`; now it waits for the index, and never writes a partial rename.
+#[test]
+fn real_clangd_cold_rename_covers_every_file() {
+    let anvil_home = std::env::var_os("ANVIL_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
+    let layout = InstallLayout::new(&anvil_home);
+    let clangd = layout
+        .toolchain_dir("llvm")
+        .join("bin")
+        .join(format!("clangd{}", std::env::consts::EXE_SUFFIX));
+    if !clangd.is_file() {
+        eprintln!("skipping real_clangd_cold_rename_covers_every_file: Anvil toolchains not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("crename");
+    std::fs::create_dir_all(&ws).unwrap();
+    let main = ws.join("main.c");
+    let util_c = ws.join("util.c");
+    let util_h = ws.join("util.h");
+    std::fs::write(&util_h, "#pragma once\nint local_fn(int x);\n").unwrap();
+    // `<windows.h>` makes util.c slow to index, while main.c (renamed from) parses fast.
+    std::fs::write(
+        &util_c,
+        "#include <windows.h>\n#include <stdio.h>\n#include \"util.h\"\n\nint local_fn(int x) { return x + (int)GetTickCount() * 0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main,
+        "#include \"util.h\"\n\nint main(void) {\n    return local_fn(41) - 42;\n}\n",
+    )
+    .unwrap();
+    let dir = ws.display().to_string().replace('\\', "/");
+    std::fs::write(
+        ws.join("compile_commands.json"),
+        format!(
+            "[{{\"directory\": \"{dir}\", \"file\": \"main.c\", \"arguments\": [\"clang\", \"-c\", \"main.c\"]}},\n \
+             {{\"directory\": \"{dir}\", \"file\": \"util.c\", \"arguments\": [\"clang\", \"-c\", \"util.c\"]}}]\n"
+        ),
+    )
+    .unwrap();
+
+    let pool = LspPool::new(layout.clone(), Some(ws.clone()));
+    // Cold server, first request: a rename of a symbol used in all three files.
+    let first = pool.rename(&main, 4, 12, "renamed_fn", true).unwrap();
+    assert!(
+        first.complete == (first.changes.len() == 3) || !first.applied,
+        "a partial rename must not be reported complete or written: {first:?}"
+    );
+    let done = if first.applied {
+        first
+    } else {
+        poll(|| pool.rename(&main, 4, 12, "renamed_fn", true).unwrap(), |o| o.applied)
+    };
+    assert!(done.applied && done.complete, "{done:?}");
+    assert_eq!(done.changes.len(), 3, "{done:?}");
+    for f in [&main, &util_c, &util_h] {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(
+            text.contains("renamed_fn") && !text.contains("local_fn"),
+            "{}: {text}",
+            f.display()
+        );
+    }
+    pool.shutdown_all();
+}

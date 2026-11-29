@@ -6,31 +6,35 @@ description: Write and diagnose modern C++20/23 on Windows x86_64 with Clang and
 
 ## Compile (standalone Windows `.exe`)
 
-Anvil ships `llvm-mingw` (`clang++` + `libc++` + `ld.lld`). Because
-`ANVIL_HOME\toolchains\llvm\bin` is **not** on the user `PATH`, a C++ binary
-linked dynamically depends on `libc++.dll` and `libunwind.dll` and will fail
-outside Anvil with `0xC0000135` (`STATUS_DLL_NOT_FOUND`).
-
-**Always pass `-static` when building standalone C++ executables on Windows:**
+Anvil ships `llvm-mingw` (`clang++` + `libc++` + `ld.lld`). Since Anvil 0.4
+its `clang++` links **libc++ and libunwind statically by default** (Anvil writes
+`toolchains\llvm\bin\clang++.cfg` with `-static-libstdc++ -static-libgcc`), so
+every C++ `.exe` and `.dll` - from the terminal, CMake, the `cc` crate or the
+MCP tools - runs on any Windows 10/11 PC without `libc++.dll`/`libunwind.dll`:
 
 ```powershell
-clang++ -std=c++20 -static -Wall -Wextra -Wpedantic -Werror -g main.cpp -o main.exe
-clang++ -std=c++23 -static -O2 -DNDEBUG main.cpp -o main.exe
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -g main.cpp -o main.exe
+clang++ -std=c++23 -O2 -DNDEBUG main.cpp -o main.exe
 ```
 
-- The MCP tool `cc_build` passes `-static` **automatically** for single-file
-  C++ builds unless `-fsanitize=`, `-shared`, `-c` or `static_link: false` is
-  specified, and seeds fresh CMake build directories with
-  `CMAKE_EXE_LINKER_FLAGS_INIT=-static` (see the `cmake-ninja-debug` skill).
-- **Exception — sanitizers & DLLs:** do **not** pass `-static` with
-  `-fsanitize=address` (ASan requires `libclang_rt.asan_dynamic-x86_64.dll`) or
-  when building shared libraries (`-shared`):
+- `-static` still works (also links MinGW's own libraries statically).
+- Each module gets its own libc++ copy: exceptions and `std::string` across a
+  DLL boundary work; for one shared runtime use
+  `--no-default-config --config=x86_64-w64-windows-gnu.cfg` on every compile
+  and link (dynamic `libc++.dll`). The MCP `cc_build` does that for
+  `static_link: false`.
+- **Sanitizers:** do **not** add `-static` with `-fsanitize=address`; ASan needs
+  `libclang_rt.asan_dynamic-x86_64.dll` (the only DLL such a build needs):
 
 ```powershell
 clang++ -std=c++20 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined main.cpp -o main.exe
 # Run with llvm\bin on PATH (or via lldb) during sanitizer testing:
 $env:PATH = "$env:ANVIL_HOME\toolchains\llvm\bin;$env:PATH"; .\main.exe
 ```
+
+- libc++ on Windows has no time zone database: `std::chrono::current_zone`,
+  `zoned_time` and `locate_zone` do not exist. Use UTC (`system_clock`) plus
+  Win32 `GetDynamicTimeZoneInformation`, or a library such as `date/tz`.
 
 For more than one source file, use CMake (`cmake-ninja-debug` skill).
 

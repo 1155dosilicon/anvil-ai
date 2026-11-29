@@ -48,6 +48,23 @@ pub fn add_entry(value: &str, dir: &str) -> PathEdit {
     }
 }
 
+/// Append `dir` unless already present (anywhere, in any spelling): it never shadows
+/// entries the user already has. When unchanged the original value is returned byte-for-byte.
+pub fn append_entry(value: &str, dir: &str) -> PathEdit {
+    if contains_entry(value, dir) {
+        return PathEdit {
+            value: value.to_string(),
+            changed: false,
+        };
+    }
+    let mut entries = split_path(value);
+    entries.push(dir);
+    PathEdit {
+        value: entries.join(";"),
+        changed: true,
+    }
+}
+
 /// Remove every occurrence of `dir` (in any spelling). Other entries keep their order and spelling.
 pub fn remove_entry(value: &str, dir: &str) -> PathEdit {
     if !contains_entry(value, dir) {

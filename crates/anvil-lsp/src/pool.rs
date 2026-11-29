@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::client::{DiagnosticsResult, LspClient, ServerCommand};
 use crate::edit::{
-    apply_changes, describe_changes, edit_items, plan_workspace_edit, touched_files, EditItem, FileChange,
+    apply_changes, describe_changes, edit_items, plan_workspace_edit, touched_files, EditItem, EditPolicy, FileChange,
 };
 use crate::error::{LspError, Result};
 use crate::types::{discover_workspace_root, HoverInfo, LanguageKind, LocationItem, SymbolItem};
@@ -35,6 +35,11 @@ const INDEX_START_GRACE: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Serialize)]
 pub struct RenameOutcome {
     pub applied: bool,
+    /// `false` when the language server was still indexing the workspace: uses in
+    /// files it has not indexed yet may be missing, so nothing was written.
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub total_edits: usize,
     pub changes: Vec<FileChange>,
     /// Individual edits (first 100), 1-based.
@@ -194,6 +199,50 @@ impl LspPool {
         }
     }
 
+    /// Before a cross-file query (rename, references): clangd answers from its
+    /// background index, which starts only once a file is open - open `file`, wait for
+    /// the index to start, then for it to finish (bounded).
+    fn settle_cross_file(&self, client: &LspClient, file: &Path) {
+        if client.kind() == LanguageKind::Cpp {
+            let _ = client.sync_document(file);
+            let start = Instant::now();
+            while client.index_start_pending(INDEX_START_GRACE)
+                && client.busy().is_none()
+                && start.elapsed() < INDEX_START_GRACE
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            client.wait_ready(self.ready_wait);
+        } else {
+            self.settle(client, true);
+        }
+    }
+
+    /// Why a cross-file answer from `client` may be incomplete (`None` = complete).
+    fn cross_file_gap(client: &LspClient) -> Option<String> {
+        client.busy().or_else(|| {
+            client
+                .index_start_pending(INDEX_START_GRACE)
+                .then(|| "clangd has not started indexing the project yet".to_string())
+        })
+    }
+
+    /// Where edits requested through `client` on `file` may write: the server's project
+    /// (and its Git work tree), the default workspace, and the directory of the file the
+    /// agent is working on (a loose file outside any project has no other root).
+    fn edit_policy(&self, client: &LspClient, file: &Path) -> EditPolicy {
+        let mut roots = client.edit_roots();
+        roots.extend(self.default_workspace.iter().cloned());
+        roots.extend(file.parent().map(Path::to_path_buf));
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for r in roots {
+            if !unique.contains(&r) {
+                unique.push(r);
+            }
+        }
+        EditPolicy::requested(unique)
+    }
+
     fn file_client(&self, file: &Path) -> Result<(PathBuf, Arc<LspClient>)> {
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
@@ -215,7 +264,7 @@ impl LspPool {
 
     pub fn references(&self, file: &Path, line: u32, col: u32, include_declaration: bool) -> Result<Vec<LocationItem>> {
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, true);
+        self.settle_cross_file(&client, &abs);
         client.references(&abs, line, col, include_declaration, self.req_timeout)
     }
 
@@ -256,7 +305,7 @@ impl LspPool {
     /// `apply == false` only the planned edits are returned.
     pub fn rename(&self, file: &Path, line: u32, col: u32, new_name: &str, apply: bool) -> Result<RenameOutcome> {
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, true);
+        self.settle_cross_file(&client, &abs);
         let edit = client.rename(&abs, line, col, new_name, self.req_timeout)?;
         if edit.is_null() {
             return Err(LspError::Invalid(format!(
@@ -268,15 +317,26 @@ impl LspPool {
         let mut edits = edit_items(&plan);
         let total_edits = edits.len();
         edits.truncate(MAX_LISTED_EDITS);
-        let changes = if apply {
-            let changes = apply_changes(&plan)?;
+        // A partial rename compiles nowhere: never write one.
+        let gap = Self::cross_file_gap(&client);
+        let applied = apply && gap.is_none();
+        let changes = if applied {
+            let changes = apply_changes(&plan, &self.edit_policy(&client, &abs))?;
             client.resync(&touched_files(&changes));
             changes
         } else {
             describe_changes(&plan)
         };
+        let note = gap.map(|why| {
+            format!(
+                "{why}: this edit list may miss uses in other files{}; call again in a few seconds",
+                if apply { ", so nothing was written" } else { "" }
+            )
+        });
         Ok(RenameOutcome {
-            applied: apply,
+            applied,
+            complete: note.is_none(),
+            note,
             total_edits,
             changes,
             edits,
@@ -347,7 +407,7 @@ impl LspPool {
                 action = client.resolve_code_action(&action, self.req_timeout)?;
             }
             if let Some(edit) = action.get("edit") {
-                changes = apply_changes(&plan_workspace_edit(edit)?)?;
+                changes = apply_changes(&plan_workspace_edit(edit)?, &self.edit_policy(&client, &abs))?;
             }
             if let Some(cmd) = action.get("command").filter(|c| c.is_object()) {
                 command_name = cmd.get("command").and_then(Value::as_str).map(str::to_string);

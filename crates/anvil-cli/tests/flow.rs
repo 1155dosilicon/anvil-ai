@@ -134,7 +134,18 @@ fn full_install_doctor_uninstall_cycle() {
     assert_eq!(doc["ok"], true, "{doc:#}");
     let smoke = doc["smoke_tests"].as_array().unwrap();
     let langs: Vec<&str> = smoke.iter().map(|s| s["language"].as_str().unwrap()).collect();
-    assert_eq!(langs, vec!["c", "c++", "rust", "rust-raw-dylib", "rust-gnullvm"]);
+    assert_eq!(
+        langs,
+        vec![
+            "c",
+            "c++",
+            "rust",
+            "rust+c",
+            "rust-raw-dylib",
+            "rust-gnu",
+            "rust-gnullvm"
+        ]
+    );
     assert!(smoke.iter().all(|s| s["status"] == "skipped"), "{doc:#}");
 
     // --- env --shell json ---------------------------------------------------

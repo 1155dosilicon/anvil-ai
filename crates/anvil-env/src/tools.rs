@@ -36,6 +36,10 @@ pub const MANAGED_TOOLS: &[ManagedTool] = &[
     tool("llvm-objdump", "llvm"),
     tool("llvm-nm", "llvm"),
     tool("llvm-strip", "llvm"),
+    tool("llvm-readobj", "llvm"),
+    tool("llvm-pdbutil", "llvm"),
+    tool("llvm-rc", "llvm"),
+    tool("llvm-symbolizer", "llvm"),
     // Rust
     tool("rustc", "rust"),
     tool("cargo", "rust"),

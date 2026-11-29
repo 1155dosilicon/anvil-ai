@@ -303,6 +303,8 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
             .unwrap_or_default();
         return match (crash, code) {
             (Some(c), _) => format!("program crashed: {c}{sanitizer} (use debug_run for a backtrace)"),
+            // UBSan (default mode) and ASan with `halt_on_error=0` report and keep going.
+            (None, Some(0)) if !sanitizer.is_empty() => format!("program exited with code 0 but reported{sanitizer}"),
             (None, Some(0)) => "program exited with code 0".to_string(),
             (None, Some(c)) => format!("program exited with code {c}{sanitizer}"),
             (None, None) => format!("program terminated{sanitizer}"),
@@ -452,7 +454,7 @@ pub struct CargoRequest {
 /// Run Cargo with isolated Anvil environment and structured diagnostic parsing.
 pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
     let cargo = require_tool(layout, "cargo")?;
-    let warnings: Vec<String> = path_fallback_warning(layout, "cargo", &cargo).into_iter().collect();
+    let mut warnings: Vec<String> = path_fallback_warning(layout, "cargo", &cargo).into_iter().collect();
 
     let has_message_format = req
         .extra_args
@@ -509,6 +511,16 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         args.push("--color=never".into());
     }
 
+    if cargo.source == ToolchainSource::Anvil {
+        if let Some(file) = anvil_env::rustup::find_toolchain_file(&req.workspace) {
+            warnings.push(format!(
+                "{} pins a Rust toolchain, but rust_cargo always uses Anvil's (stable {}); run cargo in a shell to use rustup's",
+                file.display(),
+                anvil_env::dispatch::GNULLVM_TRIPLE
+            ));
+        }
+    }
+
     let make_cmd = |offline: bool| {
         let mut cmd = Command::new(&cargo.path);
         cmd.args(&args).current_dir(&req.workspace);
@@ -520,7 +532,6 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         }
         cmd
     };
-    let mut warnings = warnings;
     let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
     let offline = cargo.source == ToolchainSource::Anvil && cargo_offline_env(layout, &os_args).is_some();
     if offline {
@@ -775,18 +786,30 @@ fn compile_cc_files(
             args.push((*default_flag).to_string());
         }
     }
-    // Debug info by default (like CMake's Debug), so `debug_run` shows source lines.
-    if !req
-        .extra_args
-        .iter()
-        .any(|a| a.starts_with("-g") || a.starts_with("-O"))
-    {
+    // Debug info by default (also with `-O2`, like CMake's RelWithDebInfo), so ASan
+    // reports and `debug_run` show source lines; only an explicit `-g*` / `-s` wins.
+    if wants_default_debug_info(&req.extra_args) {
         args.push("-g".into());
     }
     match resolve_single_file_static_link(is_cpp, req.static_link, &req.extra_args) {
         StaticLinkDecision::Add => args.push("-static".into()),
         StaticLinkDecision::SkipWithWarning(w) => warnings.push(w),
         StaticLinkDecision::Skip => {}
+    }
+    // Anvil's `clang++.cfg` links libc++/libunwind statically; `static_link: false`
+    // asks for the DLLs, so skip it (keeping llvm-mingw's own configuration).
+    let anvil_cxx_cfg = anvil_env::toolchain_config::clangxx_cfg_path(layout);
+    if is_cpp
+        && req.static_link == Some(false)
+        && compiler.source == ToolchainSource::Anvil
+        && anvil_cxx_cfg.is_file()
+        && !req.extra_args.iter().any(|a| a.contains("-config"))
+    {
+        args.extend(
+            anvil_env::toolchain_config::DYNAMIC_CXX_RUNTIME_ARGS
+                .iter()
+                .map(|a| a.to_string()),
+        );
     }
     args.extend(abs_files.iter().map(|f| f.display().to_string()));
     if req.output.is_some() || extra_out.is_none() {
@@ -824,6 +847,15 @@ fn compile_cc_files(
     parts.diagnostics = diagnostics;
     parts.output = output;
     Ok(finish_report(ctx, parts))
+}
+
+/// `-g` is added unless the caller chose the debug info level (`-g*`, `-gline-tables-only`,
+/// `-g0`) or asked to strip symbols (`-s`, `-Wl,-s`, `-Wl,--strip-all`). Optimization
+/// flags do not count: `-O2 -g` is a normal combination.
+fn wants_default_debug_info(extra_args: &[String]) -> bool {
+    !extra_args.iter().any(|a| {
+        a.starts_with("-g") || a == "-s" || a == "-Wl,-s" || a.starts_with("-Wl,--strip") || a == "--strip-all"
+    })
 }
 
 /// Extract the last `-o <path>` / `-o<path>` passed via `extra_args`.
@@ -1802,6 +1834,30 @@ mod tests {
             r.summary,
             "program exited with code 1: AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main"
         );
+
+        // UBSan keeps running: exit code 0, but the finding must reach the summary.
+        let ok = Command::new("cmd").args(["/C", "exit 0"]).status().unwrap();
+        let mut p = RunParts::new("ub.exe", "program", ToolchainSource::Anvil, Path::new("C:\\w"));
+        p.program = true;
+        p.status = Some(ok);
+        p.stderr = "ub.c:6:5: runtime error: signed integer overflow\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ub.c:6:5 \n".into();
+        let r = finish_report(&CallContext::default(), p);
+        assert_eq!(
+            r.summary,
+            "program exited with code 0 but reported: UndefinedBehaviorSanitizer: ub.c:6:5: runtime error: signed integer overflow"
+        );
+    }
+
+    #[test]
+    fn debug_info_is_kept_with_optimization_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(wants_default_debug_info(&s(&[])));
+        assert!(wants_default_debug_info(&s(&["-O2"])));
+        assert!(wants_default_debug_info(&s(&["-O3", "-fsanitize=address"])));
+        assert!(!wants_default_debug_info(&s(&["-O2", "-g0"])));
+        assert!(!wants_default_debug_info(&s(&["-gline-tables-only"])));
+        assert!(!wants_default_debug_info(&s(&["-s"])));
+        assert!(!wants_default_debug_info(&s(&["-Wl,--strip-all"])));
     }
 
     #[test]

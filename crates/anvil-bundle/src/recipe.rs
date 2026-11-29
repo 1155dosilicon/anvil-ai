@@ -172,18 +172,22 @@ impl RecipeBook {
         let ninja_ver = "1.13.2";
 
         let rust_dist = "https://static.rust-lang.org/dist";
-        let rust_win_triple = "x86_64-pc-windows-gnu";
+        // Host (and default target): linked by llvm-mingw against UCRT, the C runtime of
+        // Anvil's Clang, so Rust and C/C++ built with `cc` share one CRT and one heap.
+        let rust_host = "x86_64-pc-windows-gnullvm";
+        // Legacy target, kept for `--target x86_64-pc-windows-gnu` (msvcrt, self-contained MinGW).
+        let rust_legacy = "x86_64-pc-windows-gnu";
 
         let rust_artifacts: Vec<UpstreamArtifact> = [
-            format!("rustc-{rust_ver}-{rust_win_triple}.tar.xz"),
-            format!("cargo-{rust_ver}-{rust_win_triple}.tar.xz"),
-            format!("rust-std-{rust_ver}-{rust_win_triple}.tar.xz"),
-            format!("clippy-{rust_ver}-{rust_win_triple}.tar.xz"),
-            format!("rustfmt-{rust_ver}-{rust_win_triple}.tar.xz"),
-            format!("rust-analyzer-{rust_ver}-{rust_win_triple}.tar.xz"),
+            format!("rustc-{rust_ver}-{rust_host}.tar.xz"),
+            format!("cargo-{rust_ver}-{rust_host}.tar.xz"),
+            format!("rust-std-{rust_ver}-{rust_host}.tar.xz"),
+            format!("clippy-{rust_ver}-{rust_host}.tar.xz"),
+            format!("rustfmt-{rust_ver}-{rust_host}.tar.xz"),
+            format!("rust-analyzer-{rust_ver}-{rust_host}.tar.xz"),
             format!("rust-src-{rust_ver}.tar.xz"),
-            format!("rust-mingw-{rust_ver}-{rust_win_triple}.tar.xz"),
-            format!("rust-std-{rust_ver}-x86_64-pc-windows-gnullvm.tar.xz"),
+            format!("rust-std-{rust_ver}-{rust_legacy}.tar.xz"),
+            format!("rust-mingw-{rust_ver}-{rust_legacy}.tar.xz"),
         ]
         .into_iter()
         .map(|filename| UpstreamArtifact {
@@ -270,28 +274,28 @@ fn check(ok: bool, msg: impl FnOnce() -> String) -> std::result::Result<(), Stri
 /// Upstream SHA-256 of the built-in Rust components (`<url>.sha256` on static.rust-lang.org).
 const RUST_SHA256: &[(&str, &str)] = &[
     (
-        "rustc-1.100.1-x86_64-pc-windows-gnu.tar.xz",
-        "d22d212fae56034ed225dc690816add8c5c66e79ef9b1bf2099487abec7a7e35",
+        "rustc-1.100.1-x86_64-pc-windows-gnullvm.tar.xz",
+        "e50918a280ca25e47a72db6c696b9f84af2c70343b764d59deca9d5847d051ac",
     ),
     (
-        "cargo-1.100.1-x86_64-pc-windows-gnu.tar.xz",
-        "bd14749fe374b07fec634468ca97030abe0fbe881ac5bbee4b526ece1a17d09c",
+        "cargo-1.100.1-x86_64-pc-windows-gnullvm.tar.xz",
+        "69416f0b99f31caab3b0456a220bb53b1375aef2cfb98f4f21c8bda5260e70cf",
+    ),
+    (
+        "clippy-1.100.1-x86_64-pc-windows-gnullvm.tar.xz",
+        "f1ea3cedaba3db53d08e0d4f876ffd28f9559d6b63a1d1937615576b65de3cbb",
+    ),
+    (
+        "rustfmt-1.100.1-x86_64-pc-windows-gnullvm.tar.xz",
+        "dbd28aa677cdfecd327e6bc5a19655d6f68ba27e9ada0692c8cbf128d5d6a26c",
+    ),
+    (
+        "rust-analyzer-1.100.1-x86_64-pc-windows-gnullvm.tar.xz",
+        "84131bd6819860a1a085988897d07c646b52f0c72fdf9549c81afb5fcd23f334",
     ),
     (
         "rust-std-1.100.1-x86_64-pc-windows-gnu.tar.xz",
         "3a0f58898d137dd68c8cfc3533989914420d7f4135cde62fbefec2d9a83058d6",
-    ),
-    (
-        "clippy-1.100.1-x86_64-pc-windows-gnu.tar.xz",
-        "ddb7236296386ef5ce56a45e0620d8a70ababc35827dd85d5821bd62b3bcf784",
-    ),
-    (
-        "rustfmt-1.100.1-x86_64-pc-windows-gnu.tar.xz",
-        "afd648c7ae9855adf942804d8ad41ff31b0d9636e9347c26ea45ea0211400fa2",
-    ),
-    (
-        "rust-analyzer-1.100.1-x86_64-pc-windows-gnu.tar.xz",
-        "bccc163c630c22cd4822e5717df473fcae11b0ae815aeed7fad553ffd4a54637",
     ),
     (
         "rust-src-1.100.1.tar.xz",
@@ -330,7 +334,7 @@ pub fn builtin_crates() -> CratesRecipe {
         platform: Platform::WindowsX86_64,
         target_subdir: "toolchains/crates".into(),
         archive_name: "crates.tar.zst".into(),
-        targets: vec!["x86_64-pc-windows-gnu".into(), "x86_64-pc-windows-gnullvm".into()],
+        targets: vec!["x86_64-pc-windows-gnullvm".into(), "x86_64-pc-windows-gnu".into()],
         crates: vec![
             // Base: serialization, errors, CLI, logging.
             c("serde", &["derive"]),
@@ -413,6 +417,20 @@ mod tests {
         assert_eq!(book.schema_version, 1);
         assert_eq!(book.select(&[Platform::WindowsX86_64], &[]).len(), 3);
         assert_eq!(book.select(&[], &["rust".into()]).len(), 1);
+        // The host toolchain (rustc, cargo...) is gnullvm; gnu only adds its std + MinGW.
+        let rust = book.select(&[], &["rust".into()])[0];
+        let names: Vec<&str> = rust.artifacts.iter().map(|a| a.filename.as_str()).collect();
+        assert!(
+            names.contains(&"rustc-1.100.1-x86_64-pc-windows-gnullvm.tar.xz"),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"rust-mingw-1.100.1-x86_64-pc-windows-gnu.tar.xz"),
+            "{names:?}"
+        );
+        assert!(!names
+            .iter()
+            .any(|n| n.starts_with("rustc-") && n.ends_with("-gnu.tar.xz")));
         let crates = book.crates.as_ref().unwrap();
         assert!(crates
             .crates

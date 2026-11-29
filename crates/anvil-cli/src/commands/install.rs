@@ -166,6 +166,11 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
         }
     }
 
+    // Anvil's toolchain defaults (static libc++, Windows 10 `_WIN32_WINNT`); rewritten on
+    // every install because extracting a bundle restores the upstream files.
+    let toolchain_config = anvil_env::toolchain_config::apply(&layout);
+    warnings.extend(toolchain_config.warnings.iter().cloned());
+
     let env_mode = EnvMode::from_process_env();
     let env_change = if args.skip_env {
         None
@@ -229,6 +234,10 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
             "created": shims.tool_names(),
             "skipped": shims.skipped,
             "removed": shims.removed,
+        },
+        "toolchain_config": {
+            "written": toolchain_config.written,
+            "unchanged": toolchain_config.unchanged,
         },
         "env": env_change,
         "env_configured": state.env_configured,

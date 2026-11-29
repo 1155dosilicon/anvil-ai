@@ -17,9 +17,10 @@ anvil doctor --smoke-test --json
 ```
 
 - `ok: true` -> ready. `tools[]` lists every shim with its version;
-  `smoke_tests[]` compiles C, C++ (`-static`), Rust, Rust `raw-dylib` and Rust
-  `gnullvm` and runs each `.exe` with a clean Windows system `PATH` to catch
-  missing-DLL regressions. `"skipped"` only means that toolchain is not installed
+  `smoke_tests[]` compiles C, C++ (no `-static`: the toolchain default must be
+  standalone), Rust, Rust + C (`stat`/`strtod` must agree on the C runtime),
+  Rust `raw-dylib`, and the `gnu`/`gnullvm` targets, and runs each `.exe` with a
+  clean Windows system `PATH` to catch missing-DLL regressions. `"skipped"` only means that toolchain is not installed
   (e.g. after `install --only`); `"failed"` is a real problem.
 - `ok: false` -> read `errors[]` and fix them; the most common fix is step 2.
 - Command not found -> run `.\anvil.exe` from the USB drive root or use the
@@ -103,21 +104,30 @@ loading: call again. Raw stdout/stderr are left out on success and when
 `truncated: true` means they were cut. Pass `verbose: true` to get them. Long calls honour
 MCP cancellation and send progress notifications when the client asks.
 
-`cc_build` produces standalone `.exe` files by default: C++ is linked with
-`-static` (single files, and fresh CMake build directories via
+`cc_build` produces standalone `.exe` files by default: Anvil's `clang++`
+links libc++/libunwind statically everywhere, and `cc_build` also adds `-static`
+(single files, and fresh CMake build directories via
 `CMAKE_EXE_LINKER_FLAGS_INIT`), except with sanitizers or shared libraries.
-Pass `static_link: true|false` to force or disable it; `cc_build` warns in
-`warnings` whenever a built `.exe` is not standalone (e.g. ASan or `libc++.dll`).
+`static_link: false` links the C++ runtime as DLLs; `cc_build` warns in
+`warnings` whenever a built `.exe` is not standalone (ASan, OpenMP...).
+`lsp_rename` never writes a partial rename: while clangd is still indexing it
+returns `complete: false` with the planned edits (call again). LSP edits are
+limited to the project (its Git work tree) and the default workspace.
 
 ## Rules
 
 - Never call `rustup`, `winget`, `choco` or Visual Studio to get a compiler:
   Anvil already provides `clang`, `clang++`, `cargo`, `rustc`, `cmake`,
-  `ctest`, `ninja`, `lldb`, `llvm-ar`, `llvm-windres`, `windres`, etc.
-- Shims set `CC=clang.exe`, `CXX=clang++.exe`, `CMAKE_GENERATOR=Ninja`,
-  `CARGO_HOME`, `RUSTC`, `RUST_SRC_PATH` and Cargo linker/self-contained flags
-  automatically (including `+crt-static` for the `x86_64-pc-windows-gnullvm`
-  target, so its binaries need no `libunwind.dll`).
+  `ctest`, `ninja`, `lldb`, `llvm-ar`, `llvm-windres`, `windres`,
+  `llvm-readobj`, `llvm-pdbutil`, `llvm-rc`, `llvm-symbolizer`, etc.
+- Rust's host and default target is `x86_64-pc-windows-gnullvm` (UCRT, like
+  Anvil's C/C++): `cc`-built C/C++ and Rust share one C runtime. Shims set
+  `CC=clang.exe`, `CXX=clang++.exe`, `CMAKE_GENERATOR=Ninja`, `CARGO_HOME`,
+  `RUSTC`, `RUST_SRC_PATH` and the Cargo linker flags automatically (including
+  `+crt-static`, so binaries need no `libunwind.dll`).
+- When rustup is installed, `cargo +toolchain` and projects with a
+  `rust-toolchain(.toml)` go to rustup (`ANVIL_IGNORE_RUST_TOOLCHAIN=1` keeps
+  Anvil's toolchain).
 - Updating: re-run `install.ps1` / `anvil.exe install --yes` from a drive with
   the newer `anvil.exe`; installed toolchains with the same version are kept.
 - Uninstall: `anvil uninstall --yes --json` (add `--keep-agents` to keep agent configs).

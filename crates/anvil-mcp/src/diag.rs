@@ -850,12 +850,35 @@ pub const STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
 /// The `SUMMARY: AddressSanitizer: heap-buffer-overflow <file>:4:39 in main` line that
 /// ASan/UBSan/LSan print last, without the `SUMMARY: ` prefix.
 pub fn sanitizer_summary(stderr: &str) -> Option<String> {
-    stderr.lines().rev().find_map(|l| {
-        let rest = l.trim().strip_prefix("SUMMARY: ")?;
-        let (tool, _) = rest.split_once(": ")?;
-        // ASan prints `dir\sub/file.cpp`: make the path consistently native.
-        tool.ends_with("Sanitizer").then(|| clip(&native_path(rest), 300))
-    })
+    let summaries: Vec<(&str, &str)> = stderr
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("SUMMARY: ")?;
+            let (tool, _) = rest.split_once(": ")?;
+            tool.ends_with("Sanitizer").then_some((tool, rest))
+        })
+        .collect();
+    // A memory error (ASan & co.) ends the program and matters most: its last SUMMARY.
+    // ASan prints `dir\sub/file.cpp`: make the path consistently native.
+    if let Some((_, rest)) = summaries.iter().rev().find(|(t, _)| *t != "UndefinedBehaviorSanitizer") {
+        return Some(clip(&native_path(rest), 300));
+    }
+    // UBSan reports and keeps going (exit code 0): its `file:line:col: runtime error: ...`
+    // lines say more than `SUMMARY: ... undefined-behavior file:line`.
+    let mut hits = stderr.lines().filter(|l| l.contains(": runtime error: "));
+    if let Some(first) = hits.next() {
+        let more = hits.count();
+        let extra = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        return Some(clip(
+            &format!("UndefinedBehaviorSanitizer: {}{extra}", native_path(first.trim())),
+            300,
+        ));
+    }
+    summaries.last().map(|(_, rest)| clip(&native_path(rest), 300))
 }
 
 /// First line of `texts` that reports an error (`Error: no checks enabled.`,
@@ -1339,6 +1362,20 @@ mod tests {
             Some("AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main")
         );
         assert_eq!(sanitizer_summary("SUMMARY: 3 tests passed"), None);
+        let ubsan =
+            "ub.c:6:5: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n\
+                     SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ub.c:6:5 \n\
+                     ub.c:7:13: runtime error: shift exponent 32 is too large for 32-bit type 'int'\n\
+                     SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ub.c:7:13 \n";
+        assert_eq!(
+            sanitizer_summary(ubsan).as_deref(),
+            Some("UndefinedBehaviorSanitizer: ub.c:6:5: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int' (+1 more)")
+        );
+        let both = format!("{ubsan}SUMMARY: AddressSanitizer: heap-buffer-overflow a.c:1:2 in main\n");
+        assert_eq!(
+            sanitizer_summary(&both).as_deref(),
+            Some("AddressSanitizer: heap-buffer-overflow a.c:1:2 in main")
+        );
 
         let help = "USAGE: clang-tidy [options] <source0>\n  --checks=<string> - error checks";
         assert_eq!(

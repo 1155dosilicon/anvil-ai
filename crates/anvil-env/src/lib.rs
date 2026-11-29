@@ -3,6 +3,8 @@
 //! * [`tools`] – catalogue of managed tools and real-binary lookup.
 //! * [`shim`] – creation of multicall shims in `ANVIL_HOME\bin`.
 //! * [`dispatch`] – runtime resolution when `anvil.exe` is invoked as a tool name.
+//! * [`rustup`] – `+toolchain` and `rust-toolchain.toml` routed to rustup's proxies.
+//! * [`toolchain_config`] – Anvil's defaults written into the installed toolchains.
 //! * [`userenv`] – persistent user PATH (`HKCU\Environment`).
 //! * [`winpath`] – pure helper functions behind `userenv`.
 //! * [`shell`] – `anvil env` script rendering (PowerShell / JSON).
@@ -13,8 +15,10 @@ pub mod doctor;
 pub mod error;
 pub mod net;
 pub mod process;
+pub mod rustup;
 pub mod shell;
 pub mod shim;
+pub mod toolchain_config;
 pub mod tools;
 pub mod userenv;
 pub mod winpath;

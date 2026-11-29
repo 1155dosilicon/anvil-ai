@@ -269,11 +269,116 @@ fn is_non_empty_dir(path: &Path) -> bool {
     !is_link(path) && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// Apply planned changes to disk, in order. Text edits on files that already exist,
-/// and directory deletions, are validated before anything is written, so a malformed
-/// edit (overlapping ranges, non-recursive delete of a non-empty directory) leaves
-/// all files untouched.
-pub fn apply_changes(changes: &[Change]) -> Result<Vec<FileChange>> {
+/// Where a workspace edit may write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditPolicy {
+    /// Every file the edit creates, changes, renames or deletes must be inside one of
+    /// these directories (see [`project_roots`]). Empty: nothing is allowed.
+    pub roots: Vec<PathBuf>,
+    /// Allow deleting non-empty directories when the edit asks for it (`recursive`).
+    /// Off for edits the server pushes on its own (`workspace/applyEdit`).
+    pub allow_recursive_delete: bool,
+}
+
+impl EditPolicy {
+    /// Edits the agent asked for (rename, a picked code action).
+    pub fn requested(roots: Vec<PathBuf>) -> Self {
+        Self {
+            roots,
+            allow_recursive_delete: true,
+        }
+    }
+
+    /// Edits a language server pushes by itself (`workspace/applyEdit`).
+    pub fn server_initiated(roots: Vec<PathBuf>) -> Self {
+        Self {
+            roots,
+            allow_recursive_delete: false,
+        }
+    }
+
+    fn allows(&self, path: &Path) -> bool {
+        let p = comparable(path);
+        self.roots.iter().any(|r| {
+            let r = comparable(r);
+            p == r || p.starts_with(&format!("{}\\", r.trim_end_matches('\\')))
+        })
+    }
+
+    fn check_path(&self, path: &Path) -> Result<()> {
+        if self.allows(path) {
+            return Ok(());
+        }
+        let roots: Vec<String> = self.roots.iter().map(|r| r.display().to_string()).collect();
+        Err(LspError::Edit(format!(
+            "refusing to modify {}: outside the workspace ({}); nothing was changed",
+            path.display(),
+            if roots.is_empty() {
+                "no workspace root".to_string()
+            } else {
+                roots.join(", ")
+            }
+        )))
+    }
+}
+
+/// The directories edits for a language server rooted at `root` may touch: `root` and
+/// the enclosing Git work tree (headers next to a CMake subproject, other crates).
+pub fn project_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![root.to_path_buf()];
+    if let Some(repo) = root.ancestors().find(|a| a.join(".git").exists()) {
+        if repo != root {
+            roots.push(repo.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// Case-insensitive, separator-normalized absolute form of `path` with links in its
+/// existing part resolved (so `..`, junctions and `/` cannot sneak out of a root).
+fn comparable(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = abs.as_path();
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for name in rest.iter().rev() {
+        resolved.push(name);
+    }
+    let text = resolved.display().to_string().replace('/', "\\");
+    let text = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(text)
+    };
+    text.trim_end_matches('\\').to_lowercase()
+}
+
+/// Apply planned changes to disk, in order. Paths outside `policy.roots`, text edits
+/// on files that already exist and directory deletions are validated before anything
+/// is written, so a malformed or out-of-bounds edit (overlapping ranges, a file
+/// outside the workspace, a delete of a non-empty directory not allowed) leaves all
+/// files untouched.
+pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<FileChange>> {
+    for c in changes {
+        match c {
+            Change::Edit { file, .. } | Change::Create { file, .. } | Change::Delete { file, .. } => {
+                policy.check_path(file)?
+            }
+            Change::Rename { from, to, .. } => {
+                policy.check_path(from)?;
+                policy.check_path(to)?;
+            }
+        }
+    }
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
@@ -284,6 +389,12 @@ pub fn apply_changes(changes: &[Change]) -> Result<Vec<FileChange>> {
             Change::Delete { file, recursive: false } if is_non_empty_dir(file) => {
                 return Err(LspError::Edit(format!(
                     "refusing to delete non-empty directory {} (the edit did not ask for a recursive delete)",
+                    file.display()
+                )));
+            }
+            Change::Delete { file, recursive: true } if !policy.allow_recursive_delete && is_non_empty_dir(file) => {
+                return Err(LspError::Edit(format!(
+                    "refusing a server-initiated recursive delete of {}",
                     file.display()
                 )));
             }
@@ -334,8 +445,8 @@ pub fn apply_changes(changes: &[Change]) -> Result<Vec<FileChange>> {
 }
 
 /// Plan + apply a raw `WorkspaceEdit`.
-pub fn apply_workspace_edit(edit: &Value) -> Result<Vec<FileChange>> {
-    apply_changes(&plan_workspace_edit(edit)?)
+pub fn apply_workspace_edit(edit: &Value, policy: &EditPolicy) -> Result<Vec<FileChange>> {
+    apply_changes(&plan_workspace_edit(edit)?, policy)
 }
 
 /// Files whose content a set of changes touches (for re-syncing open documents).
@@ -400,7 +511,8 @@ mod tests {
         let plan = plan_workspace_edit(&edit).unwrap();
         assert_eq!(edit_items(&plan).len(), 3);
         assert_eq!(edit_items(&plan)[0].col, 4, "1-based for agents");
-        let changed = apply_changes(&plan).unwrap();
+        let policy = EditPolicy::requested(vec![tmp.path().to_path_buf()]);
+        let changed = apply_changes(&plan, &policy).unwrap();
         assert_eq!(changed.iter().map(|c| c.edits).sum::<usize>(), 3);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn new() {}\n");
         assert_eq!(
@@ -414,7 +526,7 @@ mod tests {
             { "textDocument": { "uri": path_to_uri(&c).unwrap(), "version": null },
               "edits": [{ "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":0}}, "newText": "// moved\n" }] }
         ]});
-        let changed = apply_workspace_edit(&doc_changes).unwrap();
+        let changed = apply_workspace_edit(&doc_changes, &policy).unwrap();
         assert_eq!(changed[0].kind, "rename");
         assert!(!a.exists());
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "// moved\nfn new() {}\n");
@@ -437,12 +549,74 @@ mod tests {
                 { "kind": "delete", "uri": uri, "options": { "recursive": recursive } }
             ]})
         };
+        let requested = EditPolicy::requested(vec![tmp.path().to_path_buf()]);
         // Non-recursive delete of a non-empty directory: rejected before any write.
-        assert!(apply_workspace_edit(&edit(false)).is_err());
+        assert!(apply_workspace_edit(&edit(false), &requested).is_err());
         assert!(dir.join("keep.rs").is_file());
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
-        apply_workspace_edit(&edit(true)).unwrap();
+        // A server pushing a recursive delete on its own is refused, nothing written.
+        let pushed = EditPolicy::server_initiated(vec![tmp.path().to_path_buf()]);
+        assert!(apply_workspace_edit(&edit(true), &pushed).is_err());
+        assert!(dir.join("keep.rs").is_file());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
+        apply_workspace_edit(&edit(true), &requested).unwrap();
         assert!(!dir.exists());
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
+    }
+
+    #[test]
+    fn edits_outside_the_workspace_are_refused_before_any_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside = ws.join("src").join("a.c");
+        let victim = outside.join("lib.h");
+        std::fs::write(&inside, "int old;\n").unwrap();
+        std::fs::write(&victim, "int old;\n").unwrap();
+        let policy = EditPolicy::requested(vec![ws.clone()]);
+        let replace = |p: &Path| {
+            json!({ "textDocument": { "uri": path_to_uri(p).unwrap(), "version": null },
+                    "edits": [{ "range": {"start":{"line":0,"character":4},"end":{"line":0,"character":7}}, "newText": "new" }] })
+        };
+        let edit = json!({ "documentChanges": [replace(&inside), replace(&victim)] });
+        let err = apply_workspace_edit(&edit, &policy).unwrap_err().to_string();
+        assert!(err.contains("outside the workspace"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&inside).unwrap(),
+            "int old;\n",
+            "all or nothing"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "int old;\n");
+
+        // `..` tricks, renames out and deletes out are refused too.
+        let sneaky = ws.join("src").join("..").join("..").join("outside").join("lib.h");
+        for change in [
+            json!({ "documentChanges": [replace(&sneaky)] }),
+            json!({ "documentChanges": [{ "kind": "rename", "oldUri": path_to_uri(&inside).unwrap(), "newUri": path_to_uri(&outside.join("x.c")).unwrap() }] }),
+            json!({ "documentChanges": [{ "kind": "delete", "uri": path_to_uri(&outside).unwrap(), "options": { "recursive": true } }] }),
+        ] {
+            assert!(apply_workspace_edit(&change, &policy).is_err(), "{change}");
+        }
+        assert!(victim.is_file());
+        assert!(apply_workspace_edit(&edit, &EditPolicy::requested(Vec::new())).is_err());
+
+        // The same edit inside the workspace (root spelled differently) applies.
+        let upper = PathBuf::from(ws.display().to_string().to_uppercase());
+        let ok = json!({ "documentChanges": [replace(&inside)] });
+        apply_workspace_edit(&ok, &EditPolicy::requested(vec![upper])).unwrap();
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "int new;\n");
+    }
+
+    #[test]
+    fn project_roots_include_the_git_work_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("libs").join("core");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(project_roots(&sub), vec![sub.clone()]);
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        assert_eq!(project_roots(&sub), vec![sub.clone(), tmp.path().to_path_buf()]);
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
     }
 }

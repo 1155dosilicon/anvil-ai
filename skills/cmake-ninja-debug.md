@@ -20,10 +20,11 @@ automatically. Delete `build\` if the compiler changed.
 
 ## Template: standalone Windows C++ executable + library + tests
 
-On Windows (`llvm-mingw`), link C++ executables with `-static` so they run on
-any Windows PC (and under `ctest`) without needing `libc++.dll` or
-`libunwind.dll` on `PATH`. Keep it behind an option so sanitizer builds or DLL
-targets can disable it cleanly:
+Anvil's `clang++` already links libc++/libunwind statically (its
+`clang++.cfg`), so executables and DLLs built by plain `cmake` run on any
+Windows PC. The `STATIC_RUNTIME` option below additionally links MinGW's own
+libraries statically and documents the intent; keep it off for sanitizer
+builds:
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
@@ -128,9 +129,11 @@ lldb --batch -o run -o bt -- build\myapp.exe arg1
 
 ## Common failures
 
-- Exit code `-1073741515` (`0xC0000135`) when running a C++ `.exe` -> missing
-  `libc++.dll` / `libunwind.dll`. Link the executable with `-static` (or set
-  `STATIC_RUNTIME=ON`).
+- Exit code `-1073741515` (`0xC0000135`) when running a C++ `.exe` -> a DLL is
+  missing: `libclang_rt.asan_dynamic-x86_64.dll` (ASan), `libomp.dll`
+  (OpenMP), or `libc++.dll` if `clang++.cfg` is missing (run `anvil install`
+  again). CTest passes inside Anvil because its `PATH` has `toolchains\llvm\bin`;
+  copy those DLLs next to the `.exe` you ship.
 - `CMAKE_CXX_COMPILER not set` -> run through Anvil's shims (open a new terminal
   or run `anvil env | Invoke-Expression`), then delete `build\` and configure again.
 - `ninja: error: loading 'build.ninja'` -> configure step not run or failed.

@@ -25,6 +25,14 @@ cargo build --release
   consequences of the first.
 - `rust-analyzer` works offline: Anvil sets `RUST_SRC_PATH`, so `std`/`core`
   resolve without `rustup`.
+- rustup next to Anvil: Anvil's `cargo`/`rustc` come first on `PATH`, but
+  `cargo +nightly ...` and projects with a `rust-toolchain(.toml)` are handed to
+  rustup's proxies when rustup is installed (set `ANVIL_IGNORE_RUST_TOOLCHAIN=1`
+  to keep Anvil's toolchain). Without rustup, `+stable` runs Anvil's toolchain and
+  other `+toolchain` names fail with a clear message. The MCP `rust_cargo` tool
+  always uses Anvil's toolchain and warns when a toolchain file is present.
+- `cargo install` puts binaries in `ANVIL_HOME\cargo-home\bin`, which the
+  installer appends to the user `Path`.
 
 ## Project layout
 
@@ -81,23 +89,33 @@ profile or Windows Registry. Run one test:
 
 ## Windows x86_64 targets and linking in Anvil
 
-- **Default target: `x86_64-pc-windows-gnu` (self-contained):**
-  - Anvil ships Rust's `x86_64-pc-windows-gnu` toolchain with `rust-mingw`
-    self-contained libraries and configures `-C link-self-contained=yes`
-    automatically via the shims — no Visual Studio / MSVC needed.
-  - Resulting `.exe` binaries depend only on standard Windows system DLLs
-    (`KERNEL32.dll`, `msvcrt.dll`, `ntdll.dll`, etc.) and run standalone on any
-    Windows 10/11 PC.
-  - C build scripts (`build.rs` / `cc` crate) compile with `CC=clang.exe` and
-    `llvm-ar` from Anvil's `llvm-mingw` and link cleanly with the default target.
-- **Optional target: `x86_64-pc-windows-gnullvm`:**
-  - `rust-std` for `x86_64-pc-windows-gnullvm` is also bundled and pre-wired to
-    link with `llvm-mingw`'s `clang.exe` / `ld.lld`
-    (`cargo build --target x86_64-pc-windows-gnullvm`).
-  - Anvil sets `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-C target-feature=+crt-static`
-    (unless you already set it), so `gnullvm` binaries link `libunwind` statically
-    and run standalone too. If you override `RUSTFLAGS`, keep `+crt-static` or the
-    `.exe` will need `libunwind.dll` from `toolchains\llvm\bin`.
+- **Host and default target: `x86_64-pc-windows-gnullvm`** (since Anvil 0.4):
+  - `rustc`, `cargo`, clippy, rustfmt and rust-analyzer are the official
+    `gnullvm` builds; Rust links with `llvm-mingw`'s `clang`/`ld.lld` against
+    **UCRT**, the same C runtime as Anvil's `clang`. C and C++ compiled by build
+    scripts (`cc`, `cxx`, `cmake` crates: `rusqlite`, `zstd`, `ring`...) therefore
+    share Rust's CRT and heap: `stat`, `mbrtowc`, `strtod("0x1p-3")`, `%a` and
+    freeing memory across a DLL boundary all behave as in C.
+  - `cargo build` output stays in `target\debug` / `target\release` (no triple
+    in the path, since it is the host).
+  - Standalone `.exe`: Anvil adds `-C target-feature=+crt-static` (Cargo via
+    `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS`, direct `rustc` via the
+    shim), so `libunwind` is linked in. If you override `RUSTFLAGS`, keep
+    `+crt-static` or the `.exe` will need `libunwind.dll`.
+  - C++ through the `cc` crate links libc++ statically (Anvil sets
+    `CXXSTDLIB_x86_64_pc_windows_gnullvm=static:-bundle=c++`): no `libc++.dll`.
+    Set `CXXSTDLIB` yourself to change it.
+- **Legacy target: `x86_64-pc-windows-gnu`** (`--target x86_64-pc-windows-gnu`):
+  - Still installed (self-contained MinGW, `-C link-self-contained=yes`), but it
+    links **msvcrt.dll** while C compiled by Anvil's `clang` uses UCRT. Mixing
+    them breaks: `stat`/`fstat`/`mbrtowc`/`_dupenv_s` do not link, `strtod` of
+    hex floats and `inf` returns 0 silently, memory from an MSVC `/MD` DLL
+    crashes in `free`, and C++ fails with `cannot find -lc++`. Use it only for
+    pure Rust, or C that avoids those functions.
+- Interop with MSVC: a Rust `cdylib` built by Anvil loads in MSVC programs and
+  Python `ctypes`; MSVC DLLs are usable from Rust. MSVC **static** libraries
+  (`.lib` built with `/MD`/`/MT`) need MSVC's own CRT pieces (`OLDNAMES`,
+  `/GS` cookie support, `LIBCMT`): ask the vendor for a DLL instead.
 - Build paths with `Path::join`, never string concatenation; handle `\r\n` with
   `str::lines()`.
 

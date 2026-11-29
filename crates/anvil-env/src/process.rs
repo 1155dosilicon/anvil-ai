@@ -99,6 +99,63 @@ pub fn kill_tree(child: &mut Child) -> io::Result<()> {
     }
 }
 
+/// A Job Object holding a child and every process it starts.
+///
+/// `taskkill /T` only follows live parent links: a grandchild whose parent already
+/// exited (an orphan) survives it, and agents running programs in a loop pile them up.
+/// Terminating the job reaches the orphans too. The job has no kill-on-close limit, so
+/// processes a program deliberately leaves running after a *normal* exit are kept.
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+impl Job {
+    /// `None` if the job cannot be created or the child cannot join it (the caller then
+    /// falls back to [`kill_tree`]). The child is assigned right after `spawn`, before
+    /// its loader has finished, so nothing it starts escapes in practice.
+    fn for_child(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: plain Win32 calls with valid arguments; the job handle is owned by `Job`
+        // (closed in `Drop`) and the process handle is borrowed from the live `Child`.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Job(job))
+        }
+    }
+
+    /// Kill every process in the job; `true` on success.
+    fn terminate(&self) -> bool {
+        // SAFETY: `self.0` is a job handle owned by `self`.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) != 0 }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a job handle owned by `self`, closed exactly once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Stop `child` with everything it started: the whole [`Job`] when there is one,
+/// [`kill_tree`] otherwise (or if terminating the job failed).
+fn stop(child: &mut Child, job: Option<&Job>) {
+    if job.is_some_and(Job::terminate) {
+        let _ = child.kill();
+    } else {
+        let _ = kill_tree(child);
+    }
+}
+
 /// How long the output readers may keep running once the child has exited
 /// (or been killed). A detached grandchild that inherited the pipes would
 /// otherwise keep them open – and block the caller – indefinitely.
@@ -200,8 +257,8 @@ fn snapshot_tail(buf: &SharedBuf) -> String {
     buf.lock().unwrap_or_else(|e| e.into_inner()).last_bytes(4096)
 }
 
-/// Spawn `cmd` with stdin closed and stdout/stderr captured; kill its whole
-/// process tree after `timeout` (see [`kill_tree`]).
+/// Spawn `cmd` with stdin closed and stdout/stderr captured; kill the child and every
+/// process it started (orphans included, see [`Job`]) after `timeout`.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Captured> {
     run_captured(cmd, &RunOptions::new(timeout))
 }
@@ -253,6 +310,7 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let job = Job::for_child(&child);
 
     if let (Some(input), Some(mut pipe)) = (opts.stdin, child.stdin.take()) {
         let input = input.to_vec();
@@ -282,13 +340,13 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
         }
         if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             cancelled = true;
-            let _ = kill_tree(&mut child);
+            stop(&mut child, job.as_ref());
             let _ = child.wait();
             break None;
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = kill_tree(&mut child);
+            stop(&mut child, job.as_ref());
             let _ = child.wait();
             break None;
         }
@@ -409,6 +467,41 @@ mod tests {
         let out = run_captured(&mut cmd, &opts).unwrap();
         assert!(out.success(), "{}", out.describe_failure());
         assert!(out.stdout.contains("hello from stdin"), "{:?}", out.stdout);
+    }
+
+    /// `parent.cmd` starts `orphan.cmd`, which starts `tick.cmd` in the background and
+    /// exits at once: `tick.cmd` is an orphan (no live parent), out of `taskkill /T`'s
+    /// reach. After the timeout it must stop appending to `ticks.txt`.
+    #[test]
+    fn timeout_kills_orphaned_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let ticks = p.join("ticks.txt");
+        std::fs::write(
+            p.join("tick.cmd"),
+            "@echo off\r\n:loop\r\necho x>>\"%~dp0ticks.txt\"\r\nping -n 2 127.0.0.1 >NUL\r\ngoto loop\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("orphan.cmd"),
+            "@echo off\r\nstart \"\" /B cmd /C \"%~dp0tick.cmd\" >NUL 2>NUL\r\nexit /B 0\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("parent.cmd"),
+            "@echo off\r\ncmd /C \"%~dp0orphan.cmd\"\r\nping -n 60 127.0.0.1 >NUL\r\n",
+        )
+        .unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(p.join("parent.cmd")).current_dir(p);
+        let out = run_with_timeout(&mut cmd, Duration::from_millis(2500)).unwrap();
+        assert!(out.timed_out(), "{}", out.describe_failure());
+        assert!(ticks.is_file(), "the orphan never ran: the test proves nothing");
+        std::thread::sleep(Duration::from_millis(500));
+        let before = std::fs::metadata(&ticks).unwrap().len();
+        std::thread::sleep(Duration::from_millis(2500));
+        let after = std::fs::metadata(&ticks).unwrap().len();
+        assert_eq!(before, after, "orphaned grandchild survived the timeout");
     }
 
     /// The child exits at once but leaves a background grandchild holding the
