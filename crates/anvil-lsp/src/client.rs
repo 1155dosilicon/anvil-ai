@@ -737,7 +737,7 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
         let msg = match read_message(&mut reader) {
             Ok(Some(msg)) => msg,
             // The body was consumed, so framing is intact: drop the bad message only.
-            Err(LspError::Json(_)) => continue,
+            Err(LspError::Json(_) | LspError::Oversized(_)) => continue,
             Ok(None) | Err(_) => break,
         };
         let has_id = msg.get("id").is_some();

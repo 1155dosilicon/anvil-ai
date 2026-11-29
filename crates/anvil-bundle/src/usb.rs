@@ -121,15 +121,31 @@ pub fn init_usb(usb_dir: &Path, win_exe: Option<&Path>) -> Result<InitUsbReport>
     }
 
     let mut binaries_copied = Vec::new();
+    let mut copied_version = None;
     if let Some(src) = win_exe {
         let dst = usb_dir.join("anvil.exe");
         fs::copy(src, &dst).map_err(io_err(&dst))?;
         binaries_copied.push("anvil.exe".into());
+        copied_version = exe_version(&dst);
     }
 
+    // `anvil_version` describes the drive's `anvil.exe`: keep it in step when a new
+    // binary is copied (bundles and their checksums are left as they are).
     let manifest_path = usb_dir.join(MANIFEST_FILE);
     if !manifest_path.is_file() {
-        save_manifest(&manifest_path, &Manifest::new(Vec::new()))?;
+        let mut manifest = Manifest::new(Vec::new());
+        if let Some(v) = &copied_version {
+            manifest.anvil_version = v.clone();
+        }
+        save_manifest(&manifest_path, &manifest)?;
+    } else if let Some(v) = copied_version {
+        // An unreadable manifest is left alone: `verify` reports it.
+        if let Ok(mut manifest) = Manifest::load(&manifest_path) {
+            if manifest.anvil_version != v {
+                manifest.anvil_version = v;
+                save_manifest(&manifest_path, &manifest)?;
+            }
+        }
     }
 
     Ok(InitUsbReport {
@@ -140,6 +156,25 @@ pub fn init_usb(usb_dir: &Path, win_exe: Option<&Path>) -> Result<InitUsbReport>
         removed_legacy,
         manifest_path,
     })
+}
+
+/// Version printed by `<exe> --version` (`anvil X.Y.Z`), if it is an Anvil binary.
+fn exe_version(exe: &Path) -> Option<String> {
+    let out = Command::new(exe)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_version_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_version_output(text: &str) -> Option<String> {
+    let v = text.lines().next()?.trim().strip_prefix("anvil ")?.trim();
+    let valid = !v.is_empty()
+        && v.starts_with(|c: char| c.is_ascii_digit())
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c));
+    valid.then(|| v.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -587,6 +622,12 @@ fn sync_one_bundle(recipe: &BundleRecipe, opts: &SyncOptions) -> Result<PackRepo
 }
 
 fn download_artifact(artifact: &UpstreamArtifact, dest: &Path) -> Result<()> {
+    if artifact.sha256.is_none() {
+        eprintln!(
+            "warning: no sha256 pinned for {} in the recipe: its integrity relies on HTTPS only",
+            artifact.filename
+        );
+    }
     if dest.is_file() {
         if let Some(expected) = &artifact.sha256 {
             if sha256_file(dest)?.eq_ignore_ascii_case(expected) {
@@ -635,6 +676,15 @@ fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anvil_version_output_is_parsed_strictly() {
+        assert_eq!(parse_version_output("anvil 0.3.5\r\n").as_deref(), Some("0.3.5"));
+        assert_eq!(parse_version_output("anvil 1.0.0-rc.1").as_deref(), Some("1.0.0-rc.1"));
+        assert_eq!(parse_version_output("cargo 1.100.0"), None);
+        assert_eq!(parse_version_output("anvil \"evil\""), None);
+        assert_eq!(parse_version_output(""), None);
+    }
 
     #[test]
     fn init_pack_and_verify_usb_round_trip() {

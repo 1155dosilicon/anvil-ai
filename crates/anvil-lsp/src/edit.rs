@@ -62,6 +62,8 @@ pub enum Change {
     },
     Delete {
         file: PathBuf,
+        /// Delete a non-empty directory too (LSP `DeleteFileOptions.recursive`).
+        recursive: bool,
     },
 }
 
@@ -117,6 +119,10 @@ pub fn plan_workspace_edit(edit: &Value) -> Result<Vec<Change>> {
                 }),
                 Some("delete") => out.push(Change::Delete {
                     file: uri_path(dc.get("uri"))?,
+                    recursive: dc
+                        .pointer("/options/recursive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 }),
                 _ => out.push(Change::Edit {
                     file: uri_path(dc.pointer("/textDocument/uri"))?,
@@ -144,7 +150,11 @@ fn byte_offset(text: &str, line_starts: &[usize], line: u32, character: u32) -> 
     let Some(&start) = line_starts.get(line as usize) else {
         return text.len();
     };
-    let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    // Past-the-end characters clamp to the line length, which excludes the `\r` of CRLF.
+    let mut line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    if line_end > start && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end -= 1;
+    }
     let mut units = 0u32;
     for (i, ch) in text[start..line_end].char_indices() {
         if units >= character {
@@ -234,7 +244,7 @@ pub fn describe_changes(changes: &[Change]) -> Vec<FileChange> {
                 edits: 0,
                 new_file: Some(to.clone()),
             },
-            Change::Delete { file } => FileChange {
+            Change::Delete { file, .. } => FileChange {
                 file: file.clone(),
                 kind: "delete".into(),
                 edits: 0,
@@ -244,15 +254,34 @@ pub fn describe_changes(changes: &[Change]) -> Vec<FileChange> {
         .collect()
 }
 
-/// Apply planned changes to disk, in order. Text edits on files that already exist
-/// are validated before anything is written, so a malformed edit (overlapping
-/// ranges) leaves all files untouched.
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// A real (not linked) directory with at least one entry.
+fn is_non_empty_dir(path: &Path) -> bool {
+    !is_link(path) && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Apply planned changes to disk, in order. Text edits on files that already exist,
+/// and directory deletions, are validated before anything is written, so a malformed
+/// edit (overlapping ranges, non-recursive delete of a non-empty directory) leaves
+/// all files untouched.
 pub fn apply_changes(changes: &[Change]) -> Result<Vec<FileChange>> {
     for c in changes {
-        if let Change::Edit { file, edits } = c {
-            if let Ok(text) = std::fs::read_to_string(file) {
-                apply_text_edits(&text, edits)?;
+        match c {
+            Change::Edit { file, edits } => {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    apply_text_edits(&text, edits)?;
+                }
             }
+            Change::Delete { file, recursive: false } if is_non_empty_dir(file) => {
+                return Err(LspError::Edit(format!(
+                    "refusing to delete non-empty directory {} (the edit did not ask for a recursive delete)",
+                    file.display()
+                )));
+            }
+            _ => {}
         }
     }
     for c in changes {
@@ -278,9 +307,17 @@ pub fn apply_changes(changes: &[Change]) -> Result<Vec<FileChange>> {
                 }
                 std::fs::rename(from, to)?;
             }
-            Change::Delete { file } => {
-                if file.is_dir() {
-                    std::fs::remove_dir_all(file)?;
+            Change::Delete { file, recursive } => {
+                let is_link = is_link(file);
+                if file.is_dir() && !is_link {
+                    if *recursive {
+                        std::fs::remove_dir_all(file)?;
+                    } else {
+                        std::fs::remove_dir(file)?;
+                    }
+                } else if is_link {
+                    // A link is removed itself, never what it points to.
+                    std::fs::remove_file(file).or_else(|_| std::fs::remove_dir(file))?;
                 } else if file.exists() {
                     std::fs::remove_file(file)?;
                 }
@@ -328,6 +365,9 @@ mod tests {
         // Insertion and past-the-end clamping.
         let out = apply_text_edits("ab\ncd", &[e(0, 0, 0, 0, "// x\n"), e(1, 1, 1, 99, "")]).unwrap();
         assert_eq!(out, "// x\nab\nc");
+        // Past-the-end clamping stops before the `\r` of a CRLF line.
+        let out = apply_text_edits("ab\r\ncd", &[e(0, 1, 0, 99, "")]).unwrap();
+        assert_eq!(out, "a\r\ncd");
         // Insertion at the start of a replacement works regardless of edit order.
         let out = apply_text_edits("abc", &[e(0, 0, 0, 3, "rep"), e(0, 0, 0, 0, "pre")]).unwrap();
         assert_eq!(out, "prerep");
@@ -370,5 +410,30 @@ mod tests {
         assert!(!a.exists());
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "// moved\nfn new() {}\n");
         assert_eq!(touched_files(&changed).len(), 3);
+    }
+
+    #[test]
+    fn directory_deletes_honour_the_recursive_option() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("module");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.rs"), "x").unwrap();
+        let other = tmp.path().join("a.rs");
+        std::fs::write(&other, "old").unwrap();
+        let uri = path_to_uri(&dir).unwrap();
+        let edit = |recursive: bool| {
+            json!({ "documentChanges": [
+                { "textDocument": { "uri": path_to_uri(&other).unwrap(), "version": null },
+                  "edits": [{ "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":3}}, "newText": "new" }] },
+                { "kind": "delete", "uri": uri, "options": { "recursive": recursive } }
+            ]})
+        };
+        // Non-recursive delete of a non-empty directory: rejected before any write.
+        assert!(apply_workspace_edit(&edit(false)).is_err());
+        assert!(dir.join("keep.rs").is_file());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
+        apply_workspace_edit(&edit(true)).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
     }
 }

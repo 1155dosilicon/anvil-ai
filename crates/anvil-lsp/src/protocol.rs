@@ -1,10 +1,14 @@
 //! Low-level LSP `Content-Length` JSON-RPC framing.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use serde_json::Value;
 
 use crate::error::{LspError, Result};
+
+/// Largest message body accepted from a language server. A bigger (or bogus)
+/// `Content-Length` would otherwise make the bridge allocate it up front and abort.
+pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 
 /// Write one LSP JSON-RPC message framed with `Content-Length`.
 pub fn write_message<W: Write>(writer: &mut W, msg: &Value) -> Result<()> {
@@ -19,6 +23,10 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Value) -> Result<()> {
 ///
 /// Returns `Ok(None)` on clean EOF before the next header.
 pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
+    read_message_with_limit(reader, MAX_MESSAGE_BYTES)
+}
+
+fn read_message_with_limit<R: BufRead>(reader: &mut R, limit: usize) -> Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
     let mut line = String::new();
 
@@ -51,6 +59,14 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
     }
 
     let len = content_length.ok_or(LspError::Disconnected)?;
+    if len > limit {
+        // Skip the body so the framing stays intact.
+        let skipped = std::io::copy(&mut reader.by_ref().take(len as u64), &mut std::io::sink())?;
+        if skipped < len as u64 {
+            return Err(LspError::Disconnected);
+        }
+        return Err(LspError::Oversized(len));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     let value: Value = serde_json::from_slice(&body)?;
@@ -79,6 +95,25 @@ mod tests {
 
     #[test]
     fn invalid_json_body_keeps_framing_in_sync() {
+        let mut big = b"Content-Length: 17\r\n\r\n".to_vec();
+        big.extend_from_slice(&[b' '; 17]);
+        let ok = json!({"jsonrpc": "2.0", "id": 9});
+        write_message(&mut big, &ok).unwrap();
+        let mut cursor = Cursor::new(big);
+        assert!(matches!(
+            read_message_with_limit(&mut cursor, 16),
+            Err(LspError::Oversized(17))
+        ));
+        assert_eq!(
+            read_message_with_limit(&mut cursor, 64).unwrap(),
+            Some(ok),
+            "framing survives a skipped message"
+        );
+        assert!(matches!(
+            read_message(&mut Cursor::new(b"Content-Length: 999999999999\r\n\r\n{}".to_vec())),
+            Err(LspError::Disconnected)
+        ));
+
         let mut buf = b"Content-Length: 5\r\n\r\n{oops".to_vec();
         let good = json!({"jsonrpc": "2.0", "method": "x"});
         write_message(&mut buf, &good).unwrap();

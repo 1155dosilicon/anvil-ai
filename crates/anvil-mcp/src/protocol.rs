@@ -56,13 +56,16 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
 
     thread::scope(|scope| -> io::Result<()> {
         let reader_handle = scope.spawn(move || -> io::Result<()> {
-            let mut line = String::new();
+            // Raw bytes, decoded lossily: a line that is not valid UTF-8 gets a JSON-RPC
+            // parse error instead of ending the whole session (`read_line` would fail).
+            let mut line = Vec::new();
             loop {
                 line.clear();
-                if reader.read_line(&mut line)? == 0 {
+                if reader.read_until(b'\n', &mut line)? == 0 {
                     return Ok(());
                 }
-                let trimmed = line.trim();
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim();
                 if !trimmed.is_empty() && line_tx.send(trimmed.to_string()).is_err() {
                     return Ok(());
                 }

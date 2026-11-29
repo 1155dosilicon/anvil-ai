@@ -201,14 +201,23 @@ fn remove_tree(root: &Path) -> Vec<PathBuf> {
 /// Delete `dir` from a detached `cmd.exe` a few seconds after this process
 /// exits (running executables, such as this `anvil.exe`, cannot be deleted
 /// while they run but are free once they have exited).
+///
+/// The path reaches `cmd` through an environment variable: `cmd` expands `%...%`
+/// once, so a directory name containing `%VAR%` (or `!`, with delayed expansion
+/// off) cannot turn into a different path to delete.
 fn schedule_delete_after_exit(dir: &Path) {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
-    let script = format!(r#"/D /C "ping -n 4 127.0.0.1 >NUL & rmdir /S /Q "{}"""#, dir.display());
+    const DIR_VAR: &str = "ANVIL_TRASH_DIR";
+    let system_cmd = std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("System32").join("cmd.exe"))
+        .filter(|p| p.is_file());
+    let cmd = system_cmd.unwrap_or_else(|| PathBuf::from("cmd.exe"));
+    let script = format!(r#"/D /V:OFF /C "ping -n 4 127.0.0.1 >NUL & rmdir /S /Q "%{DIR_VAR}%"""#);
     let _ = std::process::Command::new(cmd)
         .raw_arg(script)
+        .env(DIR_VAR, dir)
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -241,14 +250,18 @@ mod tests {
     #[test]
     fn delayed_delete_removes_directory_after_exit() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("trash with space & amp");
+        // `%TEMP%` would expand to another directory if the path were pasted into the command line.
+        let dir = tmp.path().join("trash with space & amp %TEMP% !x!");
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("a.bin"), b"x").unwrap();
+        let sibling = tmp.path().join("keep");
+        fs::create_dir_all(&sibling).unwrap();
         schedule_delete_after_exit(&dir);
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while dir.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(200));
         }
         assert!(!dir.exists(), "{} still exists", dir.display());
+        assert!(sibling.is_dir());
     }
 }

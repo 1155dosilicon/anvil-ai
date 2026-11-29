@@ -32,6 +32,9 @@ pub enum LspError {
     #[error("LSP server exited unexpectedly")]
     Disconnected,
 
+    #[error("LSP message of {0} bytes exceeds the {limit} MiB limit (skipped)", limit = crate::protocol::MAX_MESSAGE_BYTES >> 20)]
+    Oversized(usize),
+
     #[error("invalid file path or URI: {0}")]
     InvalidPath(String),
 

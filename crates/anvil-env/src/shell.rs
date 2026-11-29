@@ -90,7 +90,7 @@ impl SessionEnv {
                 out.push('\n');
             }
             Shell::PowerShell => {
-                let ps = |s: &str| format!("'{}'", s.replace('\'', "''"));
+                let ps = |s: &str| ps_quote(s);
                 for (k, v) in &self.vars {
                     let _ = writeln!(out, "$env:{k} = {}", ps(v));
                 }
@@ -108,9 +108,36 @@ impl SessionEnv {
     }
 }
 
+/// PowerShell single-quoted literal. PowerShell also ends single-quoted strings at
+/// the typographic quotes `‘ ’ ‚ ‛` (U+2018..U+201B), so those are doubled as well:
+/// a path such as `C:\Users\O’Brien` must not break out of the string.
+pub fn ps_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_quoting_covers_typographic_quotes() {
+        assert_eq!(ps_quote(r"C:\it's"), r"'C:\it''s'");
+        assert_eq!(ps_quote("C:\\O\u{2019}Brien\\x"), "'C:\\O\u{2019}\u{2019}Brien\\x'");
+        assert_eq!(
+            ps_quote("\u{2018}a\u{201A}b\u{201B}"),
+            "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
+        );
+        assert_eq!(ps_quote(""), "''");
+    }
 
     fn env() -> SessionEnv {
         SessionEnv::for_layout(&InstallLayout::new(PathBuf::from(r"C:\it's anvil")))

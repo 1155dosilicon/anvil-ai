@@ -159,7 +159,8 @@ cargo build --release --bin anvil
 
 > **Dicas:**
 > - **Pendrive montado com o Anvil 0.1 (Windows + Linux)?** Rode `anvil.exe bundle init-usb --usb E:\anvil` com o binário novo: ele remove `install.sh`, o binário Linux `anvil`, `bundles\linux-x86_64\` e as entradas Linux do `manifest.json` (o `install`/`verify` já ignoram essas entradas com um aviso).
-> - Para personalizar versões/URLs sem recompilar, exporte a receita padrão com `anvil bundle print-recipe > recipe.json`, edite e passe `--recipe recipe.json`.
+> - Todo download da receita padrão é conferido contra o SHA-256 publicado pelo upstream (`.sha256` do static.rust-lang.org, `SHA-256.txt` do CMake, digest dos assets do GitHub para llvm-mingw e Ninja); um arquivo adulterado aborta o `sync`.
+> - Para personalizar versões/URLs sem recompilar, exporte a receita padrão com `anvil bundle print-recipe > recipe.json`, edite e passe `--recipe recipe.json`. Ao trocar uma versão, atualize também o `sha256` do artefato (sem ele o `sync` avisa que a integridade depende só do HTTPS). Receitas com `filename`/`archive_name` que não sejam um nome de arquivo simples, `target_subdir` fora do `ANVIL_HOME`, URL que não seja http(s) ou nomes de crates/features inválidos são recusadas.
 > - **Crates offline dos seus projetos:** `anvil bundle sync --usb E:\anvil --only crates --crates-project D:\meu-projeto` (repetível) inclui as versões exatas do `Cargo.lock` desse projeto; a lista fica salva em `crates-projects.json` no pendrive e é refeita em todo `sync`.
 > - Para empacotar manualmente qualquer pasta de toolchain local: `anvil bundle pack --usb E:\anvil --id llvm --version 23.1 --source C:\caminho\llvm`.
 

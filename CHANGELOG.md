@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.5
+
+Security audit and hardening release.
+
+- **Verified upstream downloads (`anvil bundle sync`):** every artifact of the built-in recipe is now pinned to the SHA-256 its upstream publishes (static.rust-lang.org `.sha256` files, CMake's `SHA-256.txt`, GitHub release asset digests for llvm-mingw and Ninja). Before, all of them had `sha256: None`, so a tampered or corrupted download was packed onto the drive (and later installed) unnoticed. A recipe artifact without `sha256` now prints a warning, and a test fails if a version bump leaves a built-in artifact unpinned.
+- **Custom recipes (`--recipe`) are validated:** an artifact `filename` or `archive_name` such as `..\..\AppData\...\Startup\x.exe` could write a download outside the cache directory or the drive. Recipes are now rejected unless `id`, `filename` and `archive_name` are plain file names, `target_subdir` stays inside `ANVIL_HOME`, URLs are http(s), `sha256` values are 64 hex characters and crate names, versions, features and targets cannot inject TOML into the crate-fetch manifests.
+- **Bounded process output:** stdout/stderr of builds, tests and `run_program` were buffered without limit, so a program printing in a loop until its timeout could exhaust the MCP server's memory. Each stream now keeps its first and last 16 MiB (the middle is replaced by an `...[anvil: N bytes of output omitted]...` marker); progress ticks read only the tail instead of copying the whole buffer every 2 s.
+- **LSP bridge hardening:** messages larger than 256 MiB are skipped (framing kept) instead of being allocated up front, which aborted the process on a bogus `Content-Length`; workspace-edit `delete` operations honour `options.recursive` (a non-recursive delete of a non-empty directory is refused before any file is touched, and links are removed without following them); past-the-end positions clamp before the `\r` of CRLF lines.
+- **MCP stdio:** a line that is not valid UTF-8 gets a JSON-RPC parse error (`-32700`) instead of ending the whole session.
+- **Shell quoting:** `anvil env` (PowerShell) also doubles the typographic single quotes `‘ ’ ‚ ‛`, which PowerShell treats as string delimiters (a path like `C:\Users\O’Brien` could break out of the literal). The delayed clean-up of `anvil uninstall` passes the directory to `cmd.exe` (from `System32`, not `%ComSpec%`) through an environment variable, with delayed expansion off, so a name containing `%VAR%` or `!x!` can no longer expand into a different directory to delete.
+- **`bundle init-usb --win-exe`** updates `anvil_version` in an existing `manifest.json` to the version of the copied `anvil.exe` (it used to keep the old one).
+- **Tests:** the `real_*` LSP tests call again while a cold rust-analyzer is still loading (as agents are told to), so `cargo test --workspace` no longer fails on a busy machine.
+
 ## 0.3.4
 
 Reliability, dispatch, bundle-packing, and documentation fixes.

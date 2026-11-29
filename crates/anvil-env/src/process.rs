@@ -104,11 +104,76 @@ pub fn kill_tree(child: &mut Child) -> io::Result<()> {
 /// otherwise keep them open – and block the caller – indefinitely.
 const READER_GRACE: Duration = Duration::from_secs(5);
 
-type SharedBuf = Arc<Mutex<Vec<u8>>>;
+/// Bytes kept from the start of each output stream.
+pub const CAPTURE_HEAD_BYTES: usize = 16 << 20;
+/// Bytes kept from the end of each output stream (errors and summaries come last).
+pub const CAPTURE_TAIL_BYTES: usize = 16 << 20;
+
+/// Output of one stream, bounded: the first [`CAPTURE_HEAD_BYTES`] and the last
+/// [`CAPTURE_TAIL_BYTES`] are kept, the middle is dropped. A program printing in a
+/// loop until its timeout can therefore not exhaust the memory of the caller (the
+/// MCP server).
+#[derive(Debug, Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    omitted: u64,
+    head_limit: usize,
+    tail_limit: usize,
+}
+
+impl Capture {
+    fn new(head_limit: usize, tail_limit: usize) -> Self {
+        Self {
+            head_limit,
+            tail_limit,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, mut data: &[u8]) {
+        if self.head.len() < self.head_limit {
+            let take = data.len().min(self.head_limit - self.head.len());
+            self.head.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        if data.is_empty() {
+            return;
+        }
+        self.tail.extend_from_slice(data);
+        // Trim in batches (at twice the limit) so the copy is amortised.
+        if self.tail.len() > self.tail_limit.saturating_mul(2).max(1) {
+            let cut = self.tail.len() - self.tail_limit;
+            self.tail.drain(..cut);
+            self.omitted += cut as u64;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len() + 64);
+        bytes.extend_from_slice(&self.head);
+        let mut tail = self.tail.as_slice();
+        let omitted = self.omitted + tail.len().saturating_sub(self.tail_limit) as u64;
+        if omitted > 0 {
+            tail = &tail[tail.len().saturating_sub(self.tail_limit)..];
+            bytes.extend_from_slice(format!("\n...[anvil: {omitted} bytes of output omitted]...\n").as_bytes());
+        }
+        bytes.extend_from_slice(tail);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The last `max` bytes (for progress ticks, without copying everything).
+    fn last_bytes(&self, max: usize) -> String {
+        let src = if self.tail.is_empty() { &self.head } else { &self.tail };
+        String::from_utf8_lossy(&src[src.len().saturating_sub(max)..]).into_owned()
+    }
+}
+
+type SharedBuf = Arc<Mutex<Capture>>;
 
 /// Drain `pipe` on a background thread into a shared buffer; `done` fires at EOF.
 fn pump(pipe: Option<Box<dyn Read + Send>>, done: mpsc::Sender<()>) -> SharedBuf {
-    let buf: SharedBuf = Arc::default();
+    let buf: SharedBuf = Arc::new(Mutex::new(Capture::new(CAPTURE_HEAD_BYTES, CAPTURE_TAIL_BYTES)));
     let sink = Arc::clone(&buf);
     thread::spawn(move || {
         if let Some(mut p) = pipe {
@@ -116,10 +181,7 @@ fn pump(pipe: Option<Box<dyn Read + Send>>, done: mpsc::Sender<()>) -> SharedBuf
             loop {
                 match p.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => sink
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&chunk[..n]),
+                    Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
@@ -131,7 +193,11 @@ fn pump(pipe: Option<Box<dyn Read + Send>>, done: mpsc::Sender<()>) -> SharedBuf
 }
 
 fn snapshot(buf: &SharedBuf) -> String {
-    String::from_utf8_lossy(&buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    buf.lock().unwrap_or_else(|e| e.into_inner()).text()
+}
+
+fn snapshot_tail(buf: &SharedBuf) -> String {
+    buf.lock().unwrap_or_else(|e| e.into_inner()).last_bytes(4096)
 }
 
 /// Spawn `cmd` with stdin closed and stdout/stderr captured; kill its whole
@@ -230,9 +296,9 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
             if now >= next_tick {
                 next_tick = now + opts.tick_every;
                 // Prefer stderr (cargo/cmake progress), then stdout (ninja `[n/m]`).
-                let err_text = snapshot(&err);
+                let err_text = snapshot_tail(&err);
                 let line = match last_line(&err_text) {
-                    "" => snapshot(&out),
+                    "" => snapshot_tail(&out),
                     l => l.to_string(),
                 };
                 tick(now - started, last_line(&line));
@@ -262,6 +328,28 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_is_bounded_and_keeps_head_and_tail() {
+        let mut c = Capture::new(8, 8);
+        c.push(b"0123");
+        assert_eq!(c.text(), "0123");
+        c.push(b"4567ab");
+        assert_eq!(c.text(), "01234567ab", "nothing dropped below the limits");
+        for _ in 0..1000 {
+            c.push(b"xxxxxxxx");
+        }
+        c.push(b"THE-END!");
+        assert!(c.head.len() + c.tail.len() <= 8 + 16, "bounded: {c:?}");
+        let text = c.text();
+        assert!(text.starts_with("01234567\n...[anvil: "), "{text}");
+        assert!(text.ends_with("]...\nTHE-END!"), "{text}");
+        assert!(
+            text.contains(&format!("{} bytes of output omitted", 2 + 8000)),
+            "{text}"
+        );
+        assert_eq!(c.last_bytes(4), "END!");
+    }
 
     #[test]
     fn tail_keeps_last_lines() {

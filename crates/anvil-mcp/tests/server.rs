@@ -26,6 +26,30 @@ fn run_session(registry: &ToolRegistry, requests: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn invalid_utf8_line_gets_a_parse_error_and_the_session_continues() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let mut input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+    input.extend_from_slice(b"\xff\xfe garbage\n");
+    input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+    let mut output = Vec::new();
+    serve_stdio(&mut Cursor::new(input), &mut output, &registry).unwrap();
+    let responses: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[1]["error"]["code"], -32700);
+    assert_eq!(responses[2]["id"], 2, "the session survived the bad line");
+}
+
 fn parse_tool_payload(resp: &Value) -> (Value, bool) {
     let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();

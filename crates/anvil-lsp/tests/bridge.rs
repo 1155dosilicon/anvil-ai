@@ -6,7 +6,21 @@ use std::process::Command;
 use std::time::Duration;
 
 use anvil_core::InstallLayout;
-use anvil_lsp::{LanguageKind, LspPool, ServerCommand};
+use anvil_lsp::{DiagnosticsResult, LanguageKind, LspPool, ServerCommand};
+
+/// Call `query` until `done` accepts its result (at most 4 times), like an agent
+/// that is told to call again while the language server is still loading.
+fn poll<T>(mut query: impl FnMut() -> T, done: impl Fn(&T) -> bool) -> T {
+    let mut last = query();
+    for _ in 0..3 {
+        if done(&last) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        last = query();
+    }
+    last
+}
 
 const MOCK_LSP_SRC: &str = r#"
 use std::io::{self, BufRead, BufReader, Write};
@@ -474,15 +488,21 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
     let pool = LspPool::new(layout, Some(ws.clone()));
 
     // Bug A: real rust-analyzer flycheck reports `unused variable: x` at 6:9.
-    let diags = pool.diagnostics(&file, Some(Duration::from_secs(15))).unwrap();
+    let unused_x = |d: &anvil_lsp::DiagnosticItem| {
+        d.severity == "warning"
+            && d.code.as_deref() == Some("unused_variables")
+            && d.line == 6
+            && d.col == 9
+            && d.message.contains("unused variable")
+    };
+    // A cold rust-analyzer (std sysroot not cached yet, busy machine) may still be
+    // loading when the wait ends: call again, as agents are told to.
+    let diags = poll(
+        || pool.diagnostics(&file, Some(Duration::from_secs(15))).unwrap(),
+        |d| d.items.iter().any(unused_x),
+    );
     assert!(
-        diags.items.iter().any(|d| {
-            d.severity == "warning"
-                && d.code.as_deref() == Some("unused_variables")
-                && d.line == 6
-                && d.col == 9
-                && d.message.contains("unused variable")
-        }),
+        diags.items.iter().any(unused_x),
         "expected unused_variables warning at 6:9 from real rust-analyzer, got: {diags:?}"
     );
 
@@ -504,12 +524,13 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
         "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let _x = 5;\n    println!(\"{}\", add(2, 3));\n}\n",
     )
     .unwrap();
-    let diags_after = pool.diagnostics(&file, Some(Duration::from_secs(15))).unwrap();
+    let cleared = |d: &DiagnosticsResult| !d.items.iter().any(|d| d.code.as_deref() == Some("unused_variables"));
+    let diags_after = poll(
+        || pool.diagnostics(&file, Some(Duration::from_secs(15))).unwrap(),
+        cleared,
+    );
     assert!(
-        !diags_after
-            .items
-            .iter()
-            .any(|d| d.code.as_deref() == Some("unused_variables")),
+        cleared(&diags_after),
         "expected unused_variables warning to clear after fix, got: {diags_after:?}"
     );
 
@@ -554,14 +575,18 @@ fn real_servers_rename_code_actions_and_readiness() {
     std::fs::write(&util, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n").unwrap();
 
     let pool = LspPool::new(layout.clone(), Some(ws.clone()));
-    // First query on a cold server: waits for `quiescent` instead of answering null.
-    let hover = pool.hover(&main, 3, 23).unwrap();
+    // First query on a cold server: waits for `quiescent` instead of answering null
+    // (on a busy machine the wait can end first: then `busy` says so and agents retry).
+    let hover = poll(
+        || pool.hover(&main, 3, 23).unwrap(),
+        |h| h.as_ref().is_some_and(|h| h.contents.contains("fn add")),
+    );
     assert!(
         hover.as_ref().is_some_and(|h| h.contents.contains("fn add")),
         "cold hover: {hover:?} (busy: {:?})",
         pool.busy(&main)
     );
-    assert_eq!(pool.busy(&main), None);
+    assert_eq!(poll(|| pool.busy(&main), Option::is_none), None);
 
     let preview = pool.rename(&main, 3, 23, "sum", false).unwrap();
     assert!(!preview.applied && preview.total_edits >= 2, "{preview:?}");

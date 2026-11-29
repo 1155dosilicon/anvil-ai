@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use anvil_core::hash::is_sha256_hex;
+use anvil_core::paths::{is_safe_component, is_safe_relative_path};
 use anvil_core::Platform;
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +27,11 @@ pub enum UpstreamLayout {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamArtifact {
     pub url: String,
+    /// File name in the download cache (a single path component).
     pub filename: String,
     pub layout: UpstreamLayout,
+    /// Expected SHA-256 of the download. Every built-in artifact is pinned to the
+    /// checksum its upstream publishes; without one, integrity relies on HTTPS only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }
@@ -90,7 +95,73 @@ impl RecipeBook {
                 book.schema_version
             )));
         }
+        book.validate()
+            .map_err(|msg| BundleError::InvalidRecipe(format!("{}: {msg}", path.display())))?;
         Ok(book)
+    }
+
+    /// Reject recipes that could write outside the download cache or the drive
+    /// (`filename`, `archive_name`), install outside `ANVIL_HOME` (`target_subdir`)
+    /// or inject TOML into the crate-fetch manifests (crate names, features).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for b in &self.bundles {
+            let what = format!("bundle '{}'", b.id);
+            check(is_safe_component(&b.id), || format!("invalid bundle id '{}'", b.id))?;
+            check(is_safe_component(&b.archive_name), || {
+                format!("{what}: archive_name '{}' must be a plain file name", b.archive_name)
+            })?;
+            check(is_safe_relative_path(&b.target_subdir), || {
+                format!("{what}: unsafe target_subdir '{}'", b.target_subdir)
+            })?;
+            for a in &b.artifacts {
+                check(is_safe_component(&a.filename), || {
+                    format!("{what}: artifact filename '{}' must be a plain file name", a.filename)
+                })?;
+                check(a.url.starts_with("https://") || a.url.starts_with("http://"), || {
+                    format!("{what}: artifact url '{}' must be http(s)", a.url)
+                })?;
+                if let Some(sha) = &a.sha256 {
+                    check(is_sha256_hex(sha), || {
+                        format!("{what}: sha256 of '{}' must be 64 hex characters", a.filename)
+                    })?;
+                }
+            }
+        }
+        if let Some(c) = &self.crates {
+            check(is_safe_component(&c.id), || {
+                format!("invalid crates bundle id '{}'", c.id)
+            })?;
+            check(is_safe_component(&c.archive_name), || {
+                format!("crates: archive_name '{}' must be a plain file name", c.archive_name)
+            })?;
+            check(is_safe_relative_path(&c.target_subdir), || {
+                format!("crates: unsafe target_subdir '{}'", c.target_subdir)
+            })?;
+            let token = |s: &str, extra: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || "-_".contains(ch) || extra.contains(ch))
+            };
+            for t in &c.targets {
+                check(token(t, "."), || format!("crates: invalid target '{t}'"))?;
+            }
+            for spec in &c.crates {
+                check(token(&spec.name, ""), || {
+                    format!("crates: invalid crate name '{}'", spec.name)
+                })?;
+                if let Some(v) = &spec.version {
+                    check(token(v, ".*^~=<>, +"), || {
+                        format!("crates: invalid version requirement '{v}' for '{}'", spec.name)
+                    })?;
+                }
+                for f in &spec.features {
+                    check(token(f, "/+."), || {
+                        format!("crates: invalid feature '{f}' for '{}'", spec.name)
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Built-in default upstream recipe for Windows x86_64.
@@ -117,9 +188,9 @@ impl RecipeBook {
         .into_iter()
         .map(|filename| UpstreamArtifact {
             url: format!("{rust_dist}/{filename}"),
+            sha256: pinned(RUST_SHA256, &filename),
             filename,
             layout: UpstreamLayout::RustComponent,
-            sha256: None,
         })
         .collect();
 
@@ -138,7 +209,7 @@ impl RecipeBook {
                         ),
                         filename: format!("llvm-mingw-{llvm_mingw_tag}-ucrt-x86_64.zip"),
                         layout: UpstreamLayout::StripTopDir,
-                        sha256: None,
+                        sha256: Some(LLVM_MINGW_SHA256.into()),
                     }],
                 },
                 BundleRecipe {
@@ -162,7 +233,7 @@ impl RecipeBook {
                             ),
                             filename: format!("cmake-{cmake_ver}-windows-x86_64.zip"),
                             layout: UpstreamLayout::StripTopDir,
-                            sha256: None,
+                            sha256: Some(CMAKE_SHA256.into()),
                         },
                         UpstreamArtifact {
                             url: format!(
@@ -170,7 +241,7 @@ impl RecipeBook {
                             ),
                             filename: format!("ninja-{ninja_ver}-win.zip"),
                             layout: UpstreamLayout::IntoBin,
-                            sha256: None,
+                            sha256: Some(NINJA_SHA256.into()),
                         },
                     ],
                 },
@@ -186,6 +257,64 @@ impl RecipeBook {
             .filter(|b| only.is_empty() || only.iter().any(|id| id == &b.id))
             .collect()
     }
+}
+
+fn check(ok: bool, msg: impl FnOnce() -> String) -> std::result::Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(msg())
+    }
+}
+
+/// Upstream SHA-256 of the built-in Rust components (`<url>.sha256` on static.rust-lang.org).
+const RUST_SHA256: &[(&str, &str)] = &[
+    (
+        "rustc-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "d22d212fae56034ed225dc690816add8c5c66e79ef9b1bf2099487abec7a7e35",
+    ),
+    (
+        "cargo-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "bd14749fe374b07fec634468ca97030abe0fbe881ac5bbee4b526ece1a17d09c",
+    ),
+    (
+        "rust-std-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "3a0f58898d137dd68c8cfc3533989914420d7f4135cde62fbefec2d9a83058d6",
+    ),
+    (
+        "clippy-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "ddb7236296386ef5ce56a45e0620d8a70ababc35827dd85d5821bd62b3bcf784",
+    ),
+    (
+        "rustfmt-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "afd648c7ae9855adf942804d8ad41ff31b0d9636e9347c26ea45ea0211400fa2",
+    ),
+    (
+        "rust-analyzer-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "bccc163c630c22cd4822e5717df473fcae11b0ae815aeed7fad553ffd4a54637",
+    ),
+    (
+        "rust-src-1.100.1.tar.xz",
+        "7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128",
+    ),
+    (
+        "rust-mingw-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "57952de9d26e918229a67875aac81729e18932592af6c21a2de1224594da63a6",
+    ),
+    (
+        "rust-std-1.100.1-x86_64-pc-windows-gnullvm.tar.xz",
+        "3bb7db0c0ccd10dd6f4c4f15929d0a0f7552e6972a3957121c3252d69369d3d7",
+    ),
+];
+/// GitHub release asset digest of `llvm-mingw-20261117-ucrt-x86_64.zip`.
+const LLVM_MINGW_SHA256: &str = "4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412";
+/// `cmake-4.5.0-SHA-256.txt` entry of `cmake-4.5.0-windows-x86_64.zip` (equal to its GitHub digest).
+const CMAKE_SHA256: &str = "301b1728317ccd84e984b02e366a8293735bc5ac618757d3d8f58b578f062411";
+/// GitHub release asset digest of ninja v1.13.2 `ninja-win.zip`.
+const NINJA_SHA256: &str = "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65";
+
+fn pinned(table: &[(&str, &str)], filename: &str) -> Option<String> {
+    table.iter().find(|(f, _)| *f == filename).map(|(_, h)| h.to_string())
 }
 
 /// The offline crate set: what native Windows tools, CLIs, services, GUIs and tests
@@ -297,5 +426,59 @@ mod tests {
         let json = serde_json::to_string_pretty(&book).unwrap();
         let parsed: RecipeBook = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, book);
+    }
+
+    /// A version bump without updating the pinned checksums fails here, not at sync time.
+    #[test]
+    fn builtin_recipe_is_valid_and_every_download_is_pinned() {
+        let book = RecipeBook::builtin();
+        book.validate().unwrap();
+        for b in &book.bundles {
+            for a in &b.artifacts {
+                assert!(
+                    a.sha256.as_deref().is_some_and(is_sha256_hex),
+                    "{}: no pinned sha256 for {}",
+                    b.id,
+                    a.filename
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_recipes_cannot_escape_their_directories() {
+        let base = RecipeBook::builtin();
+        let variants: Vec<fn(&mut RecipeBook)> = vec![
+            |b| b.bundles[0].artifacts[0].filename = r"..\..\Startup\evil.exe".into(),
+            |b| b.bundles[0].artifacts[0].filename = "C:evil.exe".into(),
+            |b| b.bundles[0].archive_name = "../../evil.tar.zst".into(),
+            |b| b.bundles[0].target_subdir = r"..\outside".into(),
+            |b| b.bundles[0].artifacts[0].url = "file:///C:/Windows/win.ini".into(),
+            |b| b.bundles[0].artifacts[0].sha256 = Some("abc".into()),
+            |b| b.crates.as_mut().unwrap().crates[0].name = "serde = \"1\"\n[build-dependencies]\nx".into(),
+            |b| b.crates.as_mut().unwrap().crates[0].features = vec!["derive\"]".into()],
+            |b| b.crates.as_mut().unwrap().archive_name = r"..\crates.tar.zst".into(),
+        ];
+        for (i, mutate) in variants.iter().enumerate() {
+            let mut book = base.clone();
+            mutate(&mut book);
+            assert!(book.validate().is_err(), "case {i} should be rejected");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("recipe.json");
+        let mut evil = base.clone();
+        variants[0](&mut evil);
+        std::fs::write(&file, serde_json::to_string(&evil).unwrap()).unwrap();
+        assert!(matches!(RecipeBook::load(&file), Err(BundleError::InvalidRecipe(_))));
+        std::fs::write(&file, serde_json::to_string(&base).unwrap()).unwrap();
+        assert_eq!(RecipeBook::load(&file).unwrap(), base);
+
+        // Version requirements and feature syntax Cargo accepts stay valid.
+        let mut ok = base.clone();
+        let c = &mut ok.crates.as_mut().unwrap().crates[0];
+        c.version = Some(">=1.0, <2".into());
+        c.features = vec!["serde/derive".into(), "std".into()];
+        ok.validate().unwrap();
     }
 }
