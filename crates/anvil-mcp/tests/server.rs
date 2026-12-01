@@ -324,7 +324,7 @@ fn rust_cargo_reports_anvil_toolchain_without_path_warning() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let mut cmd = std::process::Command::new(rustc);
     cmd.args(["--edition", "2021", "-C", "debuginfo=0"]);
-    if cfg!(all(windows, target_env = "gnu")) {
+    if cfg!(all(windows, target_env = "gnu", not(target_abi = "llvm"))) {
         cmd.args(["-C", "link-self-contained=yes"]);
     }
     let status = cmd
@@ -371,7 +371,7 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let mut cmd = std::process::Command::new(rustc);
     cmd.args(["--edition", "2021", "-C", "debuginfo=0"]);
-    if cfg!(all(windows, target_env = "gnu")) {
+    if cfg!(all(windows, target_env = "gnu", not(target_abi = "llvm"))) {
         cmd.args(["-C", "link-self-contained=yes"]);
     }
     let status = cmd
@@ -544,7 +544,7 @@ fn cc_build_single_cpp_file_defaults_to_static_unless_sanitized_or_disabled() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let mut cmd = std::process::Command::new(rustc);
     cmd.args(["--edition", "2021", "-C", "debuginfo=0"]);
-    if cfg!(all(windows, target_env = "gnu")) {
+    if cfg!(all(windows, target_env = "gnu", not(target_abi = "llvm"))) {
         cmd.args(["-C", "link-self-contained=yes"]);
     }
     let status = cmd

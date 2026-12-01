@@ -101,6 +101,7 @@ pub fn prepare_command(
     if tool.name == "rustc" {
         cmd.args(rustc_dlltool_args(layout, args));
         cmd.args(rustc_crt_static_args(layout, args));
+        cmd.args(rustc_gnu_self_contained_args(layout, args));
     }
     if tool.name == "cargo" {
         if let Some((k, v)) = crate::net::cargo_offline_env(layout, args) {
@@ -346,6 +347,31 @@ pub fn rustc_crt_static_args(layout: &InstallLayout, args: &[OsString]) -> Vec<O
         return Vec::new();
     }
     vec![OsString::from("-C"), OsString::from("target-feature=+crt-static")]
+}
+
+/// `-C link-self-contained=yes` for `rustc` builds for `windows-gnu` that do not choose
+/// `link-self-contained` themselves.
+///
+/// Cargo builds already get it from [`GNU_RUSTFLAGS_VAR`], except when `RUSTFLAGS` is set
+/// (Cargo then ignores per-target `RUSTFLAGS`). Direct `rustc --target x86_64-pc-windows-gnu`
+/// calls also need it because [`prepare_command`] puts [`gnu_self_contained_bin`] on `PATH`,
+/// which makes `rustc` detect `x86_64-w64-mingw32-gcc` and disable self-contained linking,
+/// failing to locate `crt2.o` and `-lmsvcrt`.
+pub fn rustc_gnu_self_contained_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
+    let user_choice = args
+        .windows(2)
+        .any(|w| w[0] == "-C" && w[1].to_string_lossy().starts_with("link-self-contained"))
+        || args
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("-Clink-self-contained"));
+    if user_choice
+        || is_version_probe(args)
+        || !compiles_for_gnu(layout, args)
+        || !has_windows_gnu_self_contained(layout)
+    {
+        return Vec::new();
+    }
+    vec![OsString::from("-C"), OsString::from("link-self-contained=yes")]
 }
 
 /// Preserve user-supplied `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` while
@@ -777,6 +803,38 @@ mod tests {
     }
 
     #[test]
+    fn gnu_builds_get_link_self_contained_unless_chosen() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let (_d, llvm) = rust_layout(GNULLVM_TRIPLE);
+        assert_eq!(
+            rustc_gnu_self_contained_args(&llvm, &os(&["--target", GNU_TRIPLE, "main.rs"])),
+            os(&["-C", "link-self-contained=yes"])
+        );
+        assert_eq!(
+            rustc_gnu_self_contained_args(&llvm, &os(&["--target", GNU_TRIPLE, "link-self-contained.rs"])),
+            os(&["-C", "link-self-contained=yes"]),
+            "source filename containing link-self-contained is not a codegen flag"
+        );
+        for none in [
+            &["main.rs"][..],
+            &["--target", GNU_TRIPLE, "-C", "link-self-contained=no", "main.rs"],
+            &["--target", GNU_TRIPLE, "-Clink-self-contained=yes", "main.rs"],
+            &["--target", GNULLVM_TRIPLE, "main.rs"],
+            &["-vV"],
+            &[],
+        ] {
+            assert!(rustc_gnu_self_contained_args(&llvm, &os(none)).is_empty(), "{none:?}");
+        }
+        // gnu host: default target gets it; explicit gnullvm does not.
+        let (_d, gnu) = rust_layout(GNU_TRIPLE);
+        assert_eq!(
+            rustc_gnu_self_contained_args(&gnu, &os(&["main.rs"])),
+            os(&["-C", "link-self-contained=yes"])
+        );
+        assert!(rustc_gnu_self_contained_args(&gnu, &os(&["--target", GNULLVM_TRIPLE, "main.rs"])).is_empty());
+    }
+
+    #[test]
     fn rustc_keeps_llvm_on_path_for_gnullvm_and_strips_it_for_gnu() {
         let (_d, layout) = rust_layout(GNULLVM_TRIPLE);
         let llvm_bin = layout.toolchain_dir("llvm").join("bin");
@@ -811,6 +869,11 @@ mod tests {
         assert_eq!(
             std::env::split_paths(&path).next(),
             Some(gnu_self_contained_bin(&layout))
+        );
+        let cmd_args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            cmd_args.windows(2).any(|w| w == ["-C", "link-self-contained=yes"]),
+            "gnu build via rustc shim must inject -C link-self-contained=yes: {cmd_args:?}"
         );
     }
 

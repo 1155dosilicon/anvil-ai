@@ -165,7 +165,7 @@ impl ToolRegistry {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "smoke_test": { "type": "boolean", "description": "Compile hello-world smoke tests in C, C++ (-static), Rust, Rust raw-dylib and Rust gnullvm and run them with a clean system PATH to catch missing DLLs (default false)." },
+                        "smoke_test": { "type": "boolean", "description": "Compile smoke-test programs in C, C++ (standalone), Rust, Rust + C (UCRT), Rust raw-dylib and Rust gnu/gnullvm and run them with a clean system PATH to catch missing DLLs and CRT mismatches (default false)." },
                         "verbose": { "type": "boolean", "description": "Full report: every tool with version and path, every agent config file (default false)." }
                     }
                 }

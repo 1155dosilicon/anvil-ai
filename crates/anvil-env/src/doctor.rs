@@ -120,7 +120,7 @@ pub struct ToolCheck {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SmokeTest {
-    /// `c`, `c++`, `rust`, `rust-raw-dylib` or `rust-gnullvm`.
+    /// `c`, `c++`, `rust`, `rust+c`, `rust-raw-dylib`, `rust-gnu` or `rust-gnullvm`.
     pub language: String,
     pub status: Status,
     pub compiler: Option<PathBuf>,
@@ -578,10 +578,10 @@ fn run_smoke_case(opts: &DoctorOptions, case: &SmokeCase, dir: &Path) -> SmokeTe
         args.push(src.clone().into_os_string());
         compile.args(crate::dispatch::rustc_dlltool_args(&opts.layout, &args));
         compile.args(crate::dispatch::rustc_crt_static_args(&opts.layout, &args));
+        compile.args(crate::dispatch::rustc_gnu_self_contained_args(&opts.layout, &args));
         if crate::dispatch::has_windows_gnu_self_contained(&opts.layout)
             && crate::dispatch::compiles_for_gnu(&opts.layout, &args)
         {
-            compile.args(["-C", "link-self-contained=yes"]);
             env.strip_dir_from_path(&opts.layout.toolchain_dir("llvm").join("bin"));
             env.prepend_dir_to_path(&crate::dispatch::gnu_self_contained_bin(&opts.layout));
         }

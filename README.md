@@ -110,7 +110,7 @@ Todos os números de linha e coluna são **1-based** (como em compiladores e edi
 
 | Tool | Descrição |
 | :--- | :--- |
-| `anvil_doctor` | Verifica toolchains, versões e agentes (resumo só com problemas; `verbose: true` para tudo) e, opcionalmente, compila/executa smoke-tests em C, C++ standalone, Rust, Rust `raw-dylib` e Rust `gnullvm` sob `PATH` limpo. |
+| `anvil_doctor` | Verifica toolchains, versões e agentes (resumo só com problemas; `verbose: true` para tudo) e, opcionalmente, compila/executa smoke-tests em C, C++ standalone, Rust, Rust + C (UCRT), Rust `raw-dylib` e alvos `gnu`/`gnullvm` sob `PATH` limpo. |
 | `rust_cargo` | `check`, `build`, `test`, `clippy`, `fmt_check` ou `fmt`. Diagnósticos com `label` ("expected `String`, found `i32`"), `notes` (help/note) e `fixes` (substituição exata); `fmt_check` devolve um diagnóstico por trecho fora do padrão com o diff em `notes`. Em `test`, resultado estruturado em `tests` (falhas com mensagem do panic, arquivo/linha e saída impressa). |
 | `cc_build` | CMake + Ninja (gera `compile_commands.json` para o `clangd`) ou `files: [...]` compilados direto com Clang. Builds novos recebem `-Wall -Wextra` e fix-its do Clang (e `-g` mesmo com `-O`); C++ sai standalone por padrão (libc++ estática + `-static`), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON` (`static_link: true\|false` força ou desliga), e avisa em `warnings` quando o `.exe` gerado não é standalone. Erros de compilação, **de link** (`code: "linker"`) e do CMake viram diagnósticos. |
 | `cc_test` | Compila o projeto CMake e roda o CTest (`--output-on-failure`), com falhas estruturadas em `tests`. |

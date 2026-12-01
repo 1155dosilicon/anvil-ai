@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- **Direct `rustc` and `RUSTFLAGS` builds for `x86_64-pc-windows-gnu`:** the `rustc` shim now injects `-C link-self-contained=yes` when compiling for `*-windows-gnu` (unless the caller already sets `link-self-contained`). Previously, only `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` carried it, so direct `rustc --target x86_64-pc-windows-gnu` invocations and Cargo builds with `RUSTFLAGS` set failed with `ld: cannot find crt2.o` / `-lmsvcrt` because `gnu_self_contained_bin` on `PATH` caused `rustc` to disable self-contained linking. `anvil doctor --smoke-test` now reuses the same helper as the shim so the two cannot drift.
+- **Self-hosted workspace tests on `gnullvm`:** integration test helpers (`anvil-cli`, `anvil-lsp`, `anvil-mcp`) gated `-C link-self-contained=yes` on `cfg!(target_env = "gnu")`, which also matches `x86_64-pc-windows-gnullvm` (`target_abi = "llvm"`) and mixed Rust's `self-contained/crt2.o` with `llvm-mingw`'s `libmingw32.a` (`undefined symbol: _gnu_exception_handler`). Narrowed the guard to `not(target_abi = "llvm")` so `cargo test --workspace` passes under Anvil's own `gnullvm` toolchain.
+- **Docs and CLI/MCP help:** updated `anvil doctor --smoke-test` descriptions (CLI `--help`, MCP `anvil_doctor` schema, and `README.md`) to reflect all 7 smoke cases (`c`, `c++` standalone without `-static`, `rust`, `rust+c`, `rust-raw-dylib`, `rust-gnu`, `rust-gnullvm`), and documented the `rustc` shim's `link-self-contained=yes` behavior in the `rust-systems` skill.
+
 ## 0.4.0
 
 Toolchain interoperability release, from an external compatibility matrix (Rust + C/C++ via `cc`, MSVC DLLs and static libraries, CMake deliverables, drivers, LSP, process control) that found 16 problems while `anvil doctor --smoke-test` still reported `healthy`.

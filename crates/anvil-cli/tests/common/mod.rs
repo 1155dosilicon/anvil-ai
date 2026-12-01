@@ -70,7 +70,7 @@ pub fn dummy_tool() -> &'static Path {
         let staging = dir.join(format!("dummy-{hash}-{}{EXE}", std::process::id()));
         let mut cmd = Command::new(rustc());
         cmd.args(["--edition", "2021", "-C", "debuginfo=0"]);
-        if cfg!(target_env = "gnu") {
+        if cfg!(all(target_env = "gnu", not(target_abi = "llvm"))) {
             cmd.args(["-C", "link-self-contained=yes"]);
         }
         let status = cmd

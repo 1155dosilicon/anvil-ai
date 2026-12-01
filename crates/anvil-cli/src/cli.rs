@@ -137,7 +137,7 @@ pub struct DoctorArgs {
     /// Install directory to check.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// Also compile hello-world programs in C, C++ (-static), Rust, Rust raw-dylib and Rust gnullvm and run them with a clean system PATH.
+    /// Also compile smoke-test programs in C, C++ (standalone), Rust, Rust + C (UCRT), Rust raw-dylib and Rust gnu/gnullvm and run them with a clean system PATH.
     #[arg(long)]
     pub smoke_test: bool,
     /// Machine-readable output: stdout contains only a JSON document.

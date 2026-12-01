@@ -377,7 +377,7 @@ fn compile_rust_bin(dir: &Path, name: &str, src_code: &str) -> PathBuf {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let mut cmd = Command::new(rustc);
     cmd.args(["--edition", "2021"]);
-    if cfg!(all(windows, target_env = "gnu")) {
+    if cfg!(all(windows, target_env = "gnu", not(target_abi = "llvm"))) {
         cmd.args(["-C", "link-self-contained=yes"]);
     }
     let status = cmd

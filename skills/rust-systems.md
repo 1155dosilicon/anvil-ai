@@ -106,12 +106,18 @@ profile or Windows Registry. Run one test:
     `CXXSTDLIB_x86_64_pc_windows_gnullvm=static:-bundle=c++`): no `libc++.dll`.
     Set `CXXSTDLIB` yourself to change it.
 - **Legacy target: `x86_64-pc-windows-gnu`** (`--target x86_64-pc-windows-gnu`):
-  - Still installed (self-contained MinGW, `-C link-self-contained=yes`), but it
+  - Still installed (self-contained MinGW: `-C link-self-contained=yes` is
+    injected automatically by both the `rustc` shim and Cargo, including for
+    direct `rustc` calls and builds with custom `RUSTFLAGS`), but it
     links **msvcrt.dll** while C compiled by Anvil's `clang` uses UCRT. Mixing
     them breaks: `stat`/`fstat`/`mbrtowc`/`_dupenv_s` do not link, `strtod` of
     hex floats and `inf` returns 0 silently, memory from an MSVC `/MD` DLL
     crashes in `free`, and C++ fails with `cannot find -lc++`. Use it only for
     pure Rust, or C that avoids those functions.
+  - Note: `cfg(target_env = "gnu")` is true on both `gnu` and `gnullvm`; use
+    `cfg(all(target_env = "gnu", not(target_abi = "llvm")))` to match only
+    legacy `windows-gnu`, and do not pass `-C link-self-contained=yes` on
+    `gnullvm` (its bundled `crt2.o` mismatches `llvm-mingw`'s `libmingw32.a`).
 - Interop with MSVC: a Rust `cdylib` built by Anvil loads in MSVC programs and
   Python `ctypes`; MSVC DLLs are usable from Rust. MSVC **static** libraries
   (`.lib` built with `/MD`/`/MT`) need MSVC's own CRT pieces (`OLDNAMES`,
