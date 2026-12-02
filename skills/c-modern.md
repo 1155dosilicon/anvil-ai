@@ -93,10 +93,12 @@ Without CMake, write `compile_flags.txt` with one flag per line:
   a manifest with `longPathAware` (`windres`-compiled `.rc` with an
   `RT_MANIFEST`); prefer short build directories.
 - MSVC interop: DLLs built by MSVC link fine (`clang main.c vendor.lib`, the
-  import library). MSVC **static** libraries do not: `/MD` objects want
-  `OLDNAMES` and the `/GS` support (`__security_cookie`, `__GSHandlerCheck`),
-  `/MT` ones `LIBCMT`, `/GL` ones are LTCG bitcode. Ask for a DLL, or for a
-  `/GS- /Zl` build without LTCG.
+  import library; if you only have `vendor.dll`, generate an import lib with
+  `gendef vendor.dll` followed by `llvm-lib /def:vendor.def /machine:x64 /out:vendor.lib`
+  or `llvm-dlltool -d vendor.def -l libvendor.a -m i386:x86-64`). MSVC **static**
+  libraries do not: `/MD` objects want `OLDNAMES` and the `/GS` support
+  (`__security_cookie`, `__GSHandlerCheck`), `/MT` ones `LIBCMT`, `/GL` ones are
+  LTCG bitcode. Ask for a DLL, or for a `/GS- /Zl` build without LTCG.
 
 ## Kernel-mode drivers (WDM, build and inspect only)
 

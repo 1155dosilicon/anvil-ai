@@ -118,6 +118,10 @@ pub struct InstallArgs {
     /// Re-extract bundles even if the same version is already installed.
     #[arg(long)]
     pub force: bool,
+    /// Update an existing installation in place (anvil.exe, shims, toolchain config,
+    /// skills and agents) without needing a USB drive or manifest.json.
+    #[arg(long, conflicts_with_all = ["from", "only", "force"])]
+    pub refresh: bool,
     /// Do not configure AI agents (MCP server + skills).
     #[arg(long, conflicts_with = "all_agents")]
     pub skip_agents: bool,
@@ -481,6 +485,8 @@ mod tests {
         let cli = Cli::try_parse_from(["anvil", "skills", "read", "rust-systems", "--json"]).unwrap();
         assert_eq!(cli.command.name(), "skills read");
         assert!(Cli::try_parse_from(["anvil", "install", "--skip-agents", "--all-agents"]).is_err());
+        assert!(Cli::try_parse_from(["anvil", "install", "--refresh", "--yes", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "install", "--refresh", "--from", "E:\\"]).is_err());
         assert!(Cli::try_parse_from(["anvil", "uninstall", "--keep-agents", "--yes"]).is_ok());
     }
 

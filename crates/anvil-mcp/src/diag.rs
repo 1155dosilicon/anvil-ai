@@ -82,7 +82,7 @@ impl CompilerDiagnostic {
             && self.message == other.message
     }
 
-    fn push_note(&mut self, note: String) {
+    pub(crate) fn push_note(&mut self, note: String) {
         if self.notes.len() < MAX_NOTES && !self.notes.contains(&note) {
             self.notes.push(note);
         }
@@ -260,6 +260,16 @@ pub fn parse_rustc_message(msg: &Value) -> Option<CompilerDiagnostic> {
         d.fixes.extend(fixes);
     }
     d.fixes.dedup();
+    if d.level == "error" && d.message.starts_with("linking with ") && d.message.contains(" failed") {
+        let mut combined = d.message.clone();
+        for n in &d.notes {
+            combined.push('\n');
+            combined.push_str(n);
+        }
+        for hint in linker_error_hints(&combined) {
+            d.push_note(hint);
+        }
+    }
     Some(d)
 }
 
@@ -564,7 +574,106 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     if out.iter().any(|d| d.code.as_deref() == Some("linker")) {
         out.retain(|d| !(d.code.as_deref() == Some("driver") && d.message.starts_with("linker command failed")));
     }
+    for d in &mut out {
+        if d.code.as_deref() == Some("linker") {
+            let mut combined = d.message.clone();
+            for n in &d.notes {
+                combined.push('\n');
+                combined.push_str(n);
+            }
+            for hint in linker_error_hints(&combined) {
+                d.push_note(hint);
+            }
+        }
+    }
     out
+}
+
+/// Detect Windows-specific linker failure causes (MSVC static CRT, MSVC C++ name mangling,
+/// UCRT/msvcrt mismatch, kernel stack probe, locked `.exe`/`.dll`) and return actionable hints.
+pub fn linker_error_hints(text: &str) -> Vec<String> {
+    let mut hints = Vec::new();
+    let lower = text.to_ascii_lowercase();
+
+    // 1. MSVC C++ name mangling (`?foo@@YAHH@Z` or `__imp_?foo@@...`) in an undefined symbol.
+    let has_msvc_mangling = text.split_whitespace().any(|tok| {
+        let clean = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | '`'));
+        let sym = clean.strip_prefix("__imp_").unwrap_or(clean);
+        sym.starts_with('?') && sym.contains("@@")
+    });
+    if has_msvc_mangling {
+        hints.push(
+            "hint: MSVC C++ name mangling detected (?...@@...): MSVC and Clang/llvm-mingw use incompatible C++ ABIs (MSVC vs Itanium); expose an `extern \"C\"` boundary in a DLL or recompile the C++ library with Anvil's clang++".into(),
+        );
+    }
+
+    // 2. MSVC static library CRT / `/GS` security cookie / MSVC EH symbols.
+    let msvc_static_markers = [
+        "__security_cookie",
+        "__gshandlercheck",
+        "__cxxframehandler3",
+        "__cxxframehandler4",
+        "_cxxthrowexception",
+        "libcmt",
+        "oldnames",
+        "msvcprt",
+    ];
+    if msvc_static_markers.iter().any(|m| lower.contains(m)) {
+        hints.push(
+            "hint: MSVC static CRT/runtime symbol detected: MSVC static .lib files (/MD, /MT, /GS) are not link-compatible with llvm-mingw; use a DLL (+ `gendef`/`llvm-lib` to generate an import lib) or rebuild the static library with `/GS- /Zl` and without `/GL`".into(),
+        );
+    }
+
+    // 3. `link-self-contained=yes` on gnullvm (`_gnu_exception_handler`).
+    if lower.contains("_gnu_exception_handler") {
+        hints.push(
+            "hint: CRT startup mismatch (`_gnu_exception_handler`): do not pass `-C link-self-contained=yes` on `x86_64-pc-windows-gnullvm` (use it only on legacy `x86_64-pc-windows-gnu`)".into(),
+        );
+    }
+
+    // 4. UCRT vs msvcrt.dll mismatch (`windows-gnu` + Clang UCRT objects).
+    let crt_mismatch_markers = [
+        "__acrt_iob_func",
+        "__iob_func",
+        "__imp__stat64i32",
+        "__imp__fstat64i32",
+        "__imp__dupenv_s",
+    ];
+    if crt_mismatch_markers.iter().any(|m| lower.contains(m)) {
+        hints.push(
+            "hint: C runtime mismatch between msvcrt.dll and UCRT: Anvil's Clang and default Rust (`x86_64-pc-windows-gnullvm`) target UCRT, while legacy `x86_64-pc-windows-gnu` links msvcrt.dll; build both halves for UCRT".into(),
+        );
+    }
+
+    // 5. Kernel-mode / freestanding stack probe (`___chkstk_ms`).
+    if lower.contains("___chkstk_ms") || lower.contains("__chkstk_ms") {
+        hints.push(
+            "hint: undefined stack probe (`___chkstk_ms`): for kernel-mode or `-nostdlib` builds, pass `-mno-stack-arg-probe` and keep stack frames small".into(),
+        );
+    }
+
+    // 6. Locked output binary (`Permission denied` / `Access is denied`).
+    if is_output_locked_message(&lower) {
+        hints.push(
+            "hint: output file is locked: stop any running instance of the program, or if Windows Defender is holding a transient lock, exclude the build directory with `Add-MpPreference`".into(),
+        );
+    }
+
+    hints
+}
+
+/// True when linker output indicates the output `.exe`/`.dll` could not be opened for writing.
+pub fn is_output_locked_message(lower: &str) -> bool {
+    let open_err = lower.contains("cannot open output file")
+        || lower.contains("failed to open")
+        || lower.contains("cannot open ")
+        || lower.contains("lnk1104");
+    let access_err = lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("process cannot access the file")
+        || lower.contains("os error 5")
+        || lower.contains("os error 32");
+    open_err && access_err
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,6 +1309,36 @@ mod tests {
         );
         assert_eq!(diags[3].code.as_deref(), Some("driver"));
         assert!(diags.iter().all(|d| !d.message.starts_with("linker command failed")));
+    }
+
+    #[test]
+    fn attaches_windows_linker_hints_for_msvc_crt_mangling_and_locks() {
+        let msvc_mangled = "ld.lld: error: undefined symbol: ?compute@@YAHHH@Z\n>>> referenced by main.o:(main)\n";
+        let d = parse_clang_diagnostics(msvc_mangled);
+        assert!(d[0].notes.iter().any(|n| n.contains("MSVC C++ name mangling")), "{d:?}");
+
+        let msvc_gs = "ld.lld: error: undefined symbol: __security_cookie\n>>> referenced by vendor.lib(a.obj)\n";
+        let d = parse_clang_diagnostics(msvc_gs);
+        assert!(d[0].notes.iter().any(|n| n.contains("MSVC static CRT")), "{d:?}");
+
+        let crt = "ld.lld: error: undefined symbol: __acrt_iob_func\n";
+        let d = parse_clang_diagnostics(crt);
+        assert!(d[0].notes.iter().any(|n| n.contains("msvcrt.dll and UCRT")), "{d:?}");
+
+        let gnullvm_sc = "ld.lld: error: undefined symbol: _gnu_exception_handler\n";
+        let d = parse_clang_diagnostics(gnullvm_sc);
+        assert!(
+            d[0].notes.iter().any(|n| n.contains("link-self-contained=yes")),
+            "{d:?}"
+        );
+
+        let chkstk = "ld.lld: error: undefined symbol: ___chkstk_ms\n";
+        let d = parse_clang_diagnostics(chkstk);
+        assert!(d[0].notes.iter().any(|n| n.contains("-mno-stack-arg-probe")), "{d:?}");
+
+        let locked = "ld.lld: error: failed to open app.exe: permission denied\n";
+        let d = parse_clang_diagnostics(locked);
+        assert!(d[0].notes.iter().any(|n| n.contains("output file is locked")), "{d:?}");
     }
 
     #[test]

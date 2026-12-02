@@ -12,6 +12,7 @@ use crate::dispatch::ToolEnv;
 use crate::process::{run_with_timeout, Captured};
 use crate::tools::{find_real_tool, managed_tool, ManagedTool};
 use crate::userenv::{user_env_configured, EnvMode};
+use crate::wincheck::{check_windows_env, defender_exclusion_hint, WindowsEnvCheck};
 use crate::winpath;
 
 #[derive(Debug, Clone)]
@@ -58,6 +59,7 @@ pub struct DoctorReport {
     pub install_dir: PathBuf,
     pub state: StateCheck,
     pub path: PathCheck,
+    pub windows: WindowsEnvCheck,
     pub tools: Vec<ToolCheck>,
     /// Empty unless smoke tests were requested.
     pub smoke_tests: Vec<SmokeTest>,
@@ -146,6 +148,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     }
 
     let path = check_path(opts, &mut warnings);
+    let windows = check_windows_env(layout, &opts.env_mode, &mut warnings);
     warnings.extend(crate::toolchain_config::check(layout));
     if let Some(dir) = crate::rustup::find_rustup_bin(layout) {
         warnings.push(format!(
@@ -178,12 +181,25 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     } else {
         Vec::new()
     };
-    for s in smoke_tests.iter().filter(|s| s.status == Status::Failed) {
-        errors.push(format!(
-            "{} smoke test failed: {}",
-            s.language,
-            s.detail.as_deref().unwrap_or("unknown error")
-        ));
+    let mut defender_suspect = false;
+    for s in &smoke_tests {
+        if s.status == Status::Failed {
+            let detail = s.detail.as_deref().unwrap_or("unknown error");
+            errors.push(format!("{} smoke test failed: {detail}", s.language));
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("access is denied")
+                || lower.contains("permission denied")
+                || lower.contains("os error 5")
+                || lower.contains("os error 32")
+            {
+                defender_suspect = true;
+            }
+        } else if s.language == "c" && s.status == Status::Ok && s.duration_ms >= 10_000 {
+            defender_suspect = true;
+        }
+    }
+    if defender_suspect {
+        warnings.push(defender_exclusion_hint(layout.root()));
     }
 
     DoctorReport {
@@ -193,6 +209,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         install_dir: layout.root().to_path_buf(),
         state,
         path,
+        windows,
         tools,
         smoke_tests,
         agents,
@@ -320,13 +337,24 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     winpath::entries_equal(&a.to_string_lossy(), &b.to_string_lossy())
 }
 
-/// Arguments that make a tool print its version and exit.
+/// Arguments that make a tool print its version/help and exit.
 fn version_args(tool: &str) -> &'static [&'static str] {
     match tool {
         // `llvm-rc --version` fails ("Exactly one input file should be provided").
-        "llvm-rc" => &["-h"],
+        // `gendef --version` treats `--version` as an input DLL filename.
+        "llvm-rc" | "gendef" => &["-h"],
+        // `llvm-lib` uses MSVC-style options; `-help` prints overview and exits 0.
+        "llvm-lib" => &["-help"],
+        // `llvm-dlltool` has no `--version`; `--help` prints overview (exits 1).
+        "llvm-dlltool" => &["--help"],
         _ => &["--version"],
     }
+}
+
+fn probe_succeeded(tool: &str, out: &Captured) -> bool {
+    out.success()
+        || (tool == "llvm-dlltool"
+            && (out.stdout.contains("OVERVIEW: llvm-dlltool") || out.stderr.contains("OVERVIEW: llvm-dlltool")))
 }
 
 fn check_tool(opts: &DoctorOptions, name: &str) -> ToolCheck {
@@ -365,7 +393,7 @@ fn check_tool(opts: &DoctorOptions, name: &str) -> ToolCheck {
     cmd.args(version_args(tool.name));
     ToolEnv::for_layout(layout).apply(&mut cmd);
     match run_with_timeout(&mut cmd, opts.probe_timeout) {
-        Ok(out) if out.success() => {
+        Ok(out) if probe_succeeded(tool.name, &out) => {
             check.status = Status::Ok;
             check.version = out.first_line();
         }

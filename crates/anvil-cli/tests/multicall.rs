@@ -137,3 +137,26 @@ fn anvil_name_runs_the_cli() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).starts_with("anvil "), "{}", stdout(&out));
 }
+
+#[test]
+fn anvil_binary_embeds_utf8_long_path_manifest() {
+    let bytes = std::fs::read(anvil_bin()).unwrap();
+    assert_eq!(&bytes[0..2], b"MZ");
+    let pe = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
+    // PE32+ optional header data directory #2 (Resource Table) RVA & Size must be non-zero.
+    let opt = pe + 4 + 20;
+    assert_eq!(u16::from_le_bytes(bytes[opt..opt + 2].try_into().unwrap()), 0x20B);
+    let rsrc_dir = opt + 112 + 2 * 8;
+    let rsrc_rva = u32::from_le_bytes(bytes[rsrc_dir..rsrc_dir + 4].try_into().unwrap());
+    let rsrc_size = u32::from_le_bytes(bytes[rsrc_dir + 4..rsrc_dir + 8].try_into().unwrap());
+    assert!(rsrc_rva > 0 && rsrc_size > 0, "missing PE .rsrc directory");
+
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("<longPathAware"), "manifest missing longPathAware");
+    assert!(
+        text.contains(">UTF-8</activeCodePage>"),
+        "manifest missing UTF-8 activeCodePage"
+    );
+    assert!(text.contains(r#"level="asInvoker""#), "manifest missing asInvoker");
+}

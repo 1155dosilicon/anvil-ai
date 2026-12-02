@@ -3,7 +3,7 @@ use std::fs;
 use std::time::Instant;
 
 use anvil_agents::{install_canonical_skills, AgentContext, Selection, SetupOptions};
-use anvil_core::paths::{detect_source_root, resolve_install_dir};
+use anvil_core::paths::{detect_source_root, resolve_existing_install_dir, resolve_install_dir};
 use anvil_core::{
     extract_bundle_streaming, BundleSpec, ExtractRequest, InstallLayout, InstallState, InstalledBundle, Manifest,
     Platform, Progress, SilentProgress, StderrProgress, ANVIL_VERSION, MANIFEST_FILE,
@@ -20,148 +20,196 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
     let started = Instant::now();
     let platform = Platform::require_current()?;
 
-    let source_root = detect_source_root(args.from.as_deref())?;
-    let manifest_path = source_root.join(MANIFEST_FILE);
-    let manifest = Manifest::load(&manifest_path).with_context(|| {
-        format!("cannot load the bundle manifest (use --from <dir> to point at the drive with {MANIFEST_FILE})")
-    })?;
-    let only: Vec<String> = args
-        .only
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let bundles = manifest.select(platform, &only)?;
-    if bundles.is_empty() {
-        bail!("{} has no bundles for {platform}", manifest_path.display());
-    }
-
-    let install_dir = resolve_install_dir(args.dest.as_deref())?;
-    if install_dir.starts_with(&source_root) || source_root.starts_with(&install_dir) {
-        bail!(
-            "install directory {} overlaps the source directory {}",
-            install_dir.display(),
-            source_root.display()
-        );
-    }
-    let layout = InstallLayout::new(&install_dir);
-
-    let missing: Vec<String> = bundles
-        .iter()
-        .map(|b| b.archive_path(&source_root))
-        .filter(|p| !p.is_file())
-        .map(|p| p.display().to_string())
-        .collect();
-    if !missing.is_empty() {
-        bail!("archive(s) listed in the manifest are missing: {}", missing.join(", "));
-    }
-
-    let state_path = layout.state_file();
-    let mut state = InstallState::load(&state_path)?.unwrap_or_else(|| InstallState::new(&install_dir));
-    state.install_dir = install_dir.clone();
-
-    let plan: Vec<(&BundleSpec, bool)> = bundles
-        .iter()
-        .map(|b| {
-            let up_to_date = !args.force
-                && layout.bundle_dir(&b.target_subdir).is_dir()
-                && state
-                    .bundle(&b.id)
-                    .is_some_and(|i| i.version == b.version && i.sha256.eq_ignore_ascii_case(&b.sha256));
-            (*b, up_to_date)
-        })
-        .collect();
-    let to_copy: u64 = plan.iter().filter(|(_, up)| !up).map(|(b, _)| b.size_bytes).sum();
-    confirm(
-        args.yes,
-        args.json,
-        &format!(
-            "Install {} bundle(s) ({} to read) from {} into {}?",
-            plan.len(),
-            mib(to_copy),
-            source_root.display(),
-            install_dir.display()
-        ),
-    )?;
-
-    for dir in [layout.toolchains_dir(), layout.cargo_home()] {
-        fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    }
-
-    let mut progress: Box<dyn Progress> = if args.json {
-        Box::new(SilentProgress)
+    let (source_root, install_dir, mut state, results, mut warnings, crates_merge, manifest_bundles) = if args.refresh {
+        let install_dir = resolve_existing_install_dir(args.dest.as_deref())?;
+        let layout = InstallLayout::new(&install_dir);
+        let state_path = layout.state_file();
+        let mut state = InstallState::load(&state_path)?.with_context(|| {
+            format!(
+                "no existing anvil installation at {} (state.json not found; run `anvil install` from a USB drive first)",
+                install_dir.display()
+            )
+        })?;
+        state.install_dir = install_dir.clone();
+        confirm(
+            args.yes,
+            args.json,
+            &format!(
+                "Refresh existing anvil installation at {} (update binary, shims, config, skills and agents)?",
+                install_dir.display()
+            ),
+        )?;
+        let results: Vec<Value> = state
+            .bundles
+            .iter()
+            .map(|b| {
+                json!({
+                    "id": b.id,
+                    "version": b.version,
+                    "status": "unchanged",
+                    "sha256": b.sha256,
+                    "dest": layout.bundle_dir(&b.target_subdir),
+                })
+            })
+            .collect();
+        (None, install_dir, state, results, Vec::new(), None, Vec::new())
     } else {
-        Box::new(StderrProgress::new())
+        let source_root = detect_source_root(args.from.as_deref())?;
+        let manifest_path = source_root.join(MANIFEST_FILE);
+        let manifest = Manifest::load(&manifest_path).with_context(|| {
+            format!("cannot load the bundle manifest (use --from <dir> to point at the drive with {MANIFEST_FILE}, or --refresh to update an existing installation in place)")
+        })?;
+        let only: Vec<String> = args
+            .only
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let bundles = manifest.select(platform, &only)?;
+        if bundles.is_empty() {
+            bail!("{} has no bundles for {platform}", manifest_path.display());
+        }
+
+        let install_dir = resolve_install_dir(args.dest.as_deref())?;
+        if install_dir.starts_with(&source_root) || source_root.starts_with(&install_dir) {
+            bail!(
+                "install directory {} overlaps the source directory {}",
+                install_dir.display(),
+                source_root.display()
+            );
+        }
+        let layout = InstallLayout::new(&install_dir);
+
+        let missing: Vec<String> = bundles
+            .iter()
+            .map(|b| b.archive_path(&source_root))
+            .filter(|p| !p.is_file())
+            .map(|p| p.display().to_string())
+            .collect();
+        if !missing.is_empty() {
+            bail!("archive(s) listed in the manifest are missing: {}", missing.join(", "));
+        }
+
+        let state_path = layout.state_file();
+        let mut state = InstallState::load(&state_path)?.unwrap_or_else(|| InstallState::new(&install_dir));
+        state.install_dir = install_dir.clone();
+
+        let plan: Vec<(&BundleSpec, bool)> = bundles
+            .iter()
+            .map(|b| {
+                let up_to_date = !args.force
+                    && layout.bundle_dir(&b.target_subdir).is_dir()
+                    && state
+                        .bundle(&b.id)
+                        .is_some_and(|i| i.version == b.version && i.sha256.eq_ignore_ascii_case(&b.sha256));
+                (*b, up_to_date)
+            })
+            .collect();
+        let to_copy: u64 = plan.iter().filter(|(_, up)| !up).map(|(b, _)| b.size_bytes).sum();
+        confirm(
+            args.yes,
+            args.json,
+            &format!(
+                "Install {} bundle(s) ({} to read) from {} into {}?",
+                plan.len(),
+                mib(to_copy),
+                source_root.display(),
+                install_dir.display()
+            ),
+        )?;
+
+        for dir in [layout.toolchains_dir(), layout.cargo_home()] {
+            fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+
+        let mut progress: Box<dyn Progress> = if args.json {
+            Box::new(SilentProgress)
+        } else {
+            Box::new(StderrProgress::new())
+        };
+
+        let mut results = Vec::new();
+        let mut warnings = Vec::new();
+        for (bundle, up_to_date) in &plan {
+            let dest = layout.bundle_dir(&bundle.target_subdir);
+            if *up_to_date {
+                progress.message(&format!(
+                    "==> {} {} already installed, skipping",
+                    bundle.id, bundle.version
+                ));
+                results.push(json!({
+                    "id": bundle.id, "version": bundle.version, "status": "unchanged",
+                    "sha256": bundle.sha256, "dest": dest,
+                }));
+                continue;
+            }
+            let t = Instant::now();
+            let archive = bundle.archive_path(&source_root);
+            let report = extract_bundle_streaming(
+                &ExtractRequest {
+                    id: &bundle.id,
+                    archive: &archive,
+                    expected_sha256: &bundle.sha256,
+                    expected_size: Some(bundle.size_bytes),
+                    dest: &dest,
+                },
+                progress.as_mut(),
+            )
+            .with_context(|| format!("failed to install bundle '{}' from {}", bundle.id, archive.display()))?;
+            warnings.extend(report.warnings.iter().map(|w| format!("{}: {w}", bundle.id)));
+
+            state.upsert_bundle(InstalledBundle {
+                id: bundle.id.clone(),
+                version: bundle.version.clone(),
+                sha256: report.sha256.clone(),
+                target_subdir: bundle.target_subdir.clone(),
+            });
+            state.save(&state_path)?; // record progress after every bundle
+            results.push(json!({
+                "id": bundle.id, "version": bundle.version, "status": "installed",
+                "sha256": report.sha256, "archive_bytes": report.archive_bytes,
+                "unpacked_bytes": report.unpacked_bytes, "files": report.files,
+                "dest": dest, "duration_ms": t.elapsed().as_millis() as u64,
+            }));
+        }
+
+        // Offline crates: merge the registry snapshot into CARGO_HOME (Cargo's own,
+        // possibly newer, files are never overwritten), so `cargo --offline` finds them.
+        let mut crates_merge = None;
+        if let Some(b) = bundles.iter().find(|b| b.id == "crates") {
+            let report = anvil_bundle::merge_registry(&layout.bundle_dir(&b.target_subdir), &layout.cargo_home())
+                .context("failed to merge the offline crates into CARGO_HOME")?;
+            crates_merge = Some(report);
+        }
+        let manifest_bundles: Vec<(String, Vec<String>)> =
+            bundles.iter().map(|b| (b.id.clone(), b.tools.clone())).collect();
+        (
+            Some(source_root),
+            install_dir,
+            state,
+            results,
+            warnings,
+            crates_merge,
+            manifest_bundles,
+        )
     };
 
-    let mut results = Vec::new();
-    let mut warnings = Vec::new();
-    for (bundle, up_to_date) in &plan {
-        let dest = layout.bundle_dir(&bundle.target_subdir);
-        if *up_to_date {
-            progress.message(&format!(
-                "==> {} {} already installed, skipping",
-                bundle.id, bundle.version
-            ));
-            results.push(json!({
-                "id": bundle.id, "version": bundle.version, "status": "unchanged",
-                "sha256": bundle.sha256, "dest": dest,
-            }));
-            continue;
-        }
-        let t = Instant::now();
-        let archive = bundle.archive_path(&source_root);
-        let report = extract_bundle_streaming(
-            &ExtractRequest {
-                id: &bundle.id,
-                archive: &archive,
-                expected_sha256: &bundle.sha256,
-                expected_size: Some(bundle.size_bytes),
-                dest: &dest,
-            },
-            progress.as_mut(),
-        )
-        .with_context(|| format!("failed to install bundle '{}' from {}", bundle.id, archive.display()))?;
-        warnings.extend(report.warnings.iter().map(|w| format!("{}: {w}", bundle.id)));
-
-        state.upsert_bundle(InstalledBundle {
-            id: bundle.id.clone(),
-            version: bundle.version.clone(),
-            sha256: report.sha256.clone(),
-            target_subdir: bundle.target_subdir.clone(),
-        });
-        state.save(&state_path)?; // record progress after every bundle
-        results.push(json!({
-            "id": bundle.id, "version": bundle.version, "status": "installed",
-            "sha256": report.sha256, "archive_bytes": report.archive_bytes,
-            "unpacked_bytes": report.unpacked_bytes, "files": report.files,
-            "dest": dest, "duration_ms": t.elapsed().as_millis() as u64,
-        }));
-    }
-
-    // Offline crates: merge the registry snapshot into CARGO_HOME (Cargo's own,
-    // possibly newer, files are never overwritten), so `cargo --offline` finds them.
-    let mut crates_merge = None;
-    if let Some(b) = bundles.iter().find(|b| b.id == "crates") {
-        let report = anvil_bundle::merge_registry(&layout.bundle_dir(&b.target_subdir), &layout.cargo_home())
-            .context("failed to merge the offline crates into CARGO_HOME")?;
-        crates_merge = Some(report);
-    }
+    let layout = InstallLayout::new(&install_dir);
+    let state_path = layout.state_file();
 
     let exe = std::env::current_exe().context("cannot locate the running anvil executable")?;
     let tool_names: Vec<&str> = MANAGED_TOOLS.iter().map(|t| t.name).collect();
     let shims = install_shims(&layout, &exe, &tool_names)?;
     state.shims = shims.tool_names();
-    for bundle in &bundles {
-        for tool in bundle.tools.iter().filter(|t| !state.shims.contains(t)) {
+    for (bundle_id, bundle_tools) in &manifest_bundles {
+        for tool in bundle_tools.iter().filter(|t| !state.shims.contains(t)) {
             let reason = shims
                 .skipped
                 .iter()
                 .find(|s| &s.tool == tool)
                 .map_or("not a tool managed by anvil shims", |s| s.reason.as_str());
             warnings.push(format!(
-                "bundle '{}' lists tool '{tool}' but no shim was created: {reason}",
-                bundle.id
+                "bundle '{bundle_id}' lists tool '{tool}' but no shim was created: {reason}"
             ));
         }
     }

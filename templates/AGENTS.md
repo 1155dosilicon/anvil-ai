@@ -27,8 +27,9 @@ Otherwise report `errors[]` to the user.
 - Open a NEW terminal so PATH includes `ANVIL_HOME\bin`, or load into the
   current PowerShell session: `anvil env | Invoke-Expression`.
 - Tools: `clang`, `clang++`, `cargo`, `rustc`, `cmake`, `ctest`, `ninja`,
-  `clangd`, `rust-analyzer`, `lldb`, `clang-format`, `clang-tidy`, `llvm-ar`,
-  `llvm-windres`, `windres`.
+  `mingw32-make`, `clangd`, `rust-analyzer`, `lldb`, `clang-format`,
+  `clang-tidy`, `llvm-ar`, `llvm-windres`, `windres`, `llvm-cov`, `llvm-lib`,
+  `gendef`, etc.
 - Do NOT install compilers with rustup, winget, choco or Visual Studio.
 - No internet? `cargo` uses Anvil's offline crates cache automatically; prefer
   crates that are already cached (serde, tokio, clap, anyhow, windows-sys,

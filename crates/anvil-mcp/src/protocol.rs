@@ -24,16 +24,12 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SKILL_URI_PREFIX: &str = "anvil://skills/";
 
 /// Sent in `initialize`: how an agent should drive this server.
-pub const INSTRUCTIONS: &str = "Anvil: offline native toolchain for Windows x86_64 (Clang/LLVM, Rust, CMake/Ninja/CTest, LLDB, clangd, rust-analyzer). \
-All line and column numbers are 1-based; returned file paths are absolute. \
-Workflow: build with rust_cargo (check/build/test/clippy/fmt_check/fmt) or cc_build (CMake project, or `files` for a few sources); \
-lint/format C/C++ with cc_lint_format (clang-tidy works without .clang-tidy using default checks and auto-finds build/compile_commands.json); \
-read `summary` first, then `diagnostics` (each may carry `label`, `notes` with help/diff, and `fixes` = exact replacement edits you can apply). \
-Test with rust_cargo action=test or cc_test (structured `tests.failures`). Run binaries with run_program (reports `missing_dlls` and ASan/UBSan summaries; pass `anvil_env: true` for sanitizer/non-standalone builds); on a crash use debug_run for a backtrace. \
-Navigate/refactor with lsp_hover, lsp_definition, lsp_references, lsp_symbols, lsp_rename and lsp_code_actions. \
-If a response has `indexing` or `complete: false`, the language server was still loading: call again. \
-Raw stdout/stderr are left out on success and when diagnostics/tests explain a failure (`output_omitted: true`); `truncated: true` means they were cut; pass verbose: true to see them. \
-Coding guides: skill_list / skill_read (also exposed as MCP prompts and resources).";
+pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, LLDB, clangd, rust-analyzer). \
+All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against the workspace. \
+Loop: build with rust_cargo or cc_build, lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program, debug crashes with debug_run. \
+Read `summary` first, then `diagnostics` (`label`, `notes`, exact `fixes`) or `tests.failures`. \
+Raw stdout/stderr are omitted on success or when diagnostics/tests explain a failure (`output_omitted: true`, `truncated: true`); pass `verbose: true` to include them. \
+Navigate/refactor with lsp_*; if `indexing` or `complete: false`, call again. Guides: skill_list / skill_read.";
 
 type Shared<'a, W> = Arc<Mutex<&'a mut W>>;
 

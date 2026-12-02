@@ -16,11 +16,12 @@ use anvil_env::tools::{find_real_tool, managed_tool};
 use serde::Serialize;
 
 use crate::diag::{
-    absolutize, absolutize_diagnostics, describe_crash, first_error_line, parse_cargo_json_diagnostics,
-    parse_clang_diagnostics, parse_ctest, parse_libtest, parse_lldb, parse_rustfmt_check, sanitizer_summary,
-    CompilerDiagnostic, LldbOutcome, TestSummary, STATUS_DLL_NOT_FOUND,
+    absolutize, absolutize_diagnostics, describe_crash, first_error_line, is_output_locked_message,
+    parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest, parse_libtest, parse_lldb, parse_rustfmt_check,
+    sanitizer_summary, CompilerDiagnostic, LldbOutcome, TestSummary, STATUS_DLL_NOT_FOUND,
 };
-use crate::pe::{dll_search_dirs, locate_dll, missing_dlls};
+use crate::filelock;
+use crate::pe::{detect_crt_mix, dll_search_dirs, inspect_link_input, locate_dll, missing_dlls};
 
 /// Output kept with `verbose: true`.
 const VERBOSE_OUTPUT_CHARS: usize = 12_000;
@@ -550,13 +551,35 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
     // DNS worked but the download failed (proxy, captive portal...): retry offline once.
     let explicit_offline =
         os_args.iter().any(|a| a == "--offline" || a == "--frozen") || std::env::var_os("CARGO_NET_OFFLINE").is_some();
+    let mut used_offline = offline;
     if !out.success() && !offline && !explicit_offline && !ctx.cancelled() && is_network_failure(&out.stderr) {
         warnings.push(
             "network error while updating crates.io: retried cargo offline with Anvil's offline crates cache".into(),
         );
+        used_offline = true;
         out = ctx
             .run(&mut make_cmd(true), req.timeout, &format!("{label} (offline)"), None)
             .map_err(|e| format!("failed to run cargo: {e}"))?;
+    }
+    let mut lock_notes = Vec::new();
+    if !out.success() && matches!(req.action.as_str(), "build" | "test") {
+        lock_notes = retry_or_diagnose_output_lock(
+            &mut out,
+            &[&req.workspace],
+            None,
+            &req.workspace,
+            &mut warnings,
+            ctx,
+            || {
+                ctx.run(
+                    &mut make_cmd(used_offline),
+                    req.timeout,
+                    &format!("{label} (retry)"),
+                    None,
+                )
+                .map_err(|e| format!("failed to run cargo: {e}"))
+            },
+        )?;
     }
 
     let (mut diagnostics, clean_stdout) = if json_diags {
@@ -567,6 +590,22 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         (Vec::new(), out.stdout.clone())
     };
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+    if out.success() && req.action == "build" && json_diags {
+        let exes = cargo_built_executables(&out.stdout);
+        warnings.extend(crt_mix_warnings(&exes));
+    }
+    if !out.success() {
+        let raw_link_text = format!("{}\n{}", out.stdout, out.stderr);
+        attach_link_notes(
+            layout,
+            &mut diagnostics,
+            &mut warnings,
+            &lock_notes,
+            &req.extra_args,
+            &raw_link_text,
+            &[&req.workspace],
+        );
+    }
     let mut tests = if req.action == "test" {
         parse_libtest(&clean_stdout)
     } else {
@@ -698,23 +737,55 @@ pub fn run_cc_build(
             build_args.extend(["--target".into(), target.clone()]);
         }
     }
-    let mut build_cmd = Command::new(&cmake.path);
-    build_cmd.args(&build_args).current_dir(&req.workspace);
-    if cmake.source == ToolchainSource::Anvil {
-        env.apply(&mut build_cmd);
-    }
-    let build_out = ctx
-        .run(&mut build_cmd, req.timeout, "cmake build", None)
+    let make_build_cmd = || {
+        let mut cmd = Command::new(&cmake.path);
+        cmd.args(&build_args).current_dir(&req.workspace);
+        if cmake.source == ToolchainSource::Anvil {
+            env.apply(&mut cmd);
+        }
+        cmd
+    };
+    let mut build_out = ctx
+        .run(&mut make_build_cmd(), req.timeout, "cmake build", None)
         .map_err(|e| format!("failed to run cmake build: {e}"))?;
+    let lock_notes = if !build_out.success() {
+        retry_or_diagnose_output_lock(
+            &mut build_out,
+            &[&build_path, &req.workspace],
+            None,
+            &build_path,
+            &mut warnings,
+            ctx,
+            || {
+                ctx.run(&mut make_build_cmd(), req.timeout, "cmake build (retry)", None)
+                    .map_err(|e| format!("failed to run cmake build: {e}"))
+            },
+        )?
+    } else {
+        Vec::new()
+    };
 
     let cc_json = build_path.join("compile_commands.json");
     let compile_commands = cc_json.is_file().then_some(cc_json);
 
-    let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", build_out.stdout, build_out.stderr));
+    let combined_build = format!("{}\n{}", build_out.stdout, build_out.stderr);
+    let mut diagnostics = parse_clang_diagnostics(&combined_build);
     absolutize_diagnostics(&mut diagnostics, &[&build_path, &req.workspace]);
 
     if build_out.success() {
-        warnings.extend(standalone_warning(layout, &built_executables(&build_path)));
+        let exes = built_executables(&build_path);
+        warnings.extend(standalone_warning(layout, &exes));
+        warnings.extend(crt_mix_warnings(&exes));
+    } else {
+        attach_link_notes(
+            layout,
+            &mut diagnostics,
+            &mut warnings,
+            &lock_notes,
+            &req.extra_args,
+            &combined_build,
+            &[&build_path, &req.workspace],
+        );
     }
     let mut parts = RunParts::new("cmake build", "cmake", toolchain, &req.workspace).captured(&build_out, req.timeout);
     parts.duration += cfg_out.elapsed;
@@ -820,16 +891,36 @@ fn compile_cc_files(
     }
     args.extend(req.extra_args.iter().cloned());
 
-    let mut cmd = Command::new(&compiler.path);
-    cmd.args(&args).current_dir(&req.workspace);
-    if compiler.source == ToolchainSource::Anvil {
-        ToolEnv::for_layout(layout).apply(&mut cmd);
-    }
+    let make_cc_cmd = || {
+        let mut cmd = Command::new(&compiler.path);
+        cmd.args(&args).current_dir(&req.workspace);
+        if compiler.source == ToolchainSource::Anvil {
+            ToolEnv::for_layout(layout).apply(&mut cmd);
+        }
+        cmd
+    };
 
-    let out = ctx
-        .run(&mut cmd, req.timeout, tool_name, None)
+    let mut out = ctx
+        .run(&mut make_cc_cmd(), req.timeout, tool_name, None)
         .map_err(|e| format!("failed to run {tool_name}: {e}"))?;
-    let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", out.stdout, out.stderr));
+    let lock_notes = if !out.success() {
+        retry_or_diagnose_output_lock(
+            &mut out,
+            &[&req.workspace, source_dir],
+            out_path.as_deref(),
+            out_path.as_deref().and_then(Path::parent).unwrap_or(&req.workspace),
+            &mut warnings,
+            ctx,
+            || {
+                ctx.run(&mut make_cc_cmd(), req.timeout, &format!("{tool_name} (retry)"), None)
+                    .map_err(|e| format!("failed to run {tool_name}: {e}"))
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+    let combined_out = format!("{}\n{}", out.stdout, out.stderr);
+    let mut diagnostics = parse_clang_diagnostics(&combined_out);
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
 
     let ok = out.success();
@@ -840,6 +931,17 @@ fn compile_cc_files(
     });
     if is_exe {
         warnings.extend(standalone_warning(layout, output.as_slice()));
+        warnings.extend(crt_mix_warnings(output.as_slice()));
+    } else if !ok {
+        attach_link_notes(
+            layout,
+            &mut diagnostics,
+            &mut warnings,
+            &lock_notes,
+            &req.extra_args,
+            &combined_out,
+            &[&req.workspace, source_dir],
+        );
     }
     let mut parts = RunParts::new(tool_name, tool_name, compiler.source, &req.workspace).captured(&out, req.timeout);
     parts.warnings = warnings;
@@ -1157,6 +1259,12 @@ pub fn run_program(
             report.summary = format!("program could not start: DLL not found: {what}");
             report.missing_dlls = missing;
         }
+    } else if !report.ok {
+        let path = child_path(layout, req.anvil_env);
+        let dirs = dll_search_dirs(&program, &req.cwd, path.as_deref());
+        if let Some(mix) = detect_crt_mix(&program, &dirs) {
+            report.warnings.push(format_crt_mix_warning(&program, &mix));
+        }
     }
     Ok(report)
 }
@@ -1274,6 +1382,210 @@ fn built_executables(build_dir: &Path) -> Vec<PathBuf> {
         }
     }
     found.sort();
+    found
+}
+
+/// Format a warning when a binary (or a non-system DLL it loads) mixes `msvcrt.dll` and UCRT.
+fn format_crt_mix_warning(exe: &Path, mix: &crate::pe::CrtMix) -> String {
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| exe.display().to_string());
+    format!(
+        "CRT mismatch: {name} loads both msvcrt.dll ({}) and UCRT ({}); mixing C runtimes causes heap corruption and broken stdio/stat",
+        mix.msvcrt_users.join(", "),
+        mix.ucrt_users.join(", ")
+    )
+}
+
+/// Check built executables for mixed `msvcrt.dll` + UCRT dependencies.
+fn crt_mix_warnings(exes: &[PathBuf]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for exe in exes {
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        if let Some(mix) = detect_crt_mix(exe, &dll_search_dirs(exe, dir, None)) {
+            warnings.push(format_crt_mix_warning(exe, &mix));
+        }
+    }
+    warnings
+}
+
+/// Extract built executable paths from Cargo `--message-format=json` lines.
+fn cargo_built_executables(stdout: &str) -> Vec<PathBuf> {
+    let mut exes = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        if let Some(exe) = val.get("executable").and_then(serde_json::Value::as_str) {
+            let p = PathBuf::from(exe);
+            if p.is_file() && !exes.contains(&p) {
+                exes.push(p);
+            }
+        }
+    }
+    exes
+}
+
+/// When a build fails with a linker output-lock error (`Permission denied` / `Access is denied`),
+/// ask Windows Restart Manager who holds the file:
+/// - If a user process holds it, return clear holder notes immediately (no retry).
+/// - If no user process holds it (typical transient Windows Defender lock), sleep briefly and
+///   retry once; if it still fails, add a Defender exclusion hint.
+fn retry_or_diagnose_output_lock<F>(
+    out: &mut Captured,
+    bases: &[&Path],
+    known_output: Option<&Path>,
+    defender_dir: &Path,
+    warnings: &mut Vec<String>,
+    ctx: &CallContext,
+    mut retry: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut() -> Result<Captured, String>,
+{
+    if ctx.cancelled() || out.timed_out() {
+        return Ok(Vec::new());
+    }
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    if !is_output_locked_message(&combined.to_ascii_lowercase()) {
+        return Ok(Vec::new());
+    }
+    let mut locked = filelock::extract_locked_paths(&combined, bases);
+    if let Some(p) = known_output.filter(|p| p.is_file()) {
+        if !locked.iter().any(|x| x == p) {
+            locked.push(p.to_path_buf());
+        }
+    }
+    let mut holder_notes = Vec::new();
+    for p in &locked {
+        let holders = filelock::locking_processes(p);
+        if !holders.is_empty() {
+            holder_notes.push(filelock::describe_holders(p, &holders));
+        }
+    }
+    if !holder_notes.is_empty() {
+        return Ok(holder_notes);
+    }
+
+    // No user-mode process reported: likely a transient Windows Defender / indexer handle.
+    std::thread::sleep(Duration::from_millis(250));
+    if ctx.cancelled() {
+        return Ok(Vec::new());
+    }
+    let second = retry()?;
+    let elapsed = out.elapsed + second.elapsed;
+    *out = second;
+    out.elapsed = elapsed;
+    if out.success() {
+        warnings.push("retried build after transient output file lock (possibly Windows Defender)".into());
+    } else {
+        warnings.push(anvil_env::wincheck::defender_exclusion_hint(defender_dir));
+    }
+    Ok(Vec::new())
+}
+
+/// Inspect `.lib`/`.a`/`.obj`/`.o` inputs mentioned in `extra_args` or linker output after a failed
+/// link, and attach any COFF/archive compatibility notes + Restart Manager lock notes.
+fn attach_link_notes(
+    layout: &InstallLayout,
+    diagnostics: &mut [CompilerDiagnostic],
+    warnings: &mut Vec<String>,
+    lock_notes: &[String],
+    extra_args: &[String],
+    raw_output: &str,
+    bases: &[&Path],
+) {
+    let mut notes: Vec<String> = lock_notes.to_vec();
+
+    let has_linker_err = diagnostics.iter().any(|d| {
+        d.code.as_deref() == Some("linker")
+            || (d.level == "error" && d.message.starts_with("linking with ") && d.message.contains(" failed"))
+    });
+    if has_linker_err {
+        let tc_prefix = layout
+            .toolchains_dir()
+            .display()
+            .to_string()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        for path in extract_link_input_paths(extra_args, raw_output, bases) {
+            let key = path.display().to_string().replace('/', "\\").to_ascii_lowercase();
+            if !tc_prefix.is_empty() && key.starts_with(&tc_prefix) {
+                continue;
+            }
+            if let Some(info) = inspect_link_input(&path) {
+                for note in info.compatibility_notes(&path) {
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                }
+            }
+        }
+    }
+
+    if notes.is_empty() {
+        return;
+    }
+    if let Some(diag) = diagnostics.iter_mut().find(|d| {
+        d.code.as_deref() == Some("linker")
+            || (d.level == "error" && d.message.starts_with("linking with ") && d.message.contains(" failed"))
+    }) {
+        for n in &notes {
+            diag.push_note(format!("hint: {n}"));
+        }
+    }
+    for n in notes {
+        if !warnings.contains(&n) {
+            warnings.push(n);
+        }
+    }
+}
+
+/// Extract existing `.lib`, `.a`, `.obj`, `.o` file paths from build arguments and linker output.
+fn extract_link_input_paths(extra_args: &[String], raw_output: &str, bases: &[&Path]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut consider = |raw: &str| {
+        let trimmed =
+            raw.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        // Handle `vendor.lib(member.obj)` or `foo.o:(main)`.
+        let candidate = trimmed.split('(').next().unwrap_or(trimmed).trim_end_matches(':');
+        let lower = candidate.to_ascii_lowercase();
+        if !(lower.ends_with(".lib") || lower.ends_with(".a") || lower.ends_with(".obj") || lower.ends_with(".o")) {
+            return;
+        }
+        let p = Path::new(candidate);
+        let resolved = if p.is_absolute() {
+            p.is_file().then(|| p.to_path_buf())
+        } else {
+            bases.iter().map(|b| b.join(p)).find(|c| c.is_file())
+        };
+        if let Some(path) = resolved {
+            if !found.contains(&path) && found.len() < 16 {
+                found.push(path);
+            }
+        }
+    };
+
+    for arg in extra_args {
+        if let Some(wl) = arg.strip_prefix("-Wl,") {
+            for part in wl.split(',') {
+                consider(part);
+            }
+        } else {
+            consider(arg);
+        }
+    }
+    for token in raw_output.split_whitespace() {
+        consider(token);
+    }
     found
 }
 
@@ -1938,5 +2250,35 @@ mod tests {
         assert!(resolve_program(Path::new("nope"), tmp.path())
             .unwrap_err()
             .contains("program not found"));
+    }
+
+    #[test]
+    fn extracts_link_input_paths_from_args_and_linker_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("vendor.lib");
+        let obj = tmp.path().join("helper.obj");
+        std::fs::write(&lib, b"x").unwrap();
+        std::fs::write(&obj, b"x").unwrap();
+
+        let output = format!(
+            "ld.lld: error: undefined symbol: __security_cookie\n>>> referenced by {}(a.obj)\n",
+            lib.display()
+        );
+        let found = extract_link_input_paths(&["helper.obj".into()], &output, &[tmp.path()]);
+        assert_eq!(found, vec![obj, lib]);
+    }
+
+    #[test]
+    fn cargo_built_executables_extracts_existing_artifact_exes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("demo.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let json_line = serde_json::json!({
+            "reason": "compiler-artifact",
+            "executable": exe.display().to_string(),
+        })
+        .to_string();
+        let raw = format!("{json_line}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+        assert_eq!(cargo_built_executables(&raw), vec![exe]);
     }
 }

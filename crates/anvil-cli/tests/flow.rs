@@ -318,3 +318,38 @@ fn help_and_shell_scripts() {
         assert!(stdout(&out).contains(needle), "{shell}: {}", stdout(&out));
     }
 }
+
+#[test]
+fn install_refresh_updates_shims_without_usb_drive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let usb = fake_usb(tmp.path());
+    let home = tmp.path().join("anvil");
+    let sandbox = tmp.path().join("sandbox");
+    let layout = InstallLayout::new(&home);
+
+    let out = run(&mut install_cmd(&sandbox, &usb.root, &home));
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Drop a newly-supported tool binary into the installed toolchain and delete a shim.
+    install_dummy(
+        &layout
+            .toolchain_dir("build-tools")
+            .join("bin")
+            .join(format!("ctest{EXE}")),
+    );
+    fs::remove_file(layout.shim_path("ninja")).unwrap();
+
+    // Refresh works with no USB drive / manifest.json.
+    let out = run(anvil(&sandbox)
+        .args(["install", "--refresh", "--yes", "--json", "--dest"])
+        .arg(&home));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["ok"], true, "{doc:#}");
+    assert!(doc["source_root"].is_null());
+    assert_eq!(doc["bundles"][0]["status"], "unchanged");
+    assert!(layout.shim_path("ninja").is_file());
+    assert!(layout.shim_path("ctest").is_file());
+    let state = InstallState::load(&layout.state_file()).unwrap().unwrap();
+    assert!(state.shims.contains(&"ctest".to_string()));
+}

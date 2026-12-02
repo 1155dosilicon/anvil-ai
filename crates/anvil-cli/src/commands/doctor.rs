@@ -52,6 +52,17 @@ fn render(r: &DoctorReport) -> String {
         if r.path.in_process_path { "yes" } else { "no" },
         r.path.in_user_env.map_or("unknown", |v| if v { "yes" } else { "no" })
     );
+    let flag = |b: Option<bool>| b.map_or("unknown", |v| if v { "on" } else { "off" });
+    let disk = r.windows.disk_free_bytes.map_or_else(
+        || "unknown".to_string(),
+        |b| format!("{:.1} GiB free", b as f64 / (1024.0 * 1024.0 * 1024.0)),
+    );
+    let _ = writeln!(
+        s,
+        "Windows     : long-paths={} dev-mode={} disk={disk}",
+        flag(r.windows.long_paths_enabled),
+        flag(r.windows.developer_mode),
+    );
     if !r.tools.is_empty() {
         let _ = writeln!(s, "tools:");
         for t in &r.tools {

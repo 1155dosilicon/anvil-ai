@@ -9,6 +9,7 @@
 //! * [`winpath`] – pure helper functions behind `userenv`.
 //! * [`shell`] – `anvil env` script rendering (PowerShell / JSON).
 //! * [`doctor`] – health checks and compile smoke tests.
+//! * [`wincheck`] – Windows host checks (long paths, Developer Mode, disk space, PATH conflicts).
 
 pub mod dispatch;
 pub mod doctor;
@@ -21,6 +22,7 @@ pub mod shim;
 pub mod toolchain_config;
 pub mod tools;
 pub mod userenv;
+pub mod wincheck;
 pub mod winpath;
 
 pub use dispatch::{dispatch_multicall, ToolEnv};
@@ -29,3 +31,4 @@ pub use error::{EnvError, Result};
 pub use shim::{install_shims, remove_shims, ShimReport};
 pub use tools::{ManagedTool, MANAGED_TOOLS, RETIRED_TOOLS, TOOLCHAINS};
 pub use userenv::{apply_user_env, remove_user_env, user_env_configured, EnvChange, EnvMode, ENV_SANDBOX_VAR};
+pub use wincheck::{PathConflict, WindowsEnvCheck};

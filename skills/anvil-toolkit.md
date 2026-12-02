@@ -118,8 +118,10 @@ limited to the project (its Git work tree) and the default workspace.
 
 - Never call `rustup`, `winget`, `choco` or Visual Studio to get a compiler:
   Anvil already provides `clang`, `clang++`, `cargo`, `rustc`, `cmake`,
-  `ctest`, `ninja`, `lldb`, `llvm-ar`, `llvm-windres`, `windres`,
-  `llvm-readobj`, `llvm-pdbutil`, `llvm-rc`, `llvm-symbolizer`, etc.
+  `ctest`, `ninja`, `mingw32-make`, `lldb`, `llvm-ar`, `llvm-windres`,
+  `windres`, `llvm-readobj`, `llvm-pdbutil`, `llvm-rc`, `llvm-symbolizer`,
+  `llvm-objcopy`, `llvm-cxxfilt`, `llvm-cov`, `llvm-profdata`, `llvm-lib`,
+  `llvm-dlltool`, `gendef`, etc.
 - Rust's host and default target is `x86_64-pc-windows-gnullvm` (UCRT, like
   Anvil's C/C++): `cc`-built C/C++ and Rust share one C runtime. Shims set
   `CC=clang.exe`, `CXX=clang++.exe`, `CMAKE_GENERATOR=Ninja`, `CARGO_HOME`,

@@ -121,13 +121,13 @@ fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool
     })
 }
 
-const VERBOSE_PROP: &str = "Return full raw stdout/stderr (default false: raw output is left out on success, and on failures that `diagnostics`/`tests` already explain - then `output_omitted: true`; `truncated: true` means it was cut).";
+const VERBOSE_PROP: &str = "Full raw stdout/stderr.";
 
 fn position_props() -> Value {
     json!({
-        "file": { "type": "string", "description": "Path to the source file." },
-        "line": { "type": "integer", "minimum": 1, "description": "1-based line number." },
-        "col": { "type": "integer", "minimum": 1, "description": "1-based column number." }
+        "file": { "type": "string", "description": "Source file path." },
+        "line": { "type": "integer", "minimum": 1, "description": "1-based line." },
+        "col": { "type": "integer", "minimum": 1, "description": "1-based column." }
     })
 }
 
@@ -160,19 +160,19 @@ impl ToolRegistry {
         vec![
             json!({
                 "name": "anvil_doctor",
-                "description": "Check installed Anvil toolchains (Clang, Rust, CMake, Ninja, LSPs) and agent setup; optionally compile+run C/C++/Rust smoke tests. Returns a compact summary (problems only) unless verbose.",
+                "description": "Check toolchains, Windows settings (long paths, dev mode, disk, PATH conflicts) and agents; optional compile+run smoke tests.",
                 "annotations": annotations("Anvil doctor", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "smoke_test": { "type": "boolean", "description": "Compile smoke-test programs in C, C++ (standalone), Rust, Rust + C (UCRT), Rust raw-dylib and Rust gnu/gnullvm and run them with a clean system PATH to catch missing DLLs and CRT mismatches (default false)." },
-                        "verbose": { "type": "boolean", "description": "Full report: every tool with version and path, every agent config file (default false)." }
+                        "smoke_test": { "type": "boolean", "description": "Run C/C++/Rust/raw-dylib smoke tests on clean PATH." },
+                        "verbose": { "type": "boolean", "description": "Full tool versions/paths and agent configs." }
                     }
                 }
             }),
             json!({
                 "name": "rust_cargo",
-                "description": "Run Cargo with the offline Anvil Rust toolchain (host and default target x86_64-pc-windows-gnullvm: same UCRT as Anvil's C/C++, so `cc`-built C/C++ links cleanly; output in target\\debug|release; a rust-toolchain file is ignored, with a warning). Returns `summary`, structured `diagnostics` (file, line, col, code, message, label, help/note `notes`, machine-applicable `fixes`; `fmt_check` returns one diagnostic per unformatted hunk with its diff in `notes`) and, for action=test, structured `tests` (passed/failed/failures with panic message and location).",
+                "description": "Run Cargo (offline gnullvm/UCRT). Returns summary, diagnostics (notes/fixes), tests, CRT-mix/lock warnings and linker hints.",
                 "annotations": annotations("Cargo", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -180,14 +180,14 @@ impl ToolRegistry {
                         "action": {
                             "type": "string",
                             "enum": ["check", "build", "test", "clippy", "fmt_check", "fmt"],
-                            "description": "Cargo operation to run (`fmt` rewrites files)."
+                            "description": "Cargo action (`fmt` writes)."
                         },
-                        "workspace": { "type": "string", "description": "Project directory containing Cargo.toml (defaults to server workspace)." },
+                        "workspace": { "type": "string", "description": "Dir with Cargo.toml." },
                         "release": { "type": "boolean", "description": "Pass --release." },
-                        "package": { "type": "string", "description": "Optional -p <package> name." },
-                        "test_filter": { "type": "string", "description": "Optional test name filter when action='test'." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Additional arguments passed to cargo." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 180)." },
+                        "package": { "type": "string", "description": "-p <package>." },
+                        "test_filter": { "type": "string", "description": "Test filter." },
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra args." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
                     "required": ["action"]
@@ -195,190 +195,191 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_build",
-                "description": "Build C/C++: a CMake+Ninja project in `workspace` (writes compile_commands.json for clangd), or source `files` compiled directly with Clang (writes `<first-file-stem>.exe` alongside the source file unless `output` is set). Fresh builds get -Wall -Wextra and Clang fix-its; C++ is standalone by default (Anvil's clang++ links libc++/libunwind statically, plus `-static` unless sanitizers or shared libraries are used); warns in `warnings` if a built .exe is not standalone (ASan, OpenMP). Direct mode adds -g even with -O flags. Returns `summary`, structured `diagnostics` (compiler, linker and CMake errors, with notes and `fixes`) and `output`.",
+                "description": "Build C/C++: pass `files`/`file` for direct Clang build (default output alongside the source file), or omit for CMake+Ninja (emits compile_commands.json). Standalone .exe + -g by default; warns on non-standalone/CRT-mix and diagnoses locks or MSVC .lib issues.",
                 "annotations": annotations("Build C/C++", false, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "workspace": { "type": "string", "description": "Project root directory (defaults to the directory of the first file, else the server workspace)." },
-                        "files": { "type": "array", "items": { "type": "string" }, "description": "C/C++ source files to compile and link together directly with clang/clang++ (no CMake)." },
-                        "file": { "type": "string", "description": "Single source file (same as files=[file])." },
-                        "output": { "type": "string", "description": "Optional output executable path for direct compilation (defaults to `<stem>.exe` alongside the source file)." },
-                        "build_dir": { "type": "string", "description": "CMake build directory relative to workspace (default 'build')." },
-                        "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE (default 'Debug')." },
-                        "target": { "type": "string", "description": "Optional CMake target name." },
-                        "static_link": { "type": "boolean", "description": "Add -static (also links MinGW's own libraries statically; libc++/libunwind are static anyway). Default (omitted): on for single-file C++ and for fresh CMake build directories (seeds CMAKE_EXE_LINKER_FLAGS_INIT=-static, never overriding flags already cached); off with sanitizers (-fsanitize=, -D...SANITIZ...=ON) or BUILD_SHARED_LIBS=ON. true forces CMAKE_EXE_LINKER_FLAGS=-static; false disables it and, for single-file C++, links libc++.dll/libunwind.dll dynamically." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake configure or compiler flags (direct mode adds -Wall -Wextra -fdiagnostics-parseable-fixits and -g unless already provided)." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 180)." },
+                        "workspace": { "type": "string", "description": "Project root." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Sources for direct Clang build." },
+                        "file": { "type": "string", "description": "Single source (alias for files)." },
+                        "output": { "type": "string", "description": "Output path (default `<stem>.exe` alongside the source file)." },
+                        "build_dir": { "type": "string", "description": "CMake build dir ('build')." },
+                        "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
+                        "target": { "type": "string", "description": "CMake target." },
+                        "static_link": { "type": "boolean", "description": "Pass -static (auto: on for C++/fresh CMake, off for sanitizers/shared libs; false = dynamic libc++)." },
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake/compiler flags." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     }
                 }
             }),
             json!({
                 "name": "cc_test",
-                "description": "Build a CMake project (same options as cc_build) and run its CTest tests with --output-on-failure. Returns structured `tests` (passed/failed/failures with output) plus build `diagnostics`.",
+                "description": "Build CMake project and run CTest (--output-on-failure). Returns tests and build diagnostics.",
                 "annotations": annotations("Test C/C++ (CTest)", false, false, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "workspace": { "type": "string", "description": "Project root with CMakeLists.txt (defaults to server workspace)." },
-                        "build_dir": { "type": "string", "description": "CMake build directory relative to workspace (default 'build')." },
-                        "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE (default 'Debug')." },
-                        "filter": { "type": "string", "description": "Only run tests matching this regex (ctest -R)." },
-                        "build": { "type": "boolean", "description": "Configure and build before testing (default true)." },
+                        "workspace": { "type": "string", "description": "Project root." },
+                        "build_dir": { "type": "string", "description": "CMake build dir ('build')." },
+                        "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
+                        "filter": { "type": "string", "description": "Regex filter (ctest -R)." },
+                        "build": { "type": "boolean", "description": "Build first (true)." },
                         "static_link": { "type": "boolean", "description": "Same as cc_build." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake configure flags." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds for build and for the test run (default 180)." },
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake flags." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s per step (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     }
                 }
             }),
             json!({
                 "name": "cc_lint_format",
-                "description": "Run clang-format or clang-tidy on C/C++ files in check or fix mode (fix rewrites the files). Without a `.clang-tidy` file, clang-tidy uses Anvil's default checks (clang-analyzer, bugprone, performance, portability) and auto-detects `build/compile_commands.json`.",
+                "description": "Run clang-format or clang-tidy on C/C++ files (check/fix). clang-tidy uses default checks without .clang-tidy and auto-finds compile_commands.json.",
                 "annotations": annotations("clang-format / clang-tidy", false, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "enum": ["clang-format", "clang-tidy"], "description": "Tool to run." },
-                        "mode": { "type": "string", "enum": ["check", "fix"], "description": "Check only or apply fixes in place (default 'check')." },
-                        "files": { "type": "array", "items": { "type": "string" }, "description": "Source files to check or format." },
-                        "workspace": { "type": "string", "description": "Working directory (defaults to server workspace)." },
-                        "build_dir": { "type": "string", "description": "Build directory with compile_commands.json (for clang-tidy -p; auto-detected when omitted)." },
+                        "tool": { "type": "string", "enum": ["clang-format", "clang-tidy"], "description": "Tool." },
+                        "mode": { "type": "string", "enum": ["check", "fix"], "description": "check or fix ('check')." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Source files." },
+                        "file": { "type": "string", "description": "Single source (alias for files)." },
+                        "workspace": { "type": "string", "description": "Working dir." },
+                        "build_dir": { "type": "string", "description": "Dir with compile_commands.json." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
-                    "required": ["tool", "files"]
+                    "required": ["tool"]
                 }
             }),
             json!({
                 "name": "run_program",
-                "description": "Run a built executable (e.g. build\\app.exe or target\\debug\\app.exe) with arguments and optional stdin, under a timeout. Returns exit_code, stdout, stderr, ASan/UBSan `SUMMARY:` in `summary`, and decoded Windows `crash` reasons (including `missing_dlls` and an `anvil_env: true` hint when the DLL is in Anvil's toolchain).",
+                "description": "Run a built .exe with args/stdin and timeout. Returns exit_code, stdout/stderr, ASan/UBSan summary, crash decode, missing_dlls and CRT-mix warnings.",
                 "annotations": annotations("Run program", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "program": { "type": "string", "description": "Executable path (absolute or relative to workspace; `.exe` optional)." },
-                        "args": { "type": "array", "items": { "type": "string" }, "description": "Command-line arguments." },
-                        "workspace": { "type": "string", "description": "Working directory (defaults to the program's directory when `program` is absolute, else server workspace)." },
-                        "stdin": { "type": "string", "description": "Text written to the program's standard input." },
-                        "timeout_secs": { "type": "integer", "description": "Kill the program after this many seconds (default 30)." },
-                        "anvil_env": { "type": "boolean", "description": "Put the Anvil toolchain DLLs on PATH (default false, so missing-DLL problems show up as they would on another PC)." }
+                        "program": { "type": "string", "description": "Executable path (.exe optional)." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
+                        "workspace": { "type": "string", "description": "Working dir." },
+                        "stdin": { "type": "string", "description": "Stdin text." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s (30)." },
+                        "anvil_env": { "type": "boolean", "description": "Add Anvil toolchain DLLs to PATH (false)." }
                     },
                     "required": ["program"]
                 }
             }),
             json!({
                 "name": "debug_run",
-                "description": "Run an executable under LLDB (batch mode). Stops at `breakpoints` or at a crash and returns `stop_reason`, a parsed `backtrace` (function, file, line) and frame-0 `variables`. Build with debug info first (cc_build/rust_cargo default to it).",
+                "description": "Run an .exe under LLDB (batch). Stops at breakpoints or crash; returns stop_reason, backtrace and frame-0 variables.",
                 "annotations": annotations("Debug with LLDB", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "program": { "type": "string", "description": "Executable path (absolute or relative to workspace; `.exe` optional)." },
-                        "args": { "type": "array", "items": { "type": "string" }, "description": "Command-line arguments." },
-                        "workspace": { "type": "string", "description": "Working directory (defaults to the program's directory when `program` is absolute)." },
-                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "Breakpoints as `file:line` (e.g. `main.cpp:12`) or function names. Without breakpoints the program runs until it crashes or exits." },
-                        "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra LLDB commands run where the program stopped (e.g. `p total`, `frame select 1`, `frame variable`)." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60)." },
-                        "verbose": { "type": "boolean", "description": "Return the full LLDB transcript (default: last 4000 characters)." }
+                        "program": { "type": "string", "description": "Executable path (.exe optional)." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
+                        "workspace": { "type": "string", "description": "Working dir." },
+                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or function names." },
+                        "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra LLDB commands at stop." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
+                        "verbose": { "type": "boolean", "description": "Full transcript (default: last 4000 chars)." }
                     },
                     "required": ["program"]
                 }
             }),
             json!({
                 "name": "lsp_diagnostics",
-                "description": "Get live compiler/LSP diagnostics (errors and warnings, 1-based line/col) for a Rust, C or C++ file via rust-analyzer or clangd. `complete: false` means the server was still analysing: call again.",
+                "description": "1-based LSP diagnostics for a Rust/C/C++ file. Call again if `complete: false`.",
                 "annotations": annotations("LSP diagnostics", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "file": { "type": "string", "description": "Path to the .rs, .c, .cpp or header file." },
-                        "wait_ms": { "type": "integer", "description": "Milliseconds to wait for fresh diagnostics after syncing the file (default 15000 for Rust, 8000 for C/C++; returns as soon as the server publishes)." }
+                        "file": { "type": "string", "description": "Source/header path." },
+                        "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." }
                     },
                     "required": ["file"]
                 }
             }),
             json!({
                 "name": "lsp_hover",
-                "description": "Get type signature and documentation at a 1-based (line, col) position in a Rust, C or C++ file.",
+                "description": "Type signature and docs at 1-based (line, col).",
                 "annotations": annotations("LSP hover", true, false, true),
                 "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line", "col"] }
             }),
             json!({
                 "name": "lsp_definition",
-                "description": "Go to symbol definition at a 1-based (line, col) position in a Rust, C or C++ file.",
+                "description": "Go to definition at 1-based (line, col).",
                 "annotations": annotations("LSP go to definition", true, false, true),
                 "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line", "col"] }
             }),
             json!({
                 "name": "lsp_references",
-                "description": "Find all references to the symbol at a 1-based (line, col) position in a Rust, C or C++ file.",
+                "description": "Find all references at 1-based (line, col).",
                 "annotations": annotations("LSP references", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
-                        "include_declaration": { "type": "boolean", "description": "Include the declaration itself (default true)." }
+                        "include_declaration": { "type": "boolean", "description": "Include declaration (true)." }
                     })),
                     "required": ["file", "line", "col"]
                 }
             }),
             json!({
                 "name": "lsp_symbols",
-                "description": "List symbols in a file (when `file` is given) or search symbols across the workspace (when `query` is given; project matches are ranked first and external headers/dependencies are omitted unless `include_external: true`).",
+                "description": "Document symbols (`file`) or workspace search (`query`; project ranked first, externals omitted unless `include_external: true`).",
                 "annotations": annotations("LSP symbols", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "file": { "type": "string", "description": "File path to list document symbols." },
-                        "query": { "type": "string", "description": "Search string for workspace-wide symbol lookup." },
-                        "workspace": { "type": "string", "description": "Workspace directory for workspace symbol search." },
-                        "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Optional language hint for workspace search." },
-                        "include_external": { "type": "boolean", "description": "Workspace search: also list matches outside the workspace (system/library headers, dependencies) when the workspace has matches of its own (default false). Results are ranked: workspace first, exact names first." }
+                        "file": { "type": "string", "description": "File for document symbols." },
+                        "query": { "type": "string", "description": "Workspace symbol query." },
+                        "workspace": { "type": "string", "description": "Workspace dir." },
+                        "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Language hint." },
+                        "include_external": { "type": "boolean", "description": "Include external headers/deps (false)." }
                     }
                 }
             }),
             json!({
                 "name": "lsp_rename",
-                "description": "Rename the symbol at a 1-based (line, col) position everywhere it is used (semantic rename via rust-analyzer/clangd) and write the edits to disk. Use apply=false to preview the edits. Waits for clangd's background index; if the server is still indexing, returns `complete: false` with the planned edits and writes nothing (call again). Edits outside the project (its Git work tree) and the workspace are refused.",
+                "description": "Semantic rename at 1-based (line, col) across the project (apply=false previews). Refuses edits outside project; returns `complete: false` without writing while indexing.",
                 "annotations": annotations("LSP rename", false, false, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
                         "new_name": { "type": "string", "description": "New identifier." },
-                        "apply": { "type": "boolean", "description": "Write the edits to disk (default true); false only returns the planned edits." }
+                        "apply": { "type": "boolean", "description": "Write edits (true); false previews." }
                     })),
                     "required": ["file", "line", "col", "new_name"]
                 }
             }),
             json!({
                 "name": "lsp_code_actions",
-                "description": "List quick fixes and refactorings (rust-analyzer assists, clangd fix-its/tweaks) for a 1-based position or range; pass `apply` (index from the list) or `title` to apply one and write it to disk.",
+                "description": "List quick fixes/refactorings at 1-based position/range; pass `apply` (index) or `title` to apply.",
                 "annotations": annotations("LSP code actions", false, false, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
-                        "end_line": { "type": "integer", "minimum": 1, "description": "1-based end line of the range (default: line)." },
-                        "end_col": { "type": "integer", "minimum": 1, "description": "1-based end column, exclusive (default: col)." },
-                        "apply": { "type": "integer", "minimum": 0, "description": "Index of the action to apply (from a previous listing)." },
-                        "title": { "type": "string", "description": "Apply the action with this title (exact, else case-insensitive substring)." }
+                        "end_line": { "type": "integer", "minimum": 1, "description": "1-based end line." },
+                        "end_col": { "type": "integer", "minimum": 1, "description": "1-based end col (exclusive)." },
+                        "apply": { "type": "integer", "minimum": 0, "description": "Action index." },
+                        "title": { "type": "string", "description": "Action title (exact or substring)." }
                     })),
                     "required": ["file", "line", "col"]
                 }
             }),
             json!({
                 "name": "skill_list",
-                "description": "List built-in Anvil coding skills (Rust, Modern C, Modern C++, CMake/Ninja/Debug, Anvil Toolkit).",
+                "description": "List built-in Anvil coding guides.",
                 "annotations": annotations("List skills", true, false, true),
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             json!({
                 "name": "skill_read",
-                "description": "Read the full Markdown instructions of a named Anvil skill.",
+                "description": "Read a built-in Anvil coding guide by name.",
                 "annotations": annotations("Read skill", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string", "description": "Skill name from skill_list (e.g. 'rust-systems', 'c-modern')." }
+                        "name": { "type": "string", "description": "Guide name (e.g. 'rust-systems', 'c-modern')." }
                     },
                     "required": ["name"]
                 }
@@ -531,11 +532,21 @@ impl ToolRegistry {
         let Some(tool) = str_arg(args, "tool") else {
             return ToolCallOutcome::err("missing required parameter `tool`");
         };
+        let mut files = string_vec(args, "files");
+        if let Some(f) = str_arg(args, "file") {
+            let f = f.to_string();
+            if !files.contains(&f) {
+                files.insert(0, f);
+            }
+        }
+        if files.is_empty() {
+            return ToolCallOutcome::err("missing required parameter `files` (or `file`)");
+        }
         let req = CcLintFormatRequest {
             workspace: self.resolve_workspace(args),
             tool: tool.to_string(),
             mode: str_arg(args, "mode").unwrap_or("check").to_string(),
-            files: string_vec(args, "files"),
+            files,
             build_dir: str_arg(args, "build_dir").map(str::to_string),
             timeout: Duration::from_secs(120),
         };
@@ -602,21 +613,27 @@ impl ToolRegistry {
         payload
     }
 
+    fn resolve_position(&self, args: &Value) -> Result<(PathBuf, u32, u32), String> {
+        let (file, line, col) = extract_position(args)?;
+        Ok((self.absolute(file), line, col))
+    }
+
     fn call_lsp_diagnostics(&self, args: &Value) -> ToolCallOutcome {
         let Some(file) = str_arg(args, "file") else {
             return ToolCallOutcome::err("missing required parameter `file`");
         };
+        let path = self.absolute(file);
         let wait = args
             .get("wait_ms")
             .and_then(Value::as_u64)
             .map(|ms| Duration::from_millis(ms.clamp(50, 120_000)));
-        match self.lsp.diagnostics(Path::new(file), wait) {
+        match self.lsp.diagnostics(&path, wait) {
             Ok(res) => {
                 let errors = res.items.iter().filter(|d| d.severity == "error").count();
                 let warnings = res.items.iter().filter(|d| d.severity == "warning").count();
                 let mut payload = json!({
                     "ok": true,
-                    "file": file,
+                    "file": path,
                     "complete": res.complete,
                     "count": res.items.len(),
                     "error_count": errors,
@@ -626,55 +643,55 @@ impl ToolRegistry {
                 if !res.complete {
                     payload["note"] = json!("the language server was still analysing when the wait ended; the list may be incomplete, call again (or pass a larger wait_ms)");
                 }
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(Path::new(file)), false))
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), false))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
     }
 
     fn call_lsp_hover(&self, args: &Value) -> ToolCallOutcome {
-        let (file, line, col) = match extract_position(args) {
+        let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        match self.lsp.hover(Path::new(file), line, col) {
+        match self.lsp.hover(&path, line, col) {
             Ok(hover) => {
                 let empty = hover.is_none();
-                let payload = json!({ "ok": true, "file": file, "line": line, "col": col, "hover": hover });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(Path::new(file)), empty))
+                let payload = json!({ "ok": true, "file": path, "line": line, "col": col, "hover": hover });
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
     }
 
     fn call_lsp_definition(&self, args: &Value) -> ToolCallOutcome {
-        let (file, line, col) = match extract_position(args) {
+        let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        match self.lsp.definition(Path::new(file), line, col) {
+        match self.lsp.definition(&path, line, col) {
             Ok(locations) => {
                 let empty = locations.is_empty();
                 let payload = json!({ "ok": true, "count": locations.len(), "locations": locations });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(Path::new(file)), empty))
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
     }
 
     fn call_lsp_references(&self, args: &Value) -> ToolCallOutcome {
-        let (file, line, col) = match extract_position(args) {
+        let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
         let include_decl = bool_arg(args, "include_declaration").unwrap_or(true);
-        match self.lsp.references(Path::new(file), line, col, include_decl) {
+        match self.lsp.references(&path, line, col, include_decl) {
             Ok(mut locations) => {
                 let total = locations.len();
                 let truncated = total > MAX_REFS;
                 locations.truncate(MAX_REFS);
                 let payload = json!({ "ok": true, "total": total, "truncated": truncated, "locations": locations });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(Path::new(file)), total == 0))
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -682,22 +699,27 @@ impl ToolRegistry {
 
     fn call_lsp_symbols(&self, args: &Value) -> ToolCallOutcome {
         if let Some(file) = str_arg(args, "file") {
-            return match self.lsp.document_symbols(Path::new(file)) {
+            let path = self.absolute(file);
+            return match self.lsp.document_symbols(&path) {
                 Ok(symbols) => {
                     let empty = symbols.is_empty();
                     let payload = json!({
                         "ok": true,
                         "scope": "document",
-                        "file": file,
+                        "file": path,
                         "count": symbols.len(),
                         "symbols": symbols
                     });
-                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(Path::new(file)), empty))
+                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
         }
-        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let Some(query) = args.get("query").and_then(Value::as_str) else {
+            return ToolCallOutcome::err(
+                "pass `file` to list document symbols, or `query` to search across the workspace",
+            );
+        };
         let ws = self.resolve_workspace(args);
         let hint = str_arg(args, "language").and_then(LanguageKind::parse_hint);
         let include_external = bool_arg(args, "include_external").unwrap_or(false);
@@ -730,7 +752,7 @@ impl ToolRegistry {
     }
 
     fn call_lsp_rename(&self, args: &Value) -> ToolCallOutcome {
-        let (file, line, col) = match extract_position(args) {
+        let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
@@ -738,7 +760,7 @@ impl ToolRegistry {
             return ToolCallOutcome::err("missing required parameter `new_name`");
         };
         let apply = bool_arg(args, "apply").unwrap_or(true);
-        match self.lsp.rename(Path::new(file), line, col, new_name, apply) {
+        match self.lsp.rename(&path, line, col, new_name, apply) {
             Ok(outcome) => {
                 let files = outcome.changes.len();
                 let mut payload = serde_json::to_value(&outcome).expect("rename outcome serializes");
@@ -760,7 +782,7 @@ impl ToolRegistry {
     }
 
     fn call_lsp_code_actions(&self, args: &Value) -> ToolCallOutcome {
-        let (file, line, col) = match extract_position(args) {
+        let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
@@ -768,9 +790,8 @@ impl ToolRegistry {
         let end_col = u32_arg(args, "end_col").unwrap_or(col);
         let index = args.get("apply").and_then(Value::as_u64).map(|i| i as usize);
         let title = str_arg(args, "title");
-        let path = Path::new(file);
         if index.is_none() && title.is_none() {
-            return match self.lsp.code_actions(path, (line, col), (end_line, end_col)) {
+            return match self.lsp.code_actions(&path, (line, col), (end_line, end_col)) {
                 Ok(actions) => {
                     let empty = actions.is_empty();
                     let payload = json!({
@@ -779,14 +800,14 @@ impl ToolRegistry {
                         "actions": actions,
                         "hint": "call again with `apply: <index>` to apply one"
                     });
-                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(path), empty))
+                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
         }
         match self
             .lsp
-            .apply_code_action(path, (line, col), (end_line, end_col), index, title)
+            .apply_code_action(&path, (line, col), (end_line, end_col), index, title)
         {
             Ok(outcome) => {
                 let mut payload = serde_json::to_value(&outcome).expect("code action outcome serializes");
@@ -886,6 +907,7 @@ fn compact_doctor(r: &Value) -> Value {
         "toolchains": toolchains,
         "tools": { "ok": tools.len() - problems.len(), "total": tools.len(), "problems": problems },
         "path": r["path"],
+        "windows": r["windows"],
         "agents": { "detected": r["agents"]["detected"], "configured": r["agents"]["configured"] },
         "warnings": r["warnings"],
         "errors": r["errors"],
@@ -974,5 +996,42 @@ mod tests {
         // No project matches: library matches are kept (e.g. looking up `std::vector`).
         let libs = rank_workspace_symbols(symbols[..1].to_vec(), "mul", ws, false);
         assert_eq!((libs.symbols.len(), libs.external_omitted), (1, 0));
+    }
+
+    #[test]
+    fn lsp_relative_paths_cc_lint_singular_file_and_compact_tool_schemas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let registry = ToolRegistry::new(
+            InstallLayout::new(tmp.path().join("anvil")),
+            ws.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+
+        // Relative LSP position resolves against default_workspace.
+        let (resolved, line, col) = registry
+            .resolve_position(&json!({ "file": "src/main.rs", "line": 3, "col": 5 }))
+            .unwrap();
+        assert_eq!(resolved, ws.join("src/main.rs"));
+        assert_eq!((line, col), (3, 5));
+
+        // lsp_symbols({}) without `file` or `query` returns a clear usage error.
+        let sym = registry.call_tool("lsp_symbols", &json!({}));
+        assert!(sym.is_error);
+        assert!(sym.payload["error"].as_str().unwrap().contains("file"));
+
+        // cc_lint_format with neither `files` nor `file` returns a clear usage error.
+        let lint = registry.call_tool("cc_lint_format", &json!({ "tool": "clang-format" }));
+        assert!(lint.is_error);
+        assert!(lint.payload["error"].as_str().unwrap().contains("files"));
+
+        // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
+        let list_json = serde_json::to_string(&registry.list_tools()).unwrap();
+        assert!(
+            list_json.len() < 12_000,
+            "tools/list grew too large: {} bytes",
+            list_json.len()
+        );
     }
 }
