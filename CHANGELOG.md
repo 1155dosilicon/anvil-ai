@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+Windows diagnostics, PE/COFF surgical checks, embedded application manifest, 8 extra LLVM shims, in-place refresh, and leaner MCP/LSP ergonomics for AI agents.
+
+- **Windows application manifest (`anvil.exe`):** `crates/anvil-cli/build.rs` embeds `anvil.manifest` (`longPathAware=true`, UTF-8 `activeCodePage`, `asInvoker`) as a pure-Rust COFF `.rsrc` resource with zero external tool dependencies (`rc.exe`/`mt.exe`/`windres` not required across MSVC, `gnullvm`, and `gnu` linkers).
+- **8 extra shims from the bundled `llvm-mingw` toolchain (0 KB added to bundles):** `mingw32-make`, `gendef`, `llvm-lib`, `llvm-dlltool`, `llvm-cov`, `llvm-profdata`, `llvm-objcopy`, and `llvm-cxxfilt`, with proper `anvil doctor` version/help probes.
+- **Windows host environment checks in `anvil doctor`:** new `windows` report block checking `LongPathsEnabled`, Developer Mode, free disk space on the `ANVIL_HOME` volume, `PATH` conflicts (tools shadowing `ANVIL_HOME\bin`, GNU coreutils `usr\bin\link.exe`, competing `gcc.exe`), plus an actionable Windows Defender exclusion hint when smoke tests hit `Access is denied` or run anomalously slow.
+- **Surgical PE/COFF & linker diagnostics (`anvil-mcp`):**
+  - Detects mixed `msvcrt.dll` + UCRT (`ucrtbase.dll` / `api-ms-win-crt-*`) dependencies in built executables and non-system DLLs (`cc_build`, `rust_cargo build`, and failed `run_program`).
+  - Inspects `.lib`/`.a`/`.obj`/`.o` inputs after link failures to flag 32-bit x86 / foreign architectures, MSVC `/GL` LTCG archives, and MSVC static CRT `.drectve` directives (`LIBCMT`, `OLDNAMES`, `MSVCPRT`, etc.).
+  - Attaches actionable Windows hints to `ld.lld` and `rustc` linker errors (MSVC C++ `?...@...` name mangling, `/GS` security cookies, `_gnu_exception_handler`, CRT mismatches, `___chkstk_ms`, and locked outputs).
+- **Locked output detection & transient retry (`rstrtmgr.dll`):** on linker `Permission denied` / `Access is denied`, queries Windows Restart Manager to name the exact locking process and PID; when no user process holds the file (typical transient Windows Defender lock), waits 250 ms and retries once automatically.
+- **In-place upgrades without a USB drive:** `anvil install --refresh` updates `bin\anvil.exe`, recreates all shims, reapplies toolchain defaults, and syncs skills/agents against an existing installation without needing `manifest.json`.
+- **Leaner, bug-free MCP & LSP calls:**
+  - Fixed all 7 `lsp_*` tools to resolve relative `file` paths against the workspace (matching `cc_build` / `run_program`).
+  - `cc_lint_format` now accepts `file` (singular) as well as `files`; `lsp_symbols({})` returns a clear usage error when neither `file` nor `query` is provided.
+  - Trimmed `initialize` instructions (-37%) and `tools/list` schemas (-33%) to save prompt tokens on every agent turn.
+
 ## 0.4.1
 
 - **Direct `rustc` and `RUSTFLAGS` builds for `x86_64-pc-windows-gnu`:** the `rustc` shim now injects `-C link-self-contained=yes` when compiling for `*-windows-gnu` (unless the caller already sets `link-self-contained`). Previously, only `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` carried it, so direct `rustc --target x86_64-pc-windows-gnu` invocations and Cargo builds with `RUSTFLAGS` set failed with `ld: cannot find crt2.o` / `-lmsvcrt` because `gnu_self_contained_bin` on `PATH` caused `rustc` to disable self-contained linking. `anvil doctor --smoke-test` now reuses the same helper as the shim so the two cannot drift.
