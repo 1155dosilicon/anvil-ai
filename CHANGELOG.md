@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.1
+
+NASM 3.02 in `build-tools`, Rust macro expansion via `lsp_hover`, and security/stability hardening across bundle repacking, shim dispatch, LSP, and MCP.
+
+- **NASM 3.02 (`build-tools` bundle & shim):** added official NASM 3.02 (`nasm-3.02-win64.zip`, pinned SHA-256) to the `build-tools` bundle via a new `StripTopDirIntoBin` repack layout, with `nasm` registered in `MANAGED_TOOLS` and documented in `README.md` and `skills/anvil-toolkit.md`.
+- **Rust macro expansion in MCP (`lsp_hover`):** added `expand_macro: true` to `lsp_hover` (calling `rust-analyzer/expandMacro`), failing fast on non-Rust files without spawning `clangd`, truncating oversized expansions cleanly at UTF-8 boundaries (`MAX_MACRO_EXPANSION_BYTES`, full output with `verbose: true`), and exposing `verbose` in `lsp_hover`'s tool schema.
+- **Archive/repack & bundle hardening (`anvil-bundle`, `anvil-core`):**
+  - `repack::map_entry_path` and `append_tar`/`append_zip` now reject path traversal (`..`), absolute paths, drive prefixes, `:` (NTFS ADS), and escaping/unsafe symlinks instead of silently stripping or skipping them, and preserve zip symlinks safely.
+  - `pack_bundle` and `sync_usb` validate bundle IDs, archive names, `target_subdir`, and recipe URLs before writing to disk; `stream_repack_to_tar_zst` replaces existing bundles atomically with retry instead of deleting the target first; `download_artifact` restricts `curl` redirect protocols (`--proto`/`--proto-redir`) and avoids `.part` filename collisions.
+  - `anvil-core` archive extraction rejects empty symlink targets and hard links targeting symlinks, and verifies canonical containment in the copy fallback.
+- **Shim dispatch & Windows env fixes (`anvil-env`):**
+  - `rustc_crt_static_args` now matches `-C target-feature=...crt-static` options specifically rather than matching substrings anywhere in arguments (preventing paths containing `crt-static` from dropping `+crt-static`).
+  - `rustup` routing and environment stripping use case- and separator-insensitive Windows path comparisons; `net` cache expires future-dated entries after clock rollbacks; `defender_exclusion_hint` quotes paths with `ps_quote` (covering typographic PowerShell single quotes).
+- **LSP bridge hardening & concurrency (`anvil-lsp`):**
+  - `EditPolicy` refuses deleting/renaming workspace roots themselves, fails closed on dangling symlinks (preventing writes outside the workspace through unresolvable links), and pre-checks rename collisions before mutating files.
+  - `LspPool` normalizes Windows workspace keys (case/separators) so different path spellings share one language server instance, and handles concurrent cold starts without killing an active server.
+  - `LspClient::diagnostics` and `wait_ready` wake immediately with `Disconnected` if the language server crashes instead of stalling until timeout; LSP 0-based coordinates saturate safely on `u32::MAX` sentinels; forced shutdown kills the server process tree idempotently; URI conversion fixes drive-relative paths, case-insensitive `localhost`, and `%00` rejection.
+- **MCP server fixes (`anvil-mcp`):**
+  - Fixed a UTF-8 char-boundary panic in `filelock::strip_error_suffix` on non-ASCII paths.
+  - `u32_arg` rejects values above `u32::MAX` instead of wrapping to 0; `lsp_code_actions` prevents inverted single-line ranges; `truncate_expansion` avoids collapsing output to 0 bytes on a leading newline.
+  - Escaped quotes/backslashes and stripped newlines in LLDB `breakpoint_command`; rejected path traversal in PE import DLL lookups; honored queued `notifications/cancelled` before launching queued tool calls and bounded incoming stdio lines to 64 MiB.
+
 ## 0.5.0
 
 Windows diagnostics, PE/COFF surgical checks, embedded application manifest, 8 extra LLVM shims, in-place refresh, and leaner MCP/LSP ergonomics for AI agents.
