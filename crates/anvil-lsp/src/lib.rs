@@ -15,5 +15,7 @@ pub use client::{DiagnosticsResult, LspClient, ServerCommand};
 pub use edit::{EditItem, FileChange};
 pub use error::{LspError, Result};
 pub use pool::{CodeActionItem, CodeActionOutcome, LspPool, RenameOutcome};
-pub use types::{discover_workspace_root, DiagnosticItem, HoverInfo, LanguageKind, LocationItem, SymbolItem};
+pub use types::{
+    discover_workspace_root, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+};
 pub use uri::{normalize_uri, path_to_uri, uri_to_path};

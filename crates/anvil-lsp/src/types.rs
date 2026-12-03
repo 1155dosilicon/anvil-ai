@@ -145,6 +145,13 @@ pub struct HoverInfo {
     pub col: Option<u32>,
 }
 
+/// Result of `rust-analyzer/expandMacro` at a Rust macro call/derive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExpandedMacro {
+    pub name: String,
+    pub expansion: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocationItem {
     pub file: PathBuf,

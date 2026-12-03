@@ -17,7 +17,7 @@ use crate::edit::{
     apply_changes, describe_changes, edit_items, plan_workspace_edit, touched_files, EditItem, EditPolicy, FileChange,
 };
 use crate::error::{LspError, Result};
-use crate::types::{discover_workspace_root, HoverInfo, LanguageKind, LocationItem, SymbolItem};
+use crate::types::{discover_workspace_root, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem};
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -254,6 +254,20 @@ impl LspPool {
         let (abs, client) = self.file_client(file)?;
         self.settle(&client, false);
         client.hover(&abs, line, col, self.req_timeout)
+    }
+
+    /// Expand the Rust macro at 1-based `(line, col)` via `rust-analyzer/expandMacro`.
+    pub fn expand_macro(&self, file: &Path, line: u32, col: u32) -> Result<Option<ExpandedMacro>> {
+        let abs = resolve_file(file, self.default_workspace.as_deref())?;
+        let (kind, root) = self.classify_file(&abs)?;
+        if kind != LanguageKind::Rust {
+            return Err(LspError::Invalid(
+                "macro expansion (`rust-analyzer/expandMacro`) is only supported for Rust files".into(),
+            ));
+        }
+        let client = self.client_for(kind, &root)?;
+        self.settle(&client, false);
+        client.expand_macro(&abs, line, col, self.req_timeout)
     }
 
     pub fn definition(&self, file: &Path, line: u32, col: u32) -> Result<Vec<LocationItem>> {

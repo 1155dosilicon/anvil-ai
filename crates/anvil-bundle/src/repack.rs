@@ -336,6 +336,16 @@ pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> Option<PathBuf> {
             }
             Some(out)
         }
+        UpstreamLayout::StripTopDirIntoBin => {
+            if parts.len() <= 1 {
+                return None;
+            }
+            let mut out = PathBuf::from("bin");
+            for p in &parts[1..] {
+                out.push(p);
+            }
+            Some(out)
+        }
         UpstreamLayout::RustComponent => {
             // Official Rust tarballs have layout:
             // `<pkg>-<ver>-<triple>/<component-dir>/{bin,lib,share,etc}/...`
@@ -403,6 +413,14 @@ mod tests {
         assert_eq!(
             map_entry_path(Path::new("ninja.exe"), UpstreamLayout::IntoBin),
             Some(PathBuf::from("bin/ninja.exe"))
+        );
+        assert_eq!(
+            map_entry_path(Path::new("nasm-3.02/nasm.exe"), UpstreamLayout::StripTopDirIntoBin),
+            Some(PathBuf::from("bin/nasm.exe"))
+        );
+        assert_eq!(
+            map_entry_path(Path::new("nasm-3.02/"), UpstreamLayout::StripTopDirIntoBin),
+            None
         );
         assert_eq!(
             map_entry_path(

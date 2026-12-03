@@ -20,6 +20,8 @@ pub enum UpstreamLayout {
     StripTopDir,
     /// Extract directly into `bin/` (e.g., `ninja.zip` containing just `ninja(.exe)`).
     IntoBin,
+    /// Strip single top-level directory and extract into `bin/` (e.g., `nasm-3.02-win64.zip` -> `bin/nasm.exe`).
+    StripTopDirIntoBin,
     /// Official Rust standalone tarball (`<pkg>-<ver>-<triple>/<component>/{bin,lib,...}` -> root).
     RustComponent,
 }
@@ -170,6 +172,7 @@ impl RecipeBook {
         let llvm_mingw_tag = "20261117";
         let cmake_ver = "4.5.0";
         let ninja_ver = "1.13.2";
+        let nasm_ver = "3.02";
 
         let rust_dist = "https://static.rust-lang.org/dist";
         // Host (and default target): linked by llvm-mingw against UCRT, the C runtime of
@@ -227,7 +230,7 @@ impl RecipeBook {
                 BundleRecipe {
                     id: "build-tools".into(),
                     platform: Platform::WindowsX86_64,
-                    version: format!("cmake-{cmake_ver}-ninja-{ninja_ver}"),
+                    version: format!("cmake-{cmake_ver}-ninja-{ninja_ver}-nasm-{nasm_ver}"),
                     target_subdir: "toolchains/build-tools".into(),
                     archive_name: "build-tools.tar.zst".into(),
                     artifacts: vec![
@@ -246,6 +249,14 @@ impl RecipeBook {
                             filename: format!("ninja-{ninja_ver}-win.zip"),
                             layout: UpstreamLayout::IntoBin,
                             sha256: Some(NINJA_SHA256.into()),
+                        },
+                        UpstreamArtifact {
+                            url: format!(
+                                "https://www.nasm.us/pub/nasm/releasebuilds/{nasm_ver}/win64/nasm-{nasm_ver}-win64.zip"
+                            ),
+                            filename: format!("nasm-{nasm_ver}-win64.zip"),
+                            layout: UpstreamLayout::StripTopDirIntoBin,
+                            sha256: Some(NASM_SHA256.into()),
                         },
                     ],
                 },
@@ -316,6 +327,8 @@ const LLVM_MINGW_SHA256: &str = "4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7
 const CMAKE_SHA256: &str = "301b1728317ccd84e984b02e366a8293735bc5ac618757d3d8f58b578f062411";
 /// GitHub release asset digest of ninja v1.13.2 `ninja-win.zip`.
 const NINJA_SHA256: &str = "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65";
+/// SHA-256 of official NASM 3.02 `nasm-3.02-win64.zip` from nasm.us.
+const NASM_SHA256: &str = "161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7";
 
 fn pinned(table: &[(&str, &str)], filename: &str) -> Option<String> {
     table.iter().find(|(f, _)| *f == filename).map(|(_, h)| h.to_string())

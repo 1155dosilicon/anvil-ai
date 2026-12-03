@@ -63,6 +63,7 @@ pub const MANAGED_TOOLS: &[ManagedTool] = &[
     tool("cmake", "build-tools"),
     tool("ctest", "build-tools"),
     tool("ninja", "build-tools"),
+    tool("nasm", "build-tools"),
 ];
 
 /// Shims created by earlier Anvil versions for tools that are no longer managed
@@ -182,6 +183,7 @@ mod tests {
         assert_eq!(name("cmake.exe"), Some("cmake"));
         assert_eq!(name("CMAKE.EXE"), Some("cmake"));
         assert_eq!(name("ctest.exe"), Some("ctest"));
+        assert_eq!(name("nasm.exe"), Some("nasm"));
         assert_eq!(name("llvm-windres.exe"), Some("llvm-windres"));
         assert_eq!(name(r"C:\Users\u\AppData\Local\anvil\bin\ld.lld.exe"), Some("ld.lld"));
         assert_eq!(name("ld.lld"), Some("ld.lld"));

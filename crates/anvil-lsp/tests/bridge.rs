@@ -110,6 +110,17 @@ fn main() {
                     ));
                 }
             }
+            "rust-analyzer/expandMacro" => {
+                if let Some(id) = id {
+                    if msg.contains("\"line\":1") {
+                        write_msg(&mut out, &format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"name\":\"answer!\",\"expansion\":\"42\"}}}}"
+                        ));
+                    } else {
+                        write_msg(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+                    }
+                }
+            }
             "textDocument/definition" => {
                 if let Some(id) = id {
                     write_msg(&mut out, &format!(
@@ -198,11 +209,21 @@ fn full_lsp_bridge_round_trip() {
     let diags_after = pool.diagnostics(&file, Some(Duration::from_secs(3))).unwrap();
     assert!(diags_after.items.is_empty(), "{diags_after:?}");
 
-    // 3. Hover, definition, references, document symbols, workspace symbols.
+    // 3. Hover, expand_macro, definition, references, document symbols, workspace symbols.
     let hover = pool.hover(&file, 1, 4).unwrap().unwrap();
     assert!(hover.contents.contains("fn answer() -> i32"));
     assert_eq!(hover.line, Some(1));
     assert_eq!(hover.col, Some(4));
+
+    let expanded = pool.expand_macro(&file, 2, 5).unwrap().unwrap();
+    assert_eq!(expanded.name, "answer!");
+    assert_eq!(expanded.expansion, "42");
+    assert_eq!(pool.expand_macro(&file, 1, 4).unwrap(), None);
+
+    // Macro expansion rejects C/C++ files cleanly.
+    let cpp = ws.join("dummy.cpp");
+    std::fs::write(&cpp, "int main() { return 0; }\n").unwrap();
+    assert!(pool.expand_macro(&cpp, 1, 1).is_err());
 
     let defs = pool.definition(&file, 2, 21).unwrap();
     assert_eq!(defs.len(), 1);
@@ -592,6 +613,16 @@ fn real_servers_rename_code_actions_and_readiness() {
         pool.busy(&main)
     );
     assert_eq!(poll(|| pool.busy(&main), Option::is_none), None);
+
+    // Real rust-analyzer/expandMacro on `println!("{total}");` at line 4, col 5.
+    let expanded = pool.expand_macro(&main, 4, 5).unwrap();
+    assert!(
+        expanded
+            .as_ref()
+            .is_some_and(|m| m.name == "println!" && m.expansion.contains("_print")),
+        "real expandMacro on println!: {expanded:?}"
+    );
+    assert_eq!(pool.expand_macro(&main, 1, 5).unwrap(), None);
 
     let preview = pool.rename(&main, 3, 23, "sum", false).unwrap();
     assert!(!preview.applied && preview.total_edits >= 2, "{preview:?}");

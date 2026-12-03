@@ -17,7 +17,7 @@ use crate::edit::{apply_workspace_edit, project_roots, touched_files, EditPolicy
 use crate::error::{LspError, Result};
 use crate::protocol::{read_message, write_message};
 use crate::types::{
-    severity_name, symbol_kind_name, DiagnosticItem, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+    severity_name, symbol_kind_name, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
 };
 use crate::uri::{normalize_uri, path_to_uri, uri_to_path};
 
@@ -539,6 +539,33 @@ impl LspClient {
             line: start_line,
             col: start_col,
         }))
+    }
+
+    /// Expand the Rust macro at 1-based `(line, col)` via `rust-analyzer/expandMacro`.
+    pub fn expand_macro(&self, file: &Path, line: u32, col: u32, timeout: Duration) -> Result<Option<ExpandedMacro>> {
+        if self.kind != LanguageKind::Rust {
+            return Err(LspError::Invalid(
+                "macro expansion (`rust-analyzer/expandMacro`) is only supported for Rust files".into(),
+            ));
+        }
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request(
+            "rust-analyzer/expandMacro",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+        )?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let expansion = val.get("expansion").and_then(Value::as_str).unwrap_or("").to_string();
+        if name.is_empty() && expansion.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ExpandedMacro { name, expansion }))
     }
 
     /// Go-to-definition at 1-based `(line, col)`.

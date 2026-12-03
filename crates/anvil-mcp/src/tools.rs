@@ -17,6 +17,8 @@ use crate::toolchain::{
 const MAX_REFS: usize = 100;
 /// Workspace symbol search results kept (ranked best first).
 const MAX_WORKSPACE_SYMBOLS: usize = 50;
+/// Default byte cap on `rust-analyzer/expandMacro` output (full output with `verbose: true`).
+const MAX_MACRO_EXPANSION_BYTES: usize = 16_000;
 
 struct RankedSymbols {
     symbols: Vec<anvil_lsp::SymbolItem>,
@@ -301,9 +303,15 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_hover",
-                "description": "Type signature and docs at 1-based (line, col).",
+                "description": "Type signature and docs at 1-based (line, col); set `expand_macro: true` on a Rust macro/derive to expand it via rust-analyzer.",
                 "annotations": annotations("LSP hover", true, false, true),
-                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line", "col"] }
+                "inputSchema": {
+                    "type": "object",
+                    "properties": with_props(position_props(), json!({
+                        "expand_macro": { "type": "boolean", "description": "Expand the Rust macro at (line, col) instead of hover (false)." }
+                    })),
+                    "required": ["file", "line", "col"]
+                }
             }),
             json!({
                 "name": "lsp_definition",
@@ -406,7 +414,7 @@ impl ToolRegistry {
             "run_program" => self.call_run_program(args, ctx),
             "debug_run" => self.call_debug_run(args, ctx),
             "lsp_diagnostics" => self.call_lsp_diagnostics(args),
-            "lsp_hover" => self.call_lsp_hover(args),
+            "lsp_hover" => self.call_lsp_hover(args, ctx),
             "lsp_definition" => self.call_lsp_definition(args),
             "lsp_references" => self.call_lsp_references(args),
             "lsp_symbols" => self.call_lsp_symbols(args),
@@ -649,11 +657,37 @@ impl ToolRegistry {
         }
     }
 
-    fn call_lsp_hover(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_hover(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        if bool_arg(args, "expand_macro").unwrap_or(false) {
+            return match self.lsp.expand_macro(&path, line, col) {
+                Ok(expanded) => {
+                    let empty = expanded.is_none();
+                    let mut truncated = false;
+                    let expanded_val = expanded.map(|mut m| {
+                        if !ctx.verbose && truncate_expansion(&mut m.expansion, MAX_MACRO_EXPANSION_BYTES) {
+                            truncated = true;
+                        }
+                        json!(m)
+                    });
+                    let mut payload = json!({
+                        "ok": true,
+                        "file": path,
+                        "line": line,
+                        "col": col,
+                        "macro": expanded_val
+                    });
+                    if truncated {
+                        payload["truncated"] = json!(true);
+                    }
+                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                }
+                Err(e) => ToolCallOutcome::err(e.to_string()),
+            };
+        }
         match self.lsp.hover(&path, line, col) {
             Ok(hover) => {
                 let empty = hover.is_none();
@@ -957,6 +991,24 @@ fn string_vec(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Truncate an oversized macro expansion at a UTF-8 newline boundary; returns `true` if cut.
+fn truncate_expansion(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = text[..cut].rfind('\n').unwrap_or(cut);
+    let omitted = text.len() - cut;
+    text.truncate(cut);
+    text.push_str(&format!(
+        "\n/* ... {omitted} bytes truncated; pass verbose: true for full expansion */"
+    ));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,6 +1077,27 @@ mod tests {
         let lint = registry.call_tool("cc_lint_format", &json!({ "tool": "clang-format" }));
         assert!(lint.is_error);
         assert!(lint.payload["error"].as_str().unwrap().contains("files"));
+
+        // expand_macro on a C++ file fails fast without spawning clangd.
+        let cpp = ws.join("main.cpp");
+        std::fs::write(&cpp, "int main() { return 0; }\n").unwrap();
+        let expand_cpp = registry.call_tool(
+            "lsp_hover",
+            &json!({ "file": "main.cpp", "line": 1, "col": 1, "expand_macro": true }),
+        );
+        assert!(expand_cpp.is_error);
+        assert!(
+            expand_cpp.payload["error"].as_str().unwrap().contains("Rust"),
+            "{}",
+            expand_cpp.payload
+        );
+
+        // Oversized macro expansions truncate cleanly on UTF-8 boundaries.
+        let mut big = "let x = \"é\";\n".repeat(2000);
+        assert!(truncate_expansion(&mut big, 100));
+        assert!(big.contains("truncated; pass verbose: true"));
+        let mut small = "fn ok() {}".to_string();
+        assert!(!truncate_expansion(&mut small, 100));
 
         // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
         let list_json = serde_json::to_string(&registry.list_tools()).unwrap();

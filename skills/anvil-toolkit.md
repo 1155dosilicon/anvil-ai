@@ -86,7 +86,8 @@ Agents configured by `anvil agents setup` start `ANVIL_HOME\bin\anvil.exe mcp`
    hint when they live in Anvil's toolchain, and ASan/UBSan `SUMMARY:` lines
    appear in `summary`), then `debug_run` for an LLDB `backtrace`, `stop_reason`
    and frame `variables` (optional `breakpoints` like `main.cpp:12`).
-5. **Navigate / refactor**: `lsp_hover`, `lsp_definition`, `lsp_references`,
+5. **Navigate / refactor**: `lsp_hover` (pass `expand_macro: true` on a Rust
+   macro/derive to expand it via `rust-analyzer`), `lsp_definition`, `lsp_references`,
    `lsp_symbols` (workspace search ranks project matches first and omits external
    headers/dependencies unless `include_external: true`), `lsp_rename` (writes
    all files; `apply: false` previews), `lsp_code_actions` (list, then
@@ -118,7 +119,7 @@ limited to the project (its Git work tree) and the default workspace.
 
 - Never call `rustup`, `winget`, `choco` or Visual Studio to get a compiler:
   Anvil already provides `clang`, `clang++`, `cargo`, `rustc`, `cmake`,
-  `ctest`, `ninja`, `mingw32-make`, `lldb`, `llvm-ar`, `llvm-windres`,
+  `ctest`, `ninja`, `nasm`, `mingw32-make`, `lldb`, `llvm-ar`, `llvm-windres`,
   `windres`, `llvm-readobj`, `llvm-pdbutil`, `llvm-rc`, `llvm-symbolizer`,
   `llvm-objcopy`, `llvm-cxxfilt`, `llvm-cov`, `llvm-profdata`, `llvm-lib`,
   `llvm-dlltool`, `gendef`, etc.
