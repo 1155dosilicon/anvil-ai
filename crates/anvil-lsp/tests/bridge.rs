@@ -247,6 +247,81 @@ fn full_lsp_bridge_round_trip() {
     pool.shutdown_all();
 }
 
+#[test]
+fn crashing_server_wakes_diagnostics_waiter_immediately() {
+    const CRASHING_LSP_SRC: &str = r#"
+use std::io::{self, BufRead, BufReader, Write};
+
+fn read_msg<R: BufRead>(r: &mut R) -> Option<String> {
+    let mut len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line).ok()? == 0 { return None; }
+        let t = line.trim_end_matches(&['\r', '\n'][..]);
+        if t.is_empty() { if len.is_some() { break; } continue; }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Content-Length") { len = v.trim().parse().ok(); }
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn write_msg<W: Write>(w: &mut W, json: &str) {
+    let _ = write!(w, "Content-Length: {}\r\n\r\n{}", json.len(), json);
+    let _ = w.flush();
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    while let Some(msg) = read_msg(&mut reader) {
+        if msg.contains("\"initialize\"") {
+            write_msg(&mut out, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}");
+        } else if msg.contains("\"textDocument/didOpen\"") {
+            // Crash immediately before publishing diagnostics.
+            std::process::exit(1);
+        }
+    }
+}
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let crash_bin = compile_rust_bin(tmp.path(), "mock_crash_lsp", CRASHING_LSP_SRC);
+    let ws = tmp.path().join("proj");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+    let file = ws.join("src").join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let pool = LspPool::new(InstallLayout::new(tmp.path().join("anvil")), Some(ws.clone()))
+        .with_server_override(
+            LanguageKind::Rust,
+            ServerCommand {
+                program: crash_bin,
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+        )
+        .with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        );
+
+    let started = std::time::Instant::now();
+    let err = pool.diagnostics(&file, Some(Duration::from_secs(10))).unwrap_err();
+    assert!(matches!(err, anvil_lsp::LspError::Disconnected), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "diagnostics waiter stalled after server crash: {:?}",
+        started.elapsed()
+    );
+}
+
 const MOCK_RA_FLYCHECK_SRC: &str = r#"
 use std::io::{self, BufRead, BufReader, Write};
 use std::thread;

@@ -308,7 +308,8 @@ impl ToolRegistry {
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
-                        "expand_macro": { "type": "boolean", "description": "Expand the Rust macro at (line, col) instead of hover (false)." }
+                        "expand_macro": { "type": "boolean", "description": "Expand the Rust macro at (line, col) instead of hover (false)." },
+                        "verbose": { "type": "boolean", "description": "Full macro expansion when expand_macro is true." }
                     })),
                     "required": ["file", "line", "col"]
                 }
@@ -821,7 +822,12 @@ impl ToolRegistry {
             Err(e) => return ToolCallOutcome::err(e),
         };
         let end_line = u32_arg(args, "end_line").unwrap_or(line).max(line);
-        let end_col = u32_arg(args, "end_col").unwrap_or(col);
+        let raw_end_col = u32_arg(args, "end_col").unwrap_or(col);
+        let end_col = if end_line == line {
+            raw_end_col.max(col)
+        } else {
+            raw_end_col
+        };
         let index = args.get("apply").and_then(Value::as_u64).map(|i| i as usize);
         let title = str_arg(args, "title");
         if index.is_none() && title.is_none() {
@@ -965,7 +971,7 @@ fn u32_arg(args: &Value, key: &str) -> Option<u32> {
     args.get(key)
         .and_then(Value::as_u64)
         .filter(|&n| n >= 1)
-        .map(|n| n as u32)
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 fn timeout_arg(args: &Value, default_secs: u64) -> Duration {
@@ -1000,7 +1006,12 @@ fn truncate_expansion(text: &mut String, max_bytes: usize) -> bool {
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    let cut = text[..cut].rfind('\n').unwrap_or(cut);
+    // Only snap back to a newline when it keeps at least half the byte budget
+    // (a single leading `\n` before a long line must not truncate to 0 bytes).
+    let cut = text[..cut]
+        .rfind('\n')
+        .filter(|&nl| nl >= cut / 2 && nl > 0)
+        .unwrap_or(cut);
     let omitted = text.len() - cut;
     text.truncate(cut);
     text.push_str(&format!(
@@ -1096,11 +1107,30 @@ mod tests {
         let mut big = "let x = \"é\";\n".repeat(2000);
         assert!(truncate_expansion(&mut big, 100));
         assert!(big.contains("truncated; pass verbose: true"));
+        let mut leading_nl = format!("\n{}", "x".repeat(500));
+        assert!(truncate_expansion(&mut leading_nl, 100));
+        assert!(
+            leading_nl.starts_with(&format!("\n{}", "x".repeat(99))),
+            "leading newline must not collapse output to 0 bytes: {leading_nl}"
+        );
         let mut small = "fn ok() {}".to_string();
         assert!(!truncate_expansion(&mut small, 100));
 
+        // Out-of-range u32 coordinates (e.g. u32::MAX + 1) are rejected rather than wrapping to 0.
+        assert_eq!(u32_arg(&json!({ "line": (u32::MAX as u64) + 1 }), "line"), None);
+        assert_eq!(u32_arg(&json!({ "line": 0 }), "line"), None);
+        assert_eq!(u32_arg(&json!({ "line": 1 }), "line"), Some(1));
+
+        // `lsp_hover` schema exposes `verbose` alongside `expand_macro`.
+        let tools = registry.list_tools();
+        let hover_schema = tools.iter().find(|t| t["name"] == "lsp_hover").unwrap();
+        assert!(
+            hover_schema["inputSchema"]["properties"]["verbose"].is_object(),
+            "lsp_hover must declare verbose in schema: {hover_schema}"
+        );
+
         // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
-        let list_json = serde_json::to_string(&registry.list_tools()).unwrap();
+        let list_json = serde_json::to_string(&tools).unwrap();
         assert!(
             list_json.len() < 12_000,
             "tools/list grew too large: {} bytes",

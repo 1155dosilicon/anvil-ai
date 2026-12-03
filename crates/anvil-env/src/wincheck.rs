@@ -95,11 +95,11 @@ pub fn check_windows_env(layout: &InstallLayout, env_mode: &EnvMode, warnings: &
 
 /// Ready-to-run PowerShell command to exclude `dir` from Windows Defender real-time scanning.
 pub fn defender_exclusion_hint(dir: &Path) -> String {
-    let escaped = dir.display().to_string().replace('\'', "''");
+    let quoted = crate::shell::ps_quote(&dir.display().to_string());
     format!(
         "Windows Defender may be locking or slowing down compiled binaries; \
          if you have admin rights, add an exclusion in elevated PowerShell: \
-         Add-MpPreference -ExclusionPath '{escaped}'"
+         Add-MpPreference -ExclusionPath {quoted}"
     )
 }
 
@@ -331,6 +331,11 @@ mod tests {
         assert!(
             hint.contains(r"Add-MpPreference -ExclusionPath 'C:\Users\O''Brien\anvil'"),
             "{hint}"
+        );
+        let typo = defender_exclusion_hint(Path::new("C:\\Users\\O\u{2019}Brien\\anvil"));
+        assert!(
+            typo.contains("Add-MpPreference -ExclusionPath 'C:\\Users\\O\u{2019}\u{2019}Brien\\anvil'"),
+            "{typo}"
         );
     }
 }

@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use anvil_core::archive::{check_symlink_target, sanitize_entry_path};
 use anvil_core::hash::sha256_file;
 use anvil_core::Platform;
 use anvil_env::MANAGED_TOOLS;
@@ -16,6 +18,7 @@ use zip::ZipArchive;
 use crate::error::{BundleError, Result};
 use crate::recipe::UpstreamLayout;
 
+#[derive(Debug)]
 pub struct RepackResult {
     pub sha256: String,
     pub size_bytes: u64,
@@ -39,7 +42,9 @@ pub fn stream_repack_to_tar_zst(
     if let Some(dir) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(io_err(dir))?;
     }
-    let tmp_out = out_path.with_extension("tar.zst.tmp");
+    let mut tmp_name = out_path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    tmp_name.push(".tmp");
+    let tmp_out = out_path.with_file_name(tmp_name);
     let result = repack_into(inputs, platform, &tmp_out, out_path, level);
     if result.is_err() {
         // Never leave a half-written archive behind.
@@ -121,10 +126,7 @@ fn repack_into(
         .sync_all()
         .map_err(io_err(&tmp_out))?;
 
-    if out_path.exists() {
-        let _ = fs::remove_file(out_path);
-    }
-    fs::rename(&tmp_out, out_path).map_err(io_err(out_path))?;
+    rename_with_retry(&tmp_out, out_path).map_err(io_err(out_path))?;
 
     let sha256 = sha256_file(out_path)?;
     let size_bytes = fs::metadata(out_path).map_err(io_err(out_path))?.len();
@@ -165,7 +167,14 @@ fn append_tar<R: Read, W: io::Write>(
             continue;
         }
         let raw_path = entry.path().map_err(io_err(src_path))?.into_owned();
-        let Some(mapped) = map_entry_path(&raw_path, layout) else {
+        let Some(mapped) = map_entry_path(&raw_path, layout).map_err(|reason| {
+            BundleError::InvalidRecipe(format!(
+                "{}: unsafe entry '{}': {reason}",
+                src_path.display(),
+                raw_path.display()
+            ))
+        })?
+        else {
             continue;
         };
         let key = path_key(&mapped);
@@ -206,6 +215,14 @@ fn append_tar<R: Read, W: io::Write>(
                 let Some(link) = entry.link_name().map_err(io_err(src_path))?.map(|c| c.into_owned()) else {
                     continue;
                 };
+                check_symlink_target(&mapped, &link).map_err(|reason| {
+                    BundleError::InvalidRecipe(format!(
+                        "{}: unsafe symlink '{}' -> '{}': {reason}",
+                        src_path.display(),
+                        mapped.display(),
+                        link.display()
+                    ))
+                })?;
                 let mut header = tar::Header::new_gnu();
                 header.set_entry_type(tar::EntryType::Symlink);
                 header.set_size(0);
@@ -219,7 +236,14 @@ fn append_tar<R: Read, W: io::Write>(
                 let Some(link) = entry.link_name().map_err(io_err(src_path))?.map(|c| c.into_owned()) else {
                     continue;
                 };
-                let Some(mapped_target) = map_entry_path(&link, layout) else {
+                let Some(mapped_target) = map_entry_path(&link, layout).map_err(|reason| {
+                    BundleError::InvalidRecipe(format!(
+                        "{}: unsafe hard link target '{}': {reason}",
+                        src_path.display(),
+                        link.display()
+                    ))
+                })?
+                else {
                     continue;
                 };
                 let mut header = tar::Header::new_gnu();
@@ -266,9 +290,20 @@ fn append_zip<W: io::Write>(
             detail: e.to_string(),
         })?;
         let Some(raw_path) = entry.enclosed_name() else {
-            continue;
+            return Err(BundleError::InvalidRecipe(format!(
+                "{}: unsafe zip entry '{}'",
+                src_path.display(),
+                entry.name()
+            )));
         };
-        let Some(mapped) = map_entry_path(&raw_path, layout) else {
+        let Some(mapped) = map_entry_path(&raw_path, layout).map_err(|reason| {
+            BundleError::InvalidRecipe(format!(
+                "{}: unsafe zip entry '{}': {reason}",
+                src_path.display(),
+                raw_path.display()
+            ))
+        })?
+        else {
             continue;
         };
         let key = path_key(&mapped);
@@ -291,6 +326,46 @@ fn append_zip<W: io::Write>(
         }
         record_tool(&mapped, exe_suffix, found_tools);
 
+        if entry.is_symlink() {
+            let mut target_bytes = Vec::new();
+            entry
+                .by_ref()
+                .take(4097)
+                .read_to_end(&mut target_bytes)
+                .map_err(io_err(src_path))?;
+            if target_bytes.len() > 4096 {
+                return Err(BundleError::InvalidRecipe(format!(
+                    "{}: symlink target for '{}' is too long",
+                    src_path.display(),
+                    mapped.display()
+                )));
+            }
+            let target_str = String::from_utf8(target_bytes).map_err(|_| {
+                BundleError::InvalidRecipe(format!(
+                    "{}: non-UTF-8 symlink target for '{}'",
+                    src_path.display(),
+                    mapped.display()
+                ))
+            })?;
+            let link = Path::new(&target_str);
+            check_symlink_target(&mapped, link).map_err(|reason| {
+                BundleError::InvalidRecipe(format!(
+                    "{}: unsafe zip symlink '{}' -> '{}': {reason}",
+                    src_path.display(),
+                    mapped.display(),
+                    link.display()
+                ))
+            })?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, &mapped, link)
+                .map_err(io_err(src_path))?;
+            continue;
+        }
+
         let mode = entry
             .unix_mode()
             .map(|m| m & 0o777)
@@ -310,8 +385,14 @@ fn append_zip<W: io::Write>(
 }
 
 /// Rewrite an upstream archive path according to `layout`.
-pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> Option<PathBuf> {
-    let parts: Vec<String> = raw
+///
+/// Rejects path traversal (`..`), absolute paths, drive prefixes, and `:` components
+/// instead of silently stripping them.
+pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> std::result::Result<Option<PathBuf>, &'static str> {
+    let Some(clean) = sanitize_entry_path(raw)? else {
+        return Ok(None);
+    };
+    let parts: Vec<String> = clean
         .components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
@@ -319,13 +400,13 @@ pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> Option<PathBuf> {
         })
         .collect();
     if parts.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    match layout {
+    Ok(match layout {
         UpstreamLayout::StripTopDir => {
             if parts.len() <= 1 {
-                return None;
+                return Ok(None);
             }
             Some(parts[1..].iter().collect())
         }
@@ -338,7 +419,7 @@ pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> Option<PathBuf> {
         }
         UpstreamLayout::StripTopDirIntoBin => {
             if parts.len() <= 1 {
-                return None;
+                return Ok(None);
             }
             let mut out = PathBuf::from("bin");
             for p in &parts[1..] {
@@ -352,12 +433,26 @@ pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> Option<PathBuf> {
             // Plus top-level metadata files (`install.sh` of the Rust installer, `components`, `rust-installer-version`)
             // and per-component `manifest.in` that we skip.
             if parts.len() <= 2 {
-                return None;
+                return Ok(None);
             }
             if parts[2] == "manifest.in" {
-                return None;
+                return Ok(None);
             }
             Some(parts[2..].iter().collect())
+        }
+    })
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 10 && e.kind() == io::ErrorKind::PermissionDenied => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50 * attempt));
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -407,42 +502,142 @@ mod tests {
     #[test]
     fn maps_all_upstream_layouts() {
         assert_eq!(
-            map_entry_path(Path::new("llvm-mingw-2025/bin/clang.exe"), UpstreamLayout::StripTopDir),
+            map_entry_path(Path::new("llvm-mingw-2025/bin/clang.exe"), UpstreamLayout::StripTopDir).unwrap(),
             Some(PathBuf::from("bin/clang.exe"))
         );
         assert_eq!(
-            map_entry_path(Path::new("ninja.exe"), UpstreamLayout::IntoBin),
+            map_entry_path(Path::new("ninja.exe"), UpstreamLayout::IntoBin).unwrap(),
             Some(PathBuf::from("bin/ninja.exe"))
         );
         assert_eq!(
-            map_entry_path(Path::new("nasm-3.02/nasm.exe"), UpstreamLayout::StripTopDirIntoBin),
+            map_entry_path(Path::new("nasm-3.02/nasm.exe"), UpstreamLayout::StripTopDirIntoBin).unwrap(),
             Some(PathBuf::from("bin/nasm.exe"))
         );
         assert_eq!(
-            map_entry_path(Path::new("nasm-3.02/"), UpstreamLayout::StripTopDirIntoBin),
+            map_entry_path(Path::new("nasm-3.02/"), UpstreamLayout::StripTopDirIntoBin).unwrap(),
             None
         );
         assert_eq!(
             map_entry_path(
                 Path::new("rustc-1.85.1-x86_64-pc-windows-gnu/rustc/bin/rustc.exe"),
                 UpstreamLayout::RustComponent
-            ),
+            )
+            .unwrap(),
             Some(PathBuf::from("bin/rustc.exe"))
         );
         assert_eq!(
             map_entry_path(
                 Path::new("rustc-1.85.1-x86_64-pc-windows-gnu/rustc/manifest.in"),
                 UpstreamLayout::RustComponent
-            ),
+            )
+            .unwrap(),
             None
         );
         assert_eq!(
             map_entry_path(
                 Path::new("rustc-1.85.1-x86_64-pc-windows-gnu/install.sh"),
                 UpstreamLayout::RustComponent
-            ),
+            )
+            .unwrap(),
             None
         );
+
+        // Traversal, absolute paths, drive prefixes, and ADS colons are rejected instead of stripped.
+        for bad in [
+            "../evil.exe",
+            "nasm-3.02/../../evil.exe",
+            "/etc/passwd",
+            r"C:\Windows\evil.exe",
+            "nasm-3.02/nasm.exe:stream",
+        ] {
+            for layout in [
+                UpstreamLayout::StripTopDir,
+                UpstreamLayout::IntoBin,
+                UpstreamLayout::StripTopDirIntoBin,
+                UpstreamLayout::RustComponent,
+            ] {
+                assert!(
+                    map_entry_path(Path::new(bad), layout).is_err(),
+                    "should reject {bad} under {layout:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repack_zip_strip_top_dir_into_bin_and_rejects_unsafe_entries() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Clean NASM-style zip repacks into bin/nasm.exe and records `nasm`.
+        let good_zip = tmp.path().join("nasm-3.02-win64.zip");
+        {
+            let f = File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.add_directory("nasm-3.02/", opts).unwrap();
+            zw.start_file("nasm-3.02/nasm.exe", opts).unwrap();
+            zw.write_all(b"MZ-nasm").unwrap();
+            zw.finish().unwrap();
+        }
+        let out = tmp.path().join("build-tools.tar.zst");
+        let res = stream_repack_to_tar_zst(
+            &[(good_zip, UpstreamLayout::StripTopDirIntoBin)],
+            Platform::WindowsX86_64,
+            &out,
+            1,
+        )
+        .unwrap();
+        assert_eq!(res.tools, vec!["nasm"]);
+        assert!(out.is_file());
+        assert!(!tmp.path().join("build-tools.tar.zst.tmp").exists());
+
+        // 2. Hostile zip with path traversal is rejected and preserves existing `out`.
+        let prev_bytes = fs::read(&out).unwrap();
+        let bad_zip = tmp.path().join("evil.zip");
+        {
+            let f = File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.exe", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = stream_repack_to_tar_zst(&[(bad_zip, UpstreamLayout::IntoBin)], Platform::WindowsX86_64, &out, 1)
+            .unwrap_err();
+        assert!(matches!(err, BundleError::InvalidRecipe(_)), "{err:?}");
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            prev_bytes,
+            "existing bundle preserved on failure"
+        );
+
+        // 3. Hostile tar.gz with escaping symlink is rejected.
+        let bad_tar = tmp.path().join("evil.tar.gz");
+        {
+            let f = File::create(&bad_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(enc);
+            let mut hdr = tar::Header::new_old();
+            let name = b"top/bin/escape";
+            let link = b"../../outside";
+            hdr.as_old_mut().name[..name.len()].copy_from_slice(name);
+            hdr.as_old_mut().linkname[..link.len()].copy_from_slice(link);
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            hdr.set_cksum();
+            tb.append(&hdr, io::empty()).unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let err = stream_repack_to_tar_zst(
+            &[(bad_tar, UpstreamLayout::StripTopDir)],
+            Platform::WindowsX86_64,
+            &out,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BundleError::InvalidRecipe(_)), "{err:?}");
     }
 
     #[test]

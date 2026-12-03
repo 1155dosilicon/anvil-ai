@@ -280,6 +280,9 @@ fn unpack_verified(req: &ExtractRequest<'_>, tmp: &Path, progress: &mut dyn Prog
                 ensure_no_symlink_ancestors(tmp, &rel).map_err(|r| unsafe_entry(&rel, r))?;
                 ensure_no_symlink_ancestors(tmp, &source).map_err(|r| unsafe_entry(&rel, r))?;
                 let src = tmp.join(&source);
+                if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(unsafe_entry(&rel, "hard link target cannot be a symlink"));
+                }
                 let dst = tmp.join(&rel);
                 if let Some(dir) = dst.parent() {
                     fs::create_dir_all(dir).at(dir)?;
@@ -345,6 +348,9 @@ pub fn sanitize_entry_path(raw: &Path) -> Result<Option<PathBuf>, &'static str> 
 /// would be resolved *through* that component, which may itself be a symlink
 /// (`d/s -> ..` + `d/t -> s/..` escapes although it looks fine lexically).
 pub fn check_symlink_target(rel: &Path, target: &Path) -> Result<(), &'static str> {
+    if target.as_os_str().is_empty() {
+        return Err("symlink target cannot be empty");
+    }
     let mut depth: usize = rel.parent().map(|p| p.components().count()).unwrap_or(0);
     let mut descended = false;
     for component in target.components() {
@@ -406,6 +412,15 @@ fn create_symlink(id: &str, root: &Path, rel: &Path, target: &Path, warnings: &m
         return Ok(());
     }
     // Creating symlinks needs Developer Mode or admin rights on Windows: copy instead.
+    if let (Ok(canon_root), Ok(canon_src)) = (fs::canonicalize(root), fs::canonicalize(&resolved)) {
+        if !canon_src.starts_with(&canon_root) {
+            return Err(CoreError::UnsafeEntry {
+                id: id.to_string(),
+                entry: rel.display().to_string(),
+                reason: "symlink target resolves outside the bundle directory".into(),
+            });
+        }
+    }
     if is_dir {
         // A link to one of its own ancestors (`a/b -> ..`) is a loop: copying it
         // would recurse into the copy until the path is too long.
@@ -586,7 +601,8 @@ mod tests {
         // `s/..` is resolved through `s`, which may itself be a symlink.
         assert!(check_symlink_target(Path::new("d/t"), Path::new("s/..")).is_err());
         assert!(check_symlink_target(rel, Path::new("../lib/../bin/clang")).is_err());
-        // Alternate data streams and drive-relative targets are rejected.
+        // Alternate data streams, empty targets, and drive-relative targets are rejected.
+        assert!(check_symlink_target(rel, Path::new("")).is_err());
         assert!(check_symlink_target(rel, Path::new("clang:stream")).is_err());
         assert!(check_symlink_target(rel, Path::new("C:relative")).is_err());
     }

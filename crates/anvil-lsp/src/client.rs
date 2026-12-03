@@ -78,6 +78,8 @@ struct DiagStore {
     flycheck_begin_seq: u64,
     /// Non-flycheck `$/progress` runs that began so far (clangd: background index).
     progress_begins: u64,
+    /// Set by `reader_loop` on EOF / broken pipe so waiters wake and fail fast.
+    disconnected: bool,
 }
 
 struct SharedState {
@@ -104,6 +106,7 @@ pub struct LspClient {
     last_used: Mutex<Instant>,
     /// When the first document was opened (clangd starts indexing after it).
     first_open: Mutex<Option<Instant>>,
+    shut_down: AtomicBool,
     _reader: Option<JoinHandle<()>>,
     _stderr: Option<JoinHandle<()>>,
 }
@@ -173,6 +176,7 @@ impl LspClient {
             started: Instant::now(),
             last_used: Mutex::new(Instant::now()),
             first_open: Mutex::new(None),
+            shut_down: AtomicBool::new(false),
             _reader: Some(reader),
             _stderr: stderr_handle,
         };
@@ -253,6 +257,9 @@ impl LspClient {
     }
 
     fn busy_locked(&self, store: &DiagStore) -> Option<String> {
+        if store.disconnected {
+            return None;
+        }
         let server = self.kind.server_tool();
         if self.expects_status.load(Ordering::Relaxed) {
             if store.status_seen {
@@ -316,6 +323,9 @@ impl LspClient {
         let deadline = Instant::now() + budget;
         let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if store.disconnected {
+                return false;
+            }
             if self.busy_locked(&store).is_none() {
                 return true;
             }
@@ -457,6 +467,9 @@ impl LspClient {
         let mut flycheck_settle_deadline: Option<Instant> = None;
         let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if store.disconnected {
+                return Err(LspError::Disconnected);
+            }
             if self.uses_flycheck {
                 if store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
                     let cur_seq = store.by_uri.get(&key).map(|(s, _)| *s).unwrap_or(0);
@@ -529,11 +542,11 @@ impl LspClient {
         let start_line = range
             .and_then(|r| r.pointer("/start/line"))
             .and_then(Value::as_u64)
-            .map(|n| n as u32 + 1);
+            .map(lsp_u32_to_1based);
         let start_col = range
             .and_then(|r| r.pointer("/start/character"))
             .and_then(Value::as_u64)
-            .map(|n| n as u32 + 1);
+            .map(lsp_u32_to_1based);
         Ok(Some(HoverInfo {
             contents,
             line: start_line,
@@ -777,8 +790,11 @@ impl LspClient {
         write_message(&mut *stdin, msg)
     }
 
-    /// Gracefully shut down the language server.
+    /// Gracefully shut down the language server (idempotent).
     pub fn shutdown(&self) {
+        if self.shut_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _ = self.request("shutdown", Value::Null, Duration::from_millis(800));
         let _ = self.notify("exit", Value::Null);
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
@@ -789,7 +805,7 @@ impl LspClient {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = child.kill();
+        let _ = anvil_env::process::kill_tree(&mut child);
         let _ = child.wait();
     }
 }
@@ -955,6 +971,10 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
     }
 
     // Wake up any waiters on disconnect.
+    {
+        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        store.disconnected = true;
+    }
     let waiters: Vec<_> = {
         let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.drain().map(|(_, tx)| tx).collect()
@@ -963,6 +983,12 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
         let _ = tx.send(Err(LspError::Disconnected));
     }
     shared.diag_cv.notify_all();
+}
+
+/// Convert a 0-based LSP coordinate to 1-based `u32`, saturating instead of overflowing
+/// on sentinel values such as `u32::MAX` ("end of line").
+fn lsp_u32_to_1based(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 /// Document text as editors sync it: without a leading UTF-8 BOM (common in files
@@ -979,18 +1005,16 @@ fn without_bom(text: String) -> String {
 fn parse_diagnostic(val: &Value) -> Option<DiagnosticItem> {
     let message = val.get("message")?.as_str()?.to_string();
     let range = val.get("range")?;
-    let line = range.pointer("/start/line").and_then(Value::as_u64).unwrap_or(0) as u32 + 1;
-    let col = range.pointer("/start/character").and_then(Value::as_u64).unwrap_or(0) as u32 + 1;
+    let line = lsp_u32_to_1based(range.pointer("/start/line").and_then(Value::as_u64).unwrap_or(0));
+    let col = lsp_u32_to_1based(range.pointer("/start/character").and_then(Value::as_u64).unwrap_or(0));
     let end_line = range
         .pointer("/end/line")
         .and_then(Value::as_u64)
-        .unwrap_or((line - 1) as u64) as u32
-        + 1;
+        .map_or(line, lsp_u32_to_1based);
     let end_col = range
         .pointer("/end/character")
         .and_then(Value::as_u64)
-        .unwrap_or((col - 1) as u64) as u32
-        + 1;
+        .map_or(col, lsp_u32_to_1based);
     let severity = severity_name(val.get("severity").and_then(Value::as_u64));
     let code = val.get("code").and_then(|c| match c {
         Value::String(s) => Some(s.clone()),
@@ -1075,17 +1099,17 @@ fn parse_one_location(val: &Value) -> Option<LocationItem> {
         (u, val.get("targetSelectionRange").or_else(|| val.get("targetRange"))?)
     };
     let file = uri_to_path(uri)?;
-    let line = range.pointer("/start/line").and_then(Value::as_u64)? as u32 + 1;
-    let col = range.pointer("/start/character").and_then(Value::as_u64)? as u32 + 1;
+    let line = lsp_u32_to_1based(range.pointer("/start/line").and_then(Value::as_u64)?);
+    let col = lsp_u32_to_1based(range.pointer("/start/character").and_then(Value::as_u64)?);
     // A missing end collapses onto the start (never before it).
     let end_line = range
         .pointer("/end/line")
         .and_then(Value::as_u64)
-        .map_or(line, |n| n as u32 + 1);
+        .map_or(line, lsp_u32_to_1based);
     let end_col = range
         .pointer("/end/character")
         .and_then(Value::as_u64)
-        .map_or(col, |n| n as u32 + 1);
+        .map_or(col, lsp_u32_to_1based);
     Some(LocationItem {
         file,
         line,
@@ -1113,16 +1137,18 @@ fn collect_doc_symbol(val: &Value, file: &Path, container: Option<&str>, out: &m
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let range = val.get("selectionRange").or_else(|| val.get("range"));
-    let line = range
-        .and_then(|r| r.pointer("/start/line"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32
-        + 1;
-    let col = range
-        .and_then(|r| r.pointer("/start/character"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32
-        + 1;
+    let line = lsp_u32_to_1based(
+        range
+            .and_then(|r| r.pointer("/start/line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
+    let col = lsp_u32_to_1based(
+        range
+            .and_then(|r| r.pointer("/start/character"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
 
     out.push(SymbolItem {
         name: name.to_string(),
@@ -1159,4 +1185,32 @@ fn parse_symbol_information(val: &Value) -> Option<SymbolItem> {
         line: loc.as_ref().map_or(1, |l| l.line),
         col: loc.as_ref().map_or(1, |l| l.col),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_coordinates_saturate_on_u32_max_sentinel() {
+        let diag = parse_diagnostic(&json!({
+            "message": "eof",
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 1, "character": u32::MAX }
+            }
+        }))
+        .unwrap();
+        assert_eq!((diag.line, diag.col, diag.end_line, diag.end_col), (1, 1, 2, u32::MAX));
+
+        let loc = parse_one_location(&json!({
+            "uri": "file:///C:/a.rs",
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": u64::MAX }
+            }
+        }))
+        .unwrap();
+        assert_eq!(loc.end_col, u32::MAX);
+    }
 }

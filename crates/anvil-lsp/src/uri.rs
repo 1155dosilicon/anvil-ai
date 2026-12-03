@@ -7,8 +7,12 @@ use crate::error::{LspError, Result};
 /// Convert an absolute (or relative, made absolute) path into a `file://` URI.
 pub fn path_to_uri(path: &Path) -> Result<String> {
     let raw_in = path.to_string_lossy();
+    let raw_bytes = raw_in.as_bytes();
     let looks_like_win_abs = raw_in.starts_with(r"\\")
-        || (raw_in.len() >= 2 && raw_in.as_bytes()[0].is_ascii_alphabetic() && raw_in.as_bytes()[1] == b':');
+        || (raw_bytes.len() >= 3
+            && raw_bytes[0].is_ascii_alphabetic()
+            && raw_bytes[1] == b':'
+            && matches!(raw_bytes[2], b'\\' | b'/'));
     let abs = if path.is_absolute() || looks_like_win_abs {
         path.to_path_buf()
     } else {
@@ -57,8 +61,8 @@ pub fn path_to_uri(path: &Path) -> Result<String> {
 /// Convert a `file://` URI back into a local [`PathBuf`].
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let path_part = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
-        format!("/{after_localhost}")
+    let path_part = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        format!("/{}", &rest[10..])
     } else if rest.starts_with('/') {
         rest.to_string()
     } else {
@@ -114,10 +118,17 @@ fn percent_decode(input: &str) -> Option<String> {
             .then(|| Some((from_hex(bytes[i + 1])?, from_hex(bytes[i + 2])?)))
             .flatten();
         if let Some((hi, lo)) = escape {
-            out.push((hi << 4) | lo);
+            let b = (hi << 4) | lo;
+            if b == 0 {
+                return None;
+            }
+            out.push(b);
             i += 3;
         } else {
             // A stray `%` (not followed by two hex digits) is kept literally.
+            if bytes[i] == 0 {
+                return None;
+            }
             out.push(bytes[i]);
             i += 1;
         }
@@ -175,5 +186,12 @@ mod tests {
         assert_eq!(back, PathBuf::from(r"C:\Users\Eli\rtest\src\main.rs"));
         let d_back = uri_to_path("file:///d:/anvil/src/lib.rs").unwrap();
         assert_eq!(d_back, PathBuf::from(r"D:\anvil\src\lib.rs"));
+        assert_eq!(
+            uri_to_path("file://LOCALHOST/C:/dev/a.rs").unwrap(),
+            PathBuf::from(r"C:\dev\a.rs")
+        );
+        assert_eq!(uri_to_path("file:///C:/dev/a%00.rs"), None);
+        let drive_rel = path_to_uri(Path::new("C:foo.rs")).unwrap();
+        assert!(drive_rel.starts_with("file:///C:/"), "{drive_rel}");
     }
 }

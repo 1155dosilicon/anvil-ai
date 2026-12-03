@@ -342,7 +342,16 @@ fn is_version_probe(args: &[OsString]) -> bool {
 /// would otherwise link `libunwind.dll` dynamically and fail to start (0xC0000135)
 /// outside Anvil's environment.
 pub fn rustc_crt_static_args(layout: &InstallLayout, args: &[OsString]) -> Vec<OsString> {
-    let user_choice = args.iter().any(|a| a.to_string_lossy().contains("crt-static"));
+    let is_crt_static_opt = |s: &str| {
+        s.strip_prefix("target-feature=")
+            .is_some_and(|v| v.contains("crt-static"))
+    };
+    let user_choice = args
+        .windows(2)
+        .any(|w| w[0] == "-C" && is_crt_static_opt(&w[1].to_string_lossy()))
+        || args
+            .iter()
+            .any(|a| a.to_string_lossy().strip_prefix("-C").is_some_and(is_crt_static_opt));
     if user_choice || is_version_probe(args) || !compiles_for_gnullvm(layout, args) || !has_gnullvm_std(layout) {
         return Vec::new();
     }
@@ -784,8 +793,14 @@ mod tests {
             rustc_crt_static_args(&llvm, &os(&["main.rs"])),
             os(&["-C", "target-feature=+crt-static"])
         );
+        assert_eq!(
+            rustc_crt_static_args(&llvm, &os(&[r"C:\dev\crt-static-demo\main.rs"])),
+            os(&["-C", "target-feature=+crt-static"]),
+            "source path containing crt-static is not a codegen flag"
+        );
         for none in [
             &["-C", "target-feature=-crt-static", "main.rs"][..],
+            &["-C", "target-feature=+avx,-crt-static", "main.rs"],
             &["-Ctarget-feature=+crt-static", "main.rs"],
             &["--target", GNU_TRIPLE, "main.rs"],
             &["-vV"],

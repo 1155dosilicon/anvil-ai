@@ -150,6 +150,9 @@ pub fn dll_search_dirs(program: &Path, cwd: &Path, path_var: Option<&OsStr>) -> 
 }
 
 fn find_dll(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+        return None;
+    }
     dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
@@ -548,6 +551,9 @@ mod tests {
         assert!(missing.iter().any(|m| m.eq_ignore_ascii_case(&fake)), "{missing:?}");
         assert!(locate_dll(&fake, &dirs).is_none());
         assert!(locate_dll("kernel32.dll", &dirs).is_some());
+        // Path traversal or absolute import names in a crafted PE are refused.
+        assert!(locate_dll(r"..\..\Windows\System32\cmd.exe", &dirs).is_none());
+        assert!(locate_dll(r"C:\Windows\System32\cmd.exe", &dirs).is_none());
     }
 
     #[test]

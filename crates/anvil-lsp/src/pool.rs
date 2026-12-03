@@ -97,7 +97,7 @@ pub struct LspPool {
     layout: InstallLayout,
     default_workspace: Option<PathBuf>,
     overrides: HashMap<LanguageKind, ServerCommand>,
-    clients: Mutex<HashMap<(LanguageKind, PathBuf), Arc<LspClient>>>,
+    clients: Mutex<HashMap<(LanguageKind, String), Arc<LspClient>>>,
     idle_timeout: Duration,
     init_timeout: Duration,
     req_timeout: Duration,
@@ -138,7 +138,7 @@ impl LspPool {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<_> = map
                 .iter()
-                .filter(|(_, c)| !c.is_alive() || now.duration_since(c.last_used()) >= self.idle_timeout)
+                .filter(|(_, c)| !c.is_alive() || now.saturating_duration_since(c.last_used()) >= self.idle_timeout)
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.iter().filter_map(|k| map.remove(k)).collect()
@@ -476,12 +476,12 @@ impl LspPool {
 
     fn existing_client(&self, kind: LanguageKind, root: &Path) -> Option<Arc<LspClient>> {
         let map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&(kind, root.to_path_buf())).filter(|c| c.is_alive()).cloned()
+        map.get(&(kind, pool_root_key(root))).filter(|c| c.is_alive()).cloned()
     }
 
     fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<Arc<LspClient>> {
         self.evict_stale();
-        let key = (kind, root.to_path_buf());
+        let key = (kind, pool_root_key(root));
         {
             let map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(client) = map.get(&key) {
@@ -492,15 +492,21 @@ impl LspPool {
         }
         let cmd = self.resolve_server_command(kind, root)?;
         let client = Arc::new(LspClient::start(kind, root.to_path_buf(), &cmd, self.init_timeout)?);
-        let replaced = {
+        let (active, to_shutdown) = {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(key, Arc::clone(&client))
+            if let Some(existing) = map.get(&key).filter(|c| c.is_alive()).cloned() {
+                // Another caller started a live server for the same workspace concurrently:
+                // keep it and shut down our duplicate outside the lock.
+                (existing, Some(client))
+            } else {
+                let dead = map.insert(key, Arc::clone(&client));
+                (client, dead)
+            }
         };
-        // A dead server for the same key: shut it down outside the lock.
-        if let Some(old) = replaced {
+        if let Some(old) = to_shutdown {
             old.shutdown();
         }
-        Ok(client)
+        Ok(active)
     }
 
     fn resolve_server_command(&self, kind: LanguageKind, root: &Path) -> Result<ServerCommand> {
@@ -532,6 +538,21 @@ impl Drop for LspPool {
     fn drop(&mut self) {
         self.shutdown_all();
     }
+}
+
+/// Case- and separator-normalized key for workspace roots on Windows so `C:/Proj` and
+/// `c:\proj\` reuse the same language server instance instead of spawning duplicates.
+fn pool_root_key(root: &Path) -> String {
+    let resolved = std::fs::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .unwrap_or_else(|_| root.to_path_buf());
+    let text = resolved.display().to_string().replace('/', "\\");
+    let text = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(text)
+    };
+    text.trim_end_matches('\\').to_lowercase()
 }
 
 fn resolve_file(file: &Path, default_workspace: Option<&Path>) -> Result<PathBuf> {
@@ -621,5 +642,18 @@ mod tests {
         std::fs::write(root.join("build").join("compile_commands.json"), db.to_string()).unwrap();
         assert_eq!(first_compile_db_source(root), Some(root.join("src/b.cpp")));
         assert_eq!(first_compile_db_source(&root.join("src")), None);
+    }
+
+    #[test]
+    fn pool_root_key_unifies_windows_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("MyProj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let slash = PathBuf::from(proj.display().to_string().replace('\\', "/"));
+        let lower = PathBuf::from(proj.display().to_string().to_lowercase());
+        let trailing = PathBuf::from(format!("{}\\", proj.display()));
+        assert_eq!(pool_root_key(&proj), pool_root_key(&slash));
+        assert_eq!(pool_root_key(&proj), pool_root_key(&lower));
+        assert_eq!(pool_root_key(&proj), pool_root_key(&trailing));
     }
 }

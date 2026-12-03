@@ -38,7 +38,7 @@ fn read_cached(path: &Path, now: u64) -> Option<bool> {
     let text = std::fs::read_to_string(path).ok()?;
     let (state, ts) = text.trim().split_once(' ')?;
     let ts: u64 = ts.parse().ok()?;
-    if now.saturating_sub(ts) > CACHE_TTL_SECS {
+    if ts > now || now - ts > CACHE_TTL_SECS {
         return None;
     }
     match state {
@@ -134,6 +134,11 @@ mod tests {
         std::fs::write(&f, "offline 100").unwrap();
         assert_eq!(read_cached(&f, 130), Some(false));
         assert_eq!(read_cached(&f, 100 + CACHE_TTL_SECS + 1), None);
+        assert_eq!(
+            read_cached(&f, 50),
+            None,
+            "future timestamp after clock rollback expires"
+        );
         std::fs::write(&f, "online 100\n").unwrap();
         assert_eq!(read_cached(&f, 100), Some(true));
         std::fs::write(&f, "garbage").unwrap();

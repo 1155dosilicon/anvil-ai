@@ -701,6 +701,33 @@ fn tool_calls_can_be_cancelled_and_report_progress() {
 }
 
 #[test]
+fn queued_tool_call_cancelled_before_start_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("should_not_exist.txt");
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let r = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("PING.EXE"), "args":["-n","2","127.0.0.1"]}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("cmd.exe"), "args":["/C", format!("echo boom > \"{}\"", marker.display())]}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"user"}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+        ],
+    );
+    assert!(r.iter().any(|m| m["id"] == 1), "{r:?}");
+    assert!(
+        r.iter().all(|m| m["id"] != 2),
+        "queued & cancelled call must not respond: {r:?}"
+    );
+    assert!(r.iter().any(|m| m["id"] == 3), "{r:?}");
+    assert!(!marker.exists(), "queued & cancelled call must never have executed");
+}
+
+#[test]
 fn run_program_feeds_stdin_and_decodes_crashes() {
     let tmp = tempfile::tempdir().unwrap();
     let registry = ToolRegistry::new(

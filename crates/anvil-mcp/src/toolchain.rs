@@ -1620,18 +1620,37 @@ pub struct DebugReport {
     pub truncated: bool,
 }
 
+/// Escape a value for an LLDB double-quoted command argument and strip line breaks/NULs.
+fn escape_lldb_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '\0' => {}
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// `file:line` → `breakpoint set --file F --line L`; anything else → `--name`.
 fn breakpoint_command(spec: &str) -> String {
     let spec = spec.trim();
     if let Some((file, line)) = spec.rsplit_once(':') {
         if let Ok(line) = line.trim().parse::<u32>() {
             if !file.is_empty() {
-                let file = Path::new(file).file_name().map(|f| f.to_string_lossy().into_owned());
-                return format!("breakpoint set --file \"{}\" --line {line}", file.unwrap_or_default());
+                let file = Path::new(file)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return format!("breakpoint set --file \"{}\" --line {line}", escape_lldb_arg(&file));
             }
         }
     }
-    format!("breakpoint set --name \"{spec}\"")
+    format!("breakpoint set --name \"{}\"", escape_lldb_arg(spec))
 }
 
 /// LLDB batch arguments: breakpoints, `run`, then backtrace + locals wherever the
@@ -2117,6 +2136,16 @@ mod tests {
         };
         let args = lldb_args(&no_bp, Path::new("app.exe"));
         assert_eq!(args.iter().filter(|a| *a == "-o").count(), 1, "only `run`: {args:?}");
+
+        // Quotes, backslashes, and newlines in breakpoints stay safely escaped inside LLDB strings.
+        assert_eq!(
+            breakpoint_command("foo\"\nplatform shell calc"),
+            "breakpoint set --name \"foo\\\"platform shell calc\""
+        );
+        assert_eq!(
+            breakpoint_command(r#"weird"file.cpp:12"#),
+            r#"breakpoint set --file "weird\"file.cpp" --line 12"#
+        );
     }
 
     #[test]

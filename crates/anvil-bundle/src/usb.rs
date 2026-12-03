@@ -3,10 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anvil_agents::skills::embedded as embedded_skills;
 use anvil_agents::templates::USB_TEMPLATES;
 use anvil_core::hash::sha256_file;
+use anvil_core::paths::{is_safe_component, is_safe_relative_path};
 use anvil_core::{pack_dir_tar_zst, BundleSpec, Manifest, Platform, ANVIL_VERSION, MANIFEST_FILE};
 use anvil_env::MANAGED_TOOLS;
 use serde::Serialize;
@@ -203,10 +205,18 @@ pub struct PackReport {
 
 /// Pack `source_dir` into `<usb>/bundles/<platform>/<archive>.tar.zst` and upsert it in `manifest.json`.
 pub fn pack_bundle(req: &PackRequest<'_>) -> Result<PackReport> {
+    if !is_safe_component(req.id) {
+        return Err(BundleError::InvalidRecipe(format!("invalid bundle id '{}'", req.id)));
+    }
     let archive_file = req
         .archive_name
         .map(str::to_string)
         .unwrap_or_else(|| format!("{}.tar.zst", req.id));
+    if !is_safe_component(&archive_file) {
+        return Err(BundleError::InvalidRecipe(format!(
+            "archive_name '{archive_file}' must be a plain file name"
+        )));
+    }
     let rel_archive = format!("bundles/{}/{}", req.platform.as_str(), archive_file);
     let out_path = req
         .usb_dir
@@ -217,6 +227,11 @@ pub fn pack_bundle(req: &PackRequest<'_>) -> Result<PackReport> {
         .target_subdir
         .map(str::to_string)
         .unwrap_or_else(|| format!("toolchains/{}", req.id));
+    if !is_safe_relative_path(&target_subdir) {
+        return Err(BundleError::InvalidRecipe(format!(
+            "unsafe target_subdir '{target_subdir}'"
+        )));
+    }
 
     let info = pack_dir_tar_zst(req.source_dir, &out_path, req.level.clamp(1, 19))?;
     let tools = detect_tools_in_source(req.source_dir, req.platform);
@@ -461,6 +476,7 @@ fn crates_selected(book: &RecipeBook, opts: &SyncOptions) -> Option<CratesRecipe
 /// Download upstream toolchains via `curl`, unpack and normalize into a clean staging directory,
 /// and pack them into `.tar.zst` bundles on `opts.usb_dir`.
 pub fn sync_usb(book: &RecipeBook, opts: &SyncOptions) -> Result<SyncReport> {
+    book.validate().map_err(BundleError::InvalidRecipe)?;
     let selected = book.select(&opts.targets, &opts.only);
     let crates_recipe = crates_selected(book, opts);
     if opts.dry_run {
@@ -637,10 +653,30 @@ fn download_artifact(artifact: &UpstreamArtifact, dest: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    let tmp = dest.with_extension("part");
+    let mut tmp_name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    tmp_name.push(".part");
+    let tmp = dest.with_file_name(tmp_name);
+    let proto = if artifact.url.starts_with("https://") {
+        "=https"
+    } else {
+        "=http,https"
+    };
     let status = Command::new("curl")
-        .args(["--fail", "--location", "--retry", "3", "--continue-at", "-", "-o"])
+        .args([
+            "--fail",
+            "--location",
+            "--proto",
+            proto,
+            "--proto-redir",
+            proto,
+            "--retry",
+            "3",
+            "--continue-at",
+            "-",
+            "-o",
+        ])
         .arg(&tmp)
+        .arg("--")
         .arg(&artifact.url)
         .status()
         .map_err(|_| BundleError::MissingHostTool("curl".into()))?;
@@ -660,8 +696,22 @@ fn download_artifact(artifact: &UpstreamArtifact, dest: &Path) -> Result<()> {
             });
         }
     }
-    fs::rename(&tmp, dest).map_err(io_err(dest))?;
+    rename_with_retry(&tmp, dest).map_err(io_err(dest))?;
     Ok(())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50 * attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
@@ -669,7 +719,7 @@ fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
     text.push('\n');
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text.as_bytes()).map_err(io_err(&tmp))?;
-    fs::rename(&tmp, path).map_err(io_err(path))?;
+    rename_with_retry(&tmp, path).map_err(io_err(path))?;
     Ok(())
 }
 
@@ -733,6 +783,56 @@ mod tests {
         let bad = verify_usb(&usb).unwrap();
         assert!(!bad.ok);
         assert!(!bad.errors.is_empty());
+    }
+
+    #[test]
+    fn pack_bundle_rejects_traversal_before_writing_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb = tmp.path().join("usb");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"x").unwrap();
+
+        let err = pack_bundle(&PackRequest {
+            usb_dir: &usb,
+            platform: Platform::WindowsX86_64,
+            id: "evil",
+            version: "1",
+            source_dir: &src,
+            target_subdir: None,
+            archive_name: Some("../../escaped.tar.zst"),
+            level: 1,
+        })
+        .unwrap_err();
+        assert!(matches!(err, BundleError::InvalidRecipe(_)), "{err:?}");
+        assert!(!usb.join("escaped.tar.zst").exists());
+        assert!(!tmp.path().join("escaped.tar.zst").exists());
+
+        let err = pack_bundle(&PackRequest {
+            usb_dir: &usb,
+            platform: Platform::WindowsX86_64,
+            id: "../evil",
+            version: "1",
+            source_dir: &src,
+            target_subdir: None,
+            archive_name: None,
+            level: 1,
+        })
+        .unwrap_err();
+        assert!(matches!(err, BundleError::InvalidRecipe(_)), "{err:?}");
+
+        let err = pack_bundle(&PackRequest {
+            usb_dir: &usb,
+            platform: Platform::WindowsX86_64,
+            id: "ok",
+            version: "1",
+            source_dir: &src,
+            target_subdir: Some("../outside"),
+            archive_name: None,
+            level: 1,
+        })
+        .unwrap_err();
+        assert!(matches!(err, BundleError::InvalidRecipe(_)), "{err:?}");
     }
 
     /// A drive written by Anvil 0.1 (Windows + Linux) stays usable and is cleaned by `init-usb`.

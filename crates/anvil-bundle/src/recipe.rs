@@ -119,8 +119,8 @@ impl RecipeBook {
                 check(is_safe_component(&a.filename), || {
                     format!("{what}: artifact filename '{}' must be a plain file name", a.filename)
                 })?;
-                check(a.url.starts_with("https://") || a.url.starts_with("http://"), || {
-                    format!("{what}: artifact url '{}' must be http(s)", a.url)
+                check(is_safe_http_url(&a.url), || {
+                    format!("{what}: artifact url '{}' must be a valid http(s) URL", a.url)
                 })?;
                 if let Some(sha) = &a.sha256 {
                     check(is_sha256_hex(sha), || {
@@ -280,6 +280,13 @@ fn check(ok: bool, msg: impl FnOnce() -> String) -> std::result::Result<(), Stri
     } else {
         Err(msg())
     }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/') && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Upstream SHA-256 of the built-in Rust components (`<url>.sha256` on static.rust-lang.org).
@@ -485,6 +492,9 @@ mod tests {
             |b| b.bundles[0].archive_name = "../../evil.tar.zst".into(),
             |b| b.bundles[0].target_subdir = r"..\outside".into(),
             |b| b.bundles[0].artifacts[0].url = "file:///C:/Windows/win.ini".into(),
+            |b| b.bundles[0].artifacts[0].url = "https://".into(),
+            |b| b.bundles[0].artifacts[0].url = "https://example.com/a\nb".into(),
+            |b| b.bundles[0].artifacts[0].url = "https://example.com/a b".into(),
             |b| b.bundles[0].artifacts[0].sha256 = Some("abc".into()),
             |b| b.crates.as_mut().unwrap().crates[0].name = "serde = \"1\"\n[build-dependencies]\nx".into(),
             |b| b.crates.as_mut().unwrap().crates[0].features = vec!["derive\"]".into()],

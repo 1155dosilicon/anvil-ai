@@ -3,7 +3,7 @@
 //! LSP positions count UTF-16 code units from 0; everything returned to agents is
 //! 1-based (see [`EditItem`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -215,10 +215,10 @@ pub fn edit_items(changes: &[Change]) -> Vec<EditItem> {
             for e in edits {
                 items.push(EditItem {
                     file: file.clone(),
-                    line: e.start_line + 1,
-                    col: e.start_char + 1,
-                    end_line: e.end_line + 1,
-                    end_col: e.end_char + 1,
+                    line: e.start_line.saturating_add(1),
+                    col: e.start_char.saturating_add(1),
+                    end_line: e.end_line.saturating_add(1),
+                    end_col: e.end_char.saturating_add(1),
                     new_text: e.new_text.clone(),
                 });
             }
@@ -298,10 +298,13 @@ impl EditPolicy {
     }
 
     fn allows(&self, path: &Path) -> bool {
-        let p = comparable(path);
+        let Some(p) = comparable(path) else {
+            return false;
+        };
         self.roots.iter().any(|r| {
-            let r = comparable(r);
-            p == r || p.starts_with(&format!("{}\\", r.trim_end_matches('\\')))
+            comparable(r)
+                .filter(|r| !r.is_empty())
+                .is_some_and(|r| p.starts_with(&format!("{r}\\")))
         })
     }
 
@@ -335,22 +338,37 @@ pub fn project_roots(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Case-insensitive, separator-normalized absolute form of `path` with links in its
-/// existing part resolved (so `..`, junctions and `/` cannot sneak out of a root).
-fn comparable(path: &Path) -> String {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+/// existing part resolved (so `..`, junctions, dangling symlinks, and `/` cannot sneak
+/// out of a root). Returns `None` (fail closed) if the path cannot be safely resolved.
+fn comparable(path: &Path) -> Option<String> {
+    let abs = std::path::absolute(path).ok()?;
     let mut existing = abs.as_path();
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    while !existing.exists() {
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                existing = parent;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => {
+                // `canonicalize` resolves symlinks/junctions and fails on dangling links
+                // (whose target cannot be proven to stay inside the workspace).
+                let resolved = std::fs::canonicalize(existing).ok()?;
+                return finish_comparable(resolved, &rest);
             }
-            _ => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match (existing.file_name(), existing.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    existing = parent;
+                }
+                _ => return None,
+            },
+            Err(_) => return None,
         }
     }
-    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+}
+
+fn finish_comparable(mut resolved: PathBuf, rest: &[&std::ffi::OsStr]) -> Option<String> {
     for name in rest.iter().rev() {
+        if *name == ".." || name.to_string_lossy().contains(['/', '\\', ':', '\0']) {
+            return None;
+        }
         resolved.push(name);
     }
     let text = resolved.display().to_string().replace('/', "\\");
@@ -359,7 +377,7 @@ fn comparable(path: &Path) -> String {
     } else {
         text.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(text)
     };
-    text.trim_end_matches('\\').to_lowercase()
+    Some(text.trim_end_matches('\\').to_lowercase())
 }
 
 /// Apply planned changes to disk, in order. Paths outside `policy.roots`, text edits
@@ -379,11 +397,36 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
             }
         }
     }
+    let mut removed: HashSet<String> = HashSet::new();
+    let mut created: HashSet<String> = HashSet::new();
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
                 if let Ok(text) = std::fs::read_to_string(file) {
                     apply_text_edits(&text, edits)?;
+                }
+            }
+            Change::Create { file, .. } => {
+                if let Some(k) = comparable(file) {
+                    removed.remove(&k);
+                    created.insert(k);
+                }
+            }
+            Change::Rename { from, to, overwrite } => {
+                let to_key = comparable(to);
+                let target_present = to_key
+                    .as_deref()
+                    .is_some_and(|k| created.contains(k) || (!removed.contains(k) && to.exists()));
+                if target_present && !overwrite {
+                    return Err(LspError::Edit(format!("rename target exists: {}", to.display())));
+                }
+                if let Some(k) = comparable(from) {
+                    created.remove(&k);
+                    removed.insert(k);
+                }
+                if let Some(k) = to_key {
+                    removed.remove(&k);
+                    created.insert(k);
                 }
             }
             Change::Delete { file, recursive: false } if is_non_empty_dir(file) => {
@@ -398,7 +441,12 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
                     file.display()
                 )));
             }
-            _ => {}
+            Change::Delete { file, .. } => {
+                if let Some(k) = comparable(file) {
+                    created.remove(&k);
+                    removed.insert(k);
+                }
+            }
         }
     }
     for c in changes {
@@ -590,17 +638,54 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "int old;\n");
 
-        // `..` tricks, renames out and deletes out are refused too.
+        // `..` tricks, renames out, deletes out, and deleting/renaming the workspace root itself are refused.
         let sneaky = ws.join("src").join("..").join("..").join("outside").join("lib.h");
         for change in [
             json!({ "documentChanges": [replace(&sneaky)] }),
             json!({ "documentChanges": [{ "kind": "rename", "oldUri": path_to_uri(&inside).unwrap(), "newUri": path_to_uri(&outside.join("x.c")).unwrap() }] }),
             json!({ "documentChanges": [{ "kind": "delete", "uri": path_to_uri(&outside).unwrap(), "options": { "recursive": true } }] }),
+            json!({ "documentChanges": [{ "kind": "delete", "uri": path_to_uri(&ws).unwrap(), "options": { "recursive": true } }] }),
+            json!({ "documentChanges": [{ "kind": "rename", "oldUri": path_to_uri(&ws).unwrap(), "newUri": path_to_uri(&ws.join("moved")).unwrap() }] }),
         ] {
             assert!(apply_workspace_edit(&change, &policy).is_err(), "{change}");
         }
         assert!(victim.is_file());
+        assert!(ws.is_dir());
         assert!(apply_workspace_edit(&edit, &EditPolicy::requested(Vec::new())).is_err());
+
+        // A rename collision fails during pre-check before touching earlier files.
+        let existing = ws.join("src").join("b.c");
+        std::fs::write(&existing, "int keep;\n").unwrap();
+        let colliding = json!({ "documentChanges": [
+            replace(&inside),
+            { "kind": "rename", "oldUri": path_to_uri(&inside).unwrap(), "newUri": path_to_uri(&existing).unwrap() }
+        ]});
+        assert!(apply_workspace_edit(&colliding, &policy).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&inside).unwrap(),
+            "int old;\n",
+            "rename collision must not partially apply earlier edits"
+        );
+
+        // A dangling symlink inside the workspace pointing outside cannot be traversed.
+        let dangling = ws.join("escape_link");
+        if std::os::windows::fs::symlink_dir(outside.join("future_dir"), &dangling).is_ok() {
+            let through_link = json!({ "documentChanges": [
+                { "kind": "create", "uri": path_to_uri(&dangling.join("pwn.txt")).unwrap() }
+            ]});
+            assert!(
+                apply_workspace_edit(&through_link, &policy).is_err(),
+                "dangling symlink outside workspace must be refused"
+            );
+            assert!(!outside.join("future_dir").exists());
+        }
+
+        // `edit_items` saturates at `u32::MAX` (common LSP end-of-line sentinel) without panicking.
+        let max_items = edit_items(&[Change::Edit {
+            file: inside.clone(),
+            edits: vec![e(0, 0, 0, u32::MAX, "x")],
+        }]);
+        assert_eq!(max_items[0].end_col, u32::MAX);
 
         // The same edit inside the workspace (root spelled differently) applies.
         let upper = PathBuf::from(ws.display().to_string().to_uppercase());

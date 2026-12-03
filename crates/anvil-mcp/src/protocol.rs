@@ -22,6 +22,8 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
 const SKILL_URI_PREFIX: &str = "anvil://skills/";
+/// Maximum bytes accepted in a single JSON-RPC stdio line (64 MiB).
+const MAX_LINE_BYTES: usize = 64 << 20;
 
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, LLDB, clangd, rust-analyzer). \
@@ -41,6 +43,43 @@ fn write_msg<W: Write>(writer: &Mutex<&mut W>, msg: &Value) -> io::Result<()> {
     w.flush()
 }
 
+enum Incoming {
+    Line(String),
+    Oversized,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() && !exceeded {
+                None
+            } else {
+                Some(exceeded)
+            });
+        }
+        let (chunk, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (&available[..=i], true),
+            None => (available, false),
+        };
+        let take = chunk.len();
+        if !exceeded {
+            if buf.len().saturating_add(take) > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(take);
+        if done {
+            return Ok(Some(exceeded));
+        }
+    }
+}
+
 /// Run the MCP stdio loop reading line-delimited JSON-RPC from `reader` and writing responses to `writer`.
 pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
     reader: &mut R,
@@ -48,7 +87,7 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
     registry: &ToolRegistry,
 ) -> io::Result<()> {
     let writer: Shared<'_, W> = Arc::new(Mutex::new(writer));
-    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let (line_tx, line_rx) = mpsc::channel::<Incoming>();
 
     thread::scope(|scope| -> io::Result<()> {
         let reader_handle = scope.spawn(move || -> io::Result<()> {
@@ -56,28 +95,58 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
             // parse error instead of ending the whole session (`read_line` would fail).
             let mut line = Vec::new();
             loop {
-                line.clear();
-                if reader.read_until(b'\n', &mut line)? == 0 {
-                    return Ok(());
-                }
-                let text = String::from_utf8_lossy(&line);
-                let trimmed = text.trim();
-                if !trimmed.is_empty() && line_tx.send(trimmed.to_string()).is_err() {
-                    return Ok(());
+                match read_bounded_line(reader, &mut line, MAX_LINE_BYTES)? {
+                    None => return Ok(()),
+                    Some(true) => {
+                        if line_tx.send(Incoming::Oversized).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Some(false) => {
+                        let text = String::from_utf8_lossy(&line);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() && line_tx.send(Incoming::Line(trimmed.to_string())).is_err() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         });
 
-        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut queue: VecDeque<Incoming> = VecDeque::new();
         loop {
-            let line = match queue.pop_front() {
-                Some(l) => l,
+            let item = match queue.pop_front() {
+                Some(i) => i,
                 None => match line_rx.recv() {
-                    Ok(l) => l,
+                    Ok(i) => i,
                     Err(_) => break,
                 },
             };
+            let line = match item {
+                Incoming::Oversized => {
+                    write_msg(
+                        &writer,
+                        &json_error(
+                            Value::Null,
+                            -32600,
+                            format!("Invalid Request: message exceeds {MAX_LINE_BYTES} byte limit"),
+                        ),
+                    )?;
+                    continue;
+                }
+                Incoming::Line(l) => l,
+            };
             if let Some(call) = parse_tool_call(&line) {
+                while let Ok(pending) = line_rx.try_recv() {
+                    queue.push_back(pending);
+                }
+                if let Some(pos) = queue
+                    .iter()
+                    .position(|queued| matches!(queued, Incoming::Line(l) if cancels(l, &call.id)))
+                {
+                    queue.remove(pos);
+                    continue;
+                }
                 run_tool_call(scope, registry, &writer, &line_rx, &mut queue, call)?;
                 continue;
             }
@@ -142,8 +211,8 @@ fn run_tool_call<'scope, 'env, W: Write + Send>(
     scope: &'scope thread::Scope<'scope, 'env>,
     registry: &'env ToolRegistry,
     writer: &Shared<'_, W>,
-    line_rx: &mpsc::Receiver<String>,
-    queue: &mut VecDeque<String>,
+    line_rx: &mpsc::Receiver<Incoming>,
+    queue: &mut VecDeque<Incoming>,
     call: ToolCall,
 ) -> io::Result<()> {
     let (progress_tx, progress_rx) = mpsc::channel::<String>();
@@ -187,13 +256,13 @@ fn run_tool_call<'scope, 'env, W: Write + Send>(
             continue;
         }
         match line_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(l) if cancels(&l, &id) => cancel.store(true, Ordering::Relaxed),
-            Ok(l) if is_ping(&l) => {
+            Ok(Incoming::Line(l)) if cancels(&l, &id) => cancel.store(true, Ordering::Relaxed),
+            Ok(Incoming::Line(l)) if is_ping(&l) => {
                 if let Some(resp) = handle_line(&l, registry) {
                     write_msg(writer, &resp)?;
                 }
             }
-            Ok(l) => queue.push_back(l),
+            Ok(item) => queue.push_back(item),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
         }

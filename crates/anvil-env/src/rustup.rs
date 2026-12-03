@@ -175,12 +175,22 @@ pub fn find_toolchain_file(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Case- and separator-insensitive containment check on Windows (`/` == `\`, case-folded).
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    let p = crate::winpath::normalize_entry(&path.to_string_lossy());
+    let r = crate::winpath::normalize_entry(&root.to_string_lossy());
+    if r.is_empty() {
+        return false;
+    }
+    p == r || p.starts_with(&format!("{}\\", r.trim_end_matches('\\')))
+}
+
 /// rustup's proxy directory: the one holding `rustup.exe`, from (in order) the user's
 /// own `CARGO_HOME`, `%USERPROFILE%\.cargo\bin` and `PATH`. Anvil's directories never
 /// count.
 pub fn find_rustup_bin(layout: &InstallLayout) -> Option<PathBuf> {
     let rustup = format!("rustup{}", std::env::consts::EXE_SUFFIX);
-    let ours = |dir: &Path| dir.starts_with(layout.root());
+    let ours = |dir: &Path| path_is_under(dir, layout.root());
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("CARGO_HOME").filter(|h| !h.is_empty()) {
         candidates.push(PathBuf::from(home).join("bin"));
@@ -205,19 +215,31 @@ fn strip_anvil_env(cmd: &mut Command, layout: &InstallLayout) {
         if key == "PATH" {
             continue;
         }
-        if std::env::var_os(key).as_deref() == Some(value.as_os_str()) {
-            cmd.env_remove(key);
+        if let Some(cur) = std::env::var_os(key) {
+            if cur == *value || crate::winpath::entries_equal(&cur.to_string_lossy(), &value.to_string_lossy()) {
+                cmd.env_remove(key);
+            }
         }
     }
-    for key in ["CC", "CXX", "RUSTC", "CARGO_HOME", TOOL_ENV_MARKER] {
-        if std::env::var_os(key).is_some_and(|v| Path::new(&v).starts_with(layout.root()) || key == TOOL_ENV_MARKER) {
+    for key in [
+        "CC",
+        "CXX",
+        "RUSTC",
+        "RUST_SRC_PATH",
+        "CARGO_HOME",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
+        TOOL_ENV_MARKER,
+    ] {
+        if std::env::var_os(key).is_some_and(|v| path_is_under(Path::new(&v), layout.root()) || key == TOOL_ENV_MARKER)
+        {
             cmd.env_remove(key);
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
         let toolchains = layout.toolchains_dir();
         let kept: Vec<PathBuf> = std::env::split_paths(&path)
-            .filter(|d| !d.starts_with(&toolchains))
+            .filter(|d| !path_is_under(d, &toolchains))
             .collect();
         if let Ok(joined) = std::env::join_paths(kept) {
             cmd.env("PATH", joined);
@@ -355,5 +377,19 @@ mod tests {
             ..Context::default()
         };
         assert!(matches!(decide("rustc", &os(&["-V"]), &ctx), Decision::Rustup { .. }));
+    }
+
+    #[test]
+    fn path_is_under_handles_windows_case_and_separators() {
+        let root = Path::new(r"C:\Users\Eli\AppData\Local\anvil");
+        assert!(path_is_under(
+            Path::new("c:/users/eli/appdata/local/ANVIL/toolchains/llvm/bin"),
+            root
+        ));
+        assert!(path_is_under(Path::new(r"C:\Users\Eli\AppData\Local\anvil\"), root));
+        assert!(!path_is_under(
+            Path::new(r"C:\Users\Eli\AppData\Local\anvil2\bin"),
+            root
+        ));
     }
 }

@@ -150,8 +150,11 @@ fn extract_after<'a>(lower: &str, orig: &'a str, needle: &str) -> Option<&'a str
 
 /// Strip `: <error reason>` from the end of a path without splitting `C:\...`.
 fn strip_error_suffix(raw: &str) -> &str {
-    // Search for `": "` after the first 2 bytes (past `C:`).
-    let start = raw.len().min(2);
+    // Search for `": "` after the first 2 bytes (past `C:`), aligned to a UTF-8 char boundary.
+    let mut start = raw.len().min(2);
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
     if let Some(rel) = raw[start..].find(": ") {
         &raw[..start + rel]
     } else {
@@ -192,6 +195,14 @@ mod tests {
         );
         let found = extract_locked_paths(&sample, &[tmp.path()]);
         assert_eq!(found, vec![exe]);
+
+        // Non-ASCII paths whose byte 2 falls mid-character must not panic.
+        let utf8_exe = tmp.path().join("é.exe");
+        std::fs::write(&utf8_exe, b"MZ").unwrap();
+        let utf8_sample = "ld.lld: error: failed to open 'é.exe': permission denied\n\
+                           ld.lld: error: failed to open 日本語.exe: Access is denied\n";
+        let utf8_found = extract_locked_paths(utf8_sample, &[tmp.path()]);
+        assert_eq!(utf8_found, vec![utf8_exe]);
     }
 
     #[test]
