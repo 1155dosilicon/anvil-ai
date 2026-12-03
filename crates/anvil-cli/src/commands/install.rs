@@ -8,7 +8,7 @@ use anvil_core::{
     extract_bundle_streaming, BundleSpec, ExtractRequest, InstallLayout, InstallState, InstalledBundle, Manifest,
     Platform, Progress, SilentProgress, StderrProgress, ANVIL_VERSION, MANIFEST_FILE,
 };
-use anvil_env::{apply_user_env, install_shims, EnvMode, MANAGED_TOOLS};
+use anvil_env::{apply_user_env, install_shims, register_uninstall_entry, EnvMode, MANAGED_TOOLS};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -225,6 +225,9 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
     } else {
         let change = apply_user_env(&env_mode, &layout)
             .context("failed to configure the user environment (use --skip-env to skip)")?;
+        if let Err(e) = register_uninstall_entry(&env_mode, &layout, ANVIL_VERSION) {
+            warnings.push(format!("could not register Programs and Features entry: {e}"));
+        }
         state.env_configured = true;
         Some(change)
     };

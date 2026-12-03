@@ -30,5 +30,8 @@ pub use doctor::{run_doctor, DoctorOptions, DoctorReport, Status};
 pub use error::{EnvError, Result};
 pub use shim::{install_shims, remove_shims, ShimReport};
 pub use tools::{ManagedTool, MANAGED_TOOLS, RETIRED_TOOLS, TOOLCHAINS};
-pub use userenv::{apply_user_env, remove_user_env, user_env_configured, EnvChange, EnvMode, ENV_SANDBOX_VAR};
+pub use userenv::{
+    apply_user_env, register_uninstall_entry, remove_user_env, unregister_uninstall_entry, user_env_configured,
+    EnvChange, EnvMode, ENV_SANDBOX_VAR,
+};
 pub use wincheck::{PathConflict, WindowsEnvCheck};

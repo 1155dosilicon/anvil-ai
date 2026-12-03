@@ -5,7 +5,7 @@ use std::time::Duration;
 use anvil_agents::{remove_agent, Action, AgentContext, AgentId, AgentReport, RemoveOptions};
 use anvil_core::paths::resolve_existing_install_dir;
 use anvil_core::{InstallLayout, InstallState};
-use anvil_env::{remove_user_env, EnvMode};
+use anvil_env::{remove_user_env, unregister_uninstall_entry, EnvMode};
 use anyhow::{bail, Result};
 use serde_json::json;
 
@@ -40,6 +40,9 @@ pub fn run(args: &UninstallArgs) -> Result<Outcome> {
     let env_change = if args.keep_env {
         None
     } else {
+        if let Err(e) = unregister_uninstall_entry(&env_mode) {
+            warnings.push(format!("could not remove Programs and Features entry: {e}"));
+        }
         Some(remove_user_env(&env_mode, &layout)?)
     };
 

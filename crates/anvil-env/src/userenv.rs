@@ -57,6 +57,81 @@ pub fn user_env_configured(mode: &EnvMode, layout: &InstallLayout) -> Result<boo
     windows_env_status(windows_store(mode)?.as_ref(), layout)
 }
 
+#[cfg(windows)]
+const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Anvil";
+
+/// Register Anvil in Windows "Programs and Features" / "Installed Apps" (HKCU, no admin).
+/// No-op in [`EnvMode::Sandbox`] so tests never touch the real registry.
+pub fn register_uninstall_entry(mode: &EnvMode, layout: &InstallLayout, version: &str) -> Result<()> {
+    if mode.is_sandbox() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use crate::error::EnvError;
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+
+        let map_err = |context: &str, source: std::io::Error| EnvError::Registry {
+            context: context.to_string(),
+            source,
+        };
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey(UNINSTALL_SUBKEY)
+            .map_err(|e| map_err("create HKCU Uninstall\\Anvil", e))?;
+        let exe = layout.bin_dir().join("anvil.exe");
+        let exe_str = exe.display().to_string();
+        let root_str = layout.root().display().to_string();
+        key.set_value("DisplayName", &"Anvil")
+            .map_err(|e| map_err("set DisplayName", e))?;
+        key.set_value("DisplayVersion", &version)
+            .map_err(|e| map_err("set DisplayVersion", e))?;
+        key.set_value("Publisher", &"1155dosilicon")
+            .map_err(|e| map_err("set Publisher", e))?;
+        key.set_value("DisplayIcon", &format!("\"{exe_str}\",0"))
+            .map_err(|e| map_err("set DisplayIcon", e))?;
+        key.set_value("InstallLocation", &root_str)
+            .map_err(|e| map_err("set InstallLocation", e))?;
+        key.set_value("UninstallString", &format!("\"{exe_str}\" uninstall --yes"))
+            .map_err(|e| map_err("set UninstallString", e))?;
+        key.set_value("NoModify", &1u32)
+            .map_err(|e| map_err("set NoModify", e))?;
+        key.set_value("NoRepair", &1u32)
+            .map_err(|e| map_err("set NoRepair", e))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (layout, version);
+    }
+    Ok(())
+}
+
+/// Remove Anvil from Windows "Programs and Features" / "Installed Apps" (HKCU).
+/// No-op in [`EnvMode::Sandbox`].
+pub fn unregister_uninstall_entry(mode: &EnvMode) -> Result<()> {
+    if mode.is_sandbox() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use crate::error::EnvError;
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Err(e) = hkcu.delete_subkey_all(UNINSTALL_SUBKEY) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(EnvError::Registry {
+                    context: "delete HKCU Uninstall\\Anvil".to_string(),
+                    source: e,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn windows_store(mode: &EnvMode) -> Result<Box<dyn WinEnvStore>> {
     Ok(match mode {
         EnvMode::Real => Box::new(registry::RegistryEnvStore::open()?),
