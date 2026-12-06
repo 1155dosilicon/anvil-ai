@@ -11,6 +11,26 @@ pub const MAX_DIAGNOSTICS: usize = 60;
 const MAX_NOTES: usize = 8;
 const MAX_FAILURE_MESSAGE: usize = 1_500;
 
+/// Push a diagnostic while deduplicating and ensuring errors are never dropped
+/// just because `MAX_DIAGNOSTICS` was already filled by warnings.
+fn push_diagnostic(out: &mut Vec<CompilerDiagnostic>, diag: CompilerDiagnostic) -> Option<usize> {
+    if let Some(idx) = out.iter().position(|o| o.same_place(&diag)) {
+        return Some(idx);
+    }
+    if out.len() < MAX_DIAGNOSTICS {
+        out.push(diag);
+        return Some(out.len() - 1);
+    }
+    if diag.level == "error" {
+        if let Some(evict) = out.iter().rposition(|o| o.level != "error") {
+            out.remove(evict);
+            out.push(diag);
+            return Some(out.len() - 1);
+        }
+    }
+    None
+}
+
 /// A machine-applicable edit suggested by the compiler (`rustc` suggestion or Clang fix-it).
 ///
 /// Lines and columns are 1-based; `end_col` is exclusive (an insertion has
@@ -311,9 +331,7 @@ pub fn parse_cargo_json_diagnostics(raw: &str) -> (Vec<CompilerDiagnostic>, Stri
         {
             continue;
         }
-        if diags.len() < MAX_DIAGNOSTICS && !diags.iter().any(|d| d.same_place(&diag)) {
-            diags.push(diag);
-        }
+        push_diagnostic(&mut diags, diag);
     }
 
     (diags, non_json_lines.join("\n"))
@@ -517,10 +535,7 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             d.file = file;
             d.line = line_no;
             d.code = Some("cmake".into());
-            if out.len() < MAX_DIAGNOSTICS {
-                out.push(d);
-                last = Some(out.len() - 1);
-            }
+            last = push_diagnostic(&mut out, d);
             continue;
         }
         if let Some(d) = parse_clang_line(line) {
@@ -538,27 +553,11 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                 }
                 continue;
             }
-            if let Some(idx) = out.iter().position(|o| o.same_place(&d)) {
-                last = Some(idx);
-                continue;
-            }
-            if out.len() >= MAX_DIAGNOSTICS {
-                last = None;
-                continue;
-            }
-            out.push(d);
-            last = Some(out.len() - 1);
+            last = push_diagnostic(&mut out, d);
             continue;
         }
         if let Some(d) = parse_tool_line(line) {
-            if let Some(idx) = out.iter().position(|o| o.same_place(&d)) {
-                last = Some(idx);
-                continue;
-            }
-            if out.len() < MAX_DIAGNOSTICS {
-                out.push(d);
-                last = Some(out.len() - 1);
-            }
+            last = push_diagnostic(&mut out, d);
             continue;
         }
         // `>>> referenced by main.o:(main)` continues an lld error.
@@ -1256,6 +1255,39 @@ mod tests {
         assert!(
             rest.contains("running 1 test") && rest.contains("{\"custom\":true}"),
             "{rest}"
+        );
+    }
+
+    #[test]
+    fn errors_are_never_evicted_by_many_warnings() {
+        let mut raw = String::new();
+        for i in 1..=MAX_DIAGNOSTICS + 5 {
+            raw.push_str(&format!(
+                "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"warning\",\"message\":\"w{i}\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"line_start\":{i},\"column_start\":1,\"is_primary\":true}}],\"children\":[]}}}}\n"
+            ));
+        }
+        raw.push_str(
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0425\"},\"message\":\"boom\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":999,\"column_start\":1,\"is_primary\":true}],\"children\":[]}}\n",
+        );
+        let (diags, _) = parse_cargo_json_diagnostics(&raw);
+        assert_eq!(diags.len(), MAX_DIAGNOSTICS);
+        assert!(
+            diags.iter().any(|d| d.level == "error" && d.message == "boom"),
+            "error must evict a trailing warning instead of being dropped"
+        );
+
+        let mut clang = String::new();
+        for i in 1..=MAX_DIAGNOSTICS + 5 {
+            clang.push_str(&format!("src/a.c:{i}:1: warning: unused {i} [-Wunused]\n"));
+        }
+        clang.push_str("src/a.c:999:1: error: undeclared identifier 'x'\n");
+        let cdiags = parse_clang_diagnostics(&clang);
+        assert_eq!(cdiags.len(), MAX_DIAGNOSTICS);
+        assert!(
+            cdiags
+                .iter()
+                .any(|d| d.level == "error" && d.message.contains("undeclared")),
+            "clang error must not be dropped after MAX_DIAGNOSTICS warnings"
         );
     }
 

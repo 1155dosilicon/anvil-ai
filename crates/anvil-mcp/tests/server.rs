@@ -287,12 +287,12 @@ fn rust_cargo_tool_returns_structured_diagnostics_on_real_crate() {
         "{payload}"
     );
 
-    // 5. `fmt_check` reports structured diagnostics per unformatted hunk (no ANSI escapes or `\\?\`).
+    // 5. `fmt_check` reports structured diagnostics per unformatted hunk (no ANSI escapes or `\\?\`) and forwards `-p`.
     std::fs::write(proj.join("src").join("lib.rs"), "pub fn two()->i32{2}\n").unwrap();
     let res = run_session(
         &registry,
         &[
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"fmt_check"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"fmt_check","package":"mini_crate"}}}),
         ],
     );
     let (payload, is_error) = parse_tool_payload(&res[0]);
@@ -304,6 +304,50 @@ fn rust_cargo_tool_returns_structured_diagnostics_on_real_crate() {
     assert!(file.ends_with("lib.rs") && !file.starts_with(r"\\?\"), "{payload}");
     let diff = d["notes"][0].as_str().unwrap();
     assert!(diff.contains("diff:\n") && !diff.contains('\u{1b}'), "{payload}");
+
+    // 6. `doc` returns structured rustdoc diagnostics (e.g. broken intra-doc link) with `--no-deps`.
+    std::fs::write(
+        proj.join("src").join("lib.rs"),
+        "/// See [`MissingItem`].\npub fn two() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let res = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"doc"}}}),
+        ],
+    );
+    let (payload, is_error) = parse_tool_payload(&res[0]);
+    assert!(!is_error, "{payload}");
+    assert!(
+        payload["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "rustdoc::broken_intra_doc_links"),
+        "expected structured rustdoc warning: {payload}"
+    );
+
+    // 7. `build` on a binary crate returns the built `.exe` in `output` and drops verbose `command`.
+    std::fs::write(proj.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+    let res = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"build"}}}),
+        ],
+    );
+    let (payload, is_error) = parse_tool_payload(&res[0]);
+    assert!(!is_error, "{payload}");
+    assert!(
+        payload["output"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("mini_crate.exe")),
+        "expected built binary in `output`: {payload}"
+    );
+    assert!(
+        payload.get("command").is_none(),
+        "non-verbose build drops command: {payload}"
+    );
 }
 
 #[test]
@@ -342,19 +386,33 @@ fn rust_cargo_reports_anvil_toolchain_without_path_warning() {
     );
     let res = run_session(
         &registry,
-        &[json!({
-            "jsonrpc":"2.0",
-            "id":1,
-            "method":"tools/call",
-            "params":{"name":"rust_cargo","arguments":{"action":"test"}}
-        })],
+        &[
+            json!({
+                "jsonrpc":"2.0",
+                "id":1,
+                "method":"tools/call",
+                "params":{"name":"rust_cargo","arguments":{"action":"test"}}
+            }),
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name":"rust_cargo","arguments":{"action":"test","verbose":true}}
+            }),
+        ],
     );
     let (payload, is_error) = parse_tool_payload(&res[0]);
     assert!(!is_error, "{payload}");
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["toolchain"], "anvil", "{payload}");
     assert!(payload.get("warnings").is_none(), "no Anvil warnings: {payload}");
-    assert_eq!(payload["command"][0], stub_exe.display().to_string());
+    assert!(
+        payload.get("command").is_none(),
+        "compact report omits command: {payload}"
+    );
+    let (verbose_payload, is_error) = parse_tool_payload(&res[1]);
+    assert!(!is_error, "{verbose_payload}");
+    assert_eq!(verbose_payload["command"][0], stub_exe.display().to_string());
 }
 
 #[test]
@@ -408,7 +466,8 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
                     "name":"cc_build",
                     "arguments":{
                         "file": src_file.display().to_string(),
-                        "extra_args": ["-Wall", "-Wextra", "-O2"]
+                        "extra_args": ["-Wall", "-Wextra", "-O2"],
+                        "verbose": true
                     }
                 }
             }),
@@ -419,7 +478,8 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
                 "params":{
                     "name":"cc_build",
                     "arguments":{
-                        "file": src_file.display().to_string()
+                        "file": src_file.display().to_string(),
+                        "verbose": true
                     }
                 }
             }),
@@ -431,7 +491,8 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
                     "name":"cc_build",
                     "arguments":{
                         "file": src_file.display().to_string(),
-                        "extra_args": ["-Wall", "-std=c17"]
+                        "extra_args": ["-Wall", "-std=c17"],
+                        "verbose": true
                     }
                 }
             }),
@@ -443,7 +504,8 @@ fn cc_build_single_file_outputs_next_to_source_and_deduplicates_default_flags() 
                     "name":"cc_build",
                     "arguments":{
                         "file": src_file.display().to_string(),
-                        "extra_args": ["-o", "custom.exe"]
+                        "extra_args": ["-o", "custom.exe"],
+                        "verbose": true
                     }
                 }
             }),
@@ -570,19 +632,19 @@ fn cc_build_single_cpp_file_defaults_to_static_unless_sanitized_or_disabled() {
                 "jsonrpc":"2.0",
                 "id":1,
                 "method":"tools/call",
-                "params":{"name":"cc_build","arguments":{"file": cpp_file.display().to_string()}}
+                "params":{"name":"cc_build","arguments":{"file": cpp_file.display().to_string(), "verbose": true}}
             }),
             json!({
                 "jsonrpc":"2.0",
                 "id":2,
                 "method":"tools/call",
-                "params":{"name":"cc_build","arguments":{"file": cpp_file.display().to_string(), "static_link": false}}
+                "params":{"name":"cc_build","arguments":{"file": cpp_file.display().to_string(), "static_link": false, "verbose": true}}
             }),
             json!({
                 "jsonrpc":"2.0",
                 "id":3,
                 "method":"tools/call",
-                "params":{"name":"cc_build","arguments":{"file": cpp_file.display().to_string(), "extra_args": ["-fsanitize=address,undefined"]}}
+                "params":{"name":"cc_build","arguments":{"file": cpp_file.display().to_string(), "extra_args": ["-fsanitize=address,undefined"], "verbose": true}}
             }),
         ],
     );
@@ -846,7 +908,7 @@ fn real_cc_build_test_run_and_debug_loop() {
     assert_eq!(fix["replacement"], ";", "{p}");
     assert_eq!((fix["line"].as_u64(), fix["col"].as_u64()), (Some(2), Some(14)), "{p}");
 
-    // Fresh CMake build dir gets -Wall -Wextra.
+    // Fresh CMake build dir gets -Wall -Wextra and reports all built executables.
     let (p, err) = call(4, "cc_build", json!({}));
     assert!(!err, "{p}");
     assert!(
@@ -858,6 +920,17 @@ fn real_cc_build_test_run_and_debug_loop() {
         "{p}"
     );
     assert!(p.get("stdout").is_none(), "success drops raw output: {p}");
+    let exes = p["executables"].as_array().unwrap();
+    assert!(
+        exes.iter().any(|e| e.as_str().unwrap().ends_with("app.exe"))
+            && exes.iter().any(|e| e.as_str().unwrap().ends_with("bad_test.exe")),
+        "expected CMake executables in report: {p}"
+    );
+
+    // Repeat CMake build skips configure and still returns executables.
+    let (p, err) = call(41, "cc_build", json!({}));
+    assert!(!err, "{p}");
+    assert_eq!(p["executables"].as_array().unwrap().len(), 2, "{p}");
 
     // CTest: one pass, one failure with its output.
     let (p, err) = call(5, "cc_test", json!({}));
@@ -872,7 +945,7 @@ fn real_cc_build_test_run_and_debug_loop() {
         "{p}"
     );
 
-    // Crash under LLDB -> stop reason + backtrace with source lines.
+    // Crash under LLDB -> stop reason + backtrace with source lines; redundant transcript omitted by default.
     let crash_cpp = ws.join("src").join("crash.cpp").display().to_string();
     let (p, err) = call(6, "cc_build", json!({ "file": crash_cpp }));
     assert!(!err, "{p}");
@@ -882,6 +955,7 @@ fn real_cc_build_test_run_and_debug_loop() {
     let (p, err) = call(8, "debug_run", json!({ "program": exe }));
     assert!(!err, "{p}");
     assert!(p["summary"].as_str().unwrap().starts_with("crashed"), "{p}");
+    assert!(p.get("transcript").is_none() && p["transcript_omitted"] == true, "{p}");
     let top = &p["backtrace"][0];
     assert!(top["function"].as_str().unwrap().starts_with("deref"), "{p}");
     assert_eq!(
@@ -889,13 +963,18 @@ fn real_cc_build_test_run_and_debug_loop() {
         (Some("crash.cpp"), Some(1)),
         "{p}"
     );
+    // Relative path breakpoint (`src/crash.cpp:2`) + custom command keeps transcript.
     let (p, err) = call(
         9,
         "debug_run",
-        json!({ "program": exe, "breakpoints": ["crash.cpp:2"] }),
+        json!({ "program": exe, "breakpoints": ["src/crash.cpp:2"], "commands": ["p p"] }),
     );
     assert!(!err, "{p}");
     assert!(p["stop_reason"].as_str().unwrap().starts_with("breakpoint"), "{p}");
+    assert!(
+        p["transcript"].as_str().is_some_and(|t| !t.is_empty()),
+        "custom commands must keep transcript: {p}"
+    );
     assert!(
         p["variables"]
             .as_array()
@@ -909,7 +988,7 @@ fn real_cc_build_test_run_and_debug_loop() {
     let (p, err) = call(
         10,
         "cc_lint_format",
-        json!({ "tool": "clang-tidy", "files": [main_cpp] }),
+        json!({ "tool": "clang-tidy", "files": [main_cpp], "verbose": true }),
     );
     assert!(!err, "{p}");
     assert!(
@@ -972,4 +1051,25 @@ fn real_cc_build_test_run_and_debug_loop() {
             .any(|s| s["name"] == "add" && s["file"].as_str().is_some_and(|f| f.ends_with("util.cpp"))),
         "{p}"
     );
+
+    // `lsp_rename` preview keeps `edits`; applied rename without `verbose` drops individual `edits`.
+    let (p, err) = call(
+        15,
+        "lsp_rename",
+        json!({ "file": util_cpp, "line": 2, "col": 5, "new_name": "sum_two", "apply": false }),
+    );
+    assert!(!err, "{p}");
+    assert!(p["edits"].as_array().is_some_and(|e| !e.is_empty()), "{p}");
+    let (p, err) = call(
+        16,
+        "lsp_rename",
+        json!({ "file": util_cpp, "line": 2, "col": 5, "new_name": "sum_two" }),
+    );
+    assert!(!err, "{p}");
+    if p["applied"] == true {
+        assert!(
+            p.get("edits").is_none(),
+            "applied rename omits edits when !verbose: {p}"
+        );
+    }
 }

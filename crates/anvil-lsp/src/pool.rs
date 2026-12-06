@@ -42,7 +42,8 @@ pub struct RenameOutcome {
     pub note: Option<String>,
     pub total_edits: usize,
     pub changes: Vec<FileChange>,
-    /// Individual edits (first 100), 1-based.
+    /// Individual edits (first 100), 1-based. Omitted after apply unless verbose.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<EditItem>,
 }
 

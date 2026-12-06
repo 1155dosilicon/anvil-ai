@@ -227,7 +227,7 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     let out = run(anvil(&sandbox).args(["skills", "read", "cpp-modern", "--json"]));
     let doc = json(&out);
     assert_eq!(doc["source"], "embedded");
-    assert!(doc["content"].as_str().unwrap().contains("std::span"));
+    assert!(doc["content"].as_str().unwrap().contains("clang++.cfg"));
     let out = run(anvil(&sandbox).args(["skills", "read", "anvil-toolkit"]));
     assert!(out.status.success());
     assert!(

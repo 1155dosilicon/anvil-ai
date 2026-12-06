@@ -28,10 +28,10 @@ const MAX_LINE_BYTES: usize = 64 << 20;
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, LLDB, clangd, rust-analyzer). \
 All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against the workspace. \
-Loop: build with rust_cargo or cc_build, lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program, debug crashes with debug_run. \
-Read `summary` first, then `diagnostics` (`label`, `notes`, exact `fixes`) or `tests.failures`. \
-Raw stdout/stderr are omitted on success or when diagnostics/tests explain a failure (`output_omitted: true`, `truncated: true`); pass `verbose: true` to include them. \
-Navigate/refactor with lsp_*; if `indexing` or `complete: false`, call again. Guides: skill_list / skill_read.";
+Loop: build with rust_cargo (check/build/test/clippy/doc/fmt) or cc_build (returns output/executables), lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program, debug crashes with debug_run. \
+Read `summary` first, then `diagnostics` (errors prioritized; `label`, `notes`, exact `fixes`) or `tests.failures`. \
+Verbose fields (`command`, raw stdout/stderr, redundant debug transcripts, applied rename edits) are omitted by default (`output_omitted`/`truncated`/`warnings_omitted` flag cuts); pass `verbose: true` to include them. \
+For plain text search use grep/rg; use lsp_* for types, expand_macro, semantic references/definitions and rename (if `indexing` or `complete: false`, call again). Guides: skill_list / skill_read.";
 
 type Shared<'a, W> = Arc<Mutex<&'a mut W>>;
 

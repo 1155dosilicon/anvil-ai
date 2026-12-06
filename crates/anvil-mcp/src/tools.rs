@@ -162,27 +162,27 @@ impl ToolRegistry {
         vec![
             json!({
                 "name": "anvil_doctor",
-                "description": "Check toolchains, Windows settings (long paths, dev mode, disk, PATH conflicts) and agents; optional compile+run smoke tests.",
+                "description": "Check toolchains, Windows settings (long paths, dev mode, disk, PATH) and agents; optional smoke tests.",
                 "annotations": annotations("Anvil doctor", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "smoke_test": { "type": "boolean", "description": "Run C/C++/Rust/raw-dylib smoke tests on clean PATH." },
+                        "smoke_test": { "type": "boolean", "description": "Compile+run C/C++/Rust smoke tests on clean PATH." },
                         "verbose": { "type": "boolean", "description": "Full tool versions/paths and agent configs." }
                     }
                 }
             }),
             json!({
                 "name": "rust_cargo",
-                "description": "Run Cargo (offline gnullvm/UCRT). Returns summary, diagnostics (notes/fixes), tests, CRT-mix/lock warnings and linker hints.",
+                "description": "Run Cargo (offline gnullvm/UCRT). Returns summary, diagnostics (errors first, notes/fixes), tests, output/executables, CRT-mix/lock/linker hints.",
                 "annotations": annotations("Cargo", false, false, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["check", "build", "test", "clippy", "fmt_check", "fmt"],
-                            "description": "Cargo action (`fmt` writes)."
+                            "enum": ["check", "build", "test", "clippy", "doc", "fmt_check", "fmt"],
+                            "description": "Action (`doc` uses --no-deps; `fmt` writes)."
                         },
                         "workspace": { "type": "string", "description": "Dir with Cargo.toml." },
                         "release": { "type": "boolean", "description": "Pass --release." },
@@ -197,20 +197,21 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_build",
-                "description": "Build C/C++: pass `files`/`file` for direct Clang build (default output alongside the source file), or omit for CMake+Ninja (emits compile_commands.json). Standalone .exe + -g by default; warns on non-standalone/CRT-mix and diagnoses locks or MSVC .lib issues.",
+                "description": "Build C/C++: `files`/`file` for direct Clang build (output alongside the source file), or omit for CMake+Ninja (emits compile_commands.json, skips configure when unchanged). Standalone .exe + -g; returns output/executables, warns on DLL/CRT-mix/locks/MSVC .lib.",
                 "annotations": annotations("Build C/C++", false, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "workspace": { "type": "string", "description": "Project root." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Sources for direct Clang build." },
-                        "file": { "type": "string", "description": "Single source (alias for files)." },
+                        "file": { "type": "string", "description": "Single source (alias)." },
                         "output": { "type": "string", "description": "Output path (default `<stem>.exe` alongside the source file)." },
                         "build_dir": { "type": "string", "description": "CMake build dir ('build')." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
                         "target": { "type": "string", "description": "CMake target." },
-                        "static_link": { "type": "boolean", "description": "Pass -static (auto: on for C++/fresh CMake, off for sanitizers/shared libs; false = dynamic libc++)." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake/compiler flags." },
+                        "static_link": { "type": "boolean", "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = dynamic libc++)." },
+                        "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     }
@@ -218,7 +219,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_test",
-                "description": "Build CMake project and run CTest (--output-on-failure). Returns tests and build diagnostics.",
+                "description": "Build CMake project and run CTest (--output-on-failure). Returns tests and diagnostics.",
                 "annotations": annotations("Test C/C++ (CTest)", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -226,26 +227,27 @@ impl ToolRegistry {
                         "workspace": { "type": "string", "description": "Project root." },
                         "build_dir": { "type": "string", "description": "CMake build dir ('build')." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
-                        "filter": { "type": "string", "description": "Regex filter (ctest -R)." },
+                        "filter": { "type": "string", "description": "Regex (ctest -R)." },
                         "build": { "type": "boolean", "description": "Build first (true)." },
                         "static_link": { "type": "boolean", "description": "Same as cc_build." },
+                        "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake flags." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout s per step (180)." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s/step (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     }
                 }
             }),
             json!({
                 "name": "cc_lint_format",
-                "description": "Run clang-format or clang-tidy on C/C++ files (check/fix). clang-tidy uses default checks without .clang-tidy and auto-finds compile_commands.json.",
+                "description": "Run clang-format or clang-tidy (check/fix). clang-tidy uses default checks without .clang-tidy and auto-finds compile_commands.json.",
                 "annotations": annotations("clang-format / clang-tidy", false, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "tool": { "type": "string", "enum": ["clang-format", "clang-tidy"], "description": "Tool." },
-                        "mode": { "type": "string", "enum": ["check", "fix"], "description": "check or fix ('check')." },
+                        "mode": { "type": "string", "enum": ["check", "fix"], "description": "Mode ('check')." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Source files." },
-                        "file": { "type": "string", "description": "Single source (alias for files)." },
+                        "file": { "type": "string", "description": "Single source (alias)." },
                         "workspace": { "type": "string", "description": "Working dir." },
                         "build_dir": { "type": "string", "description": "Dir with compile_commands.json." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
@@ -255,17 +257,18 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "run_program",
-                "description": "Run a built .exe with args/stdin and timeout. Returns exit_code, stdout/stderr, ASan/UBSan summary, crash decode, missing_dlls and CRT-mix warnings.",
+                "description": "Run a built .exe with args/stdin/timeout. Returns exit_code, stdout/stderr, ASan/UBSan summary, crash decode, missing_dlls, CRT-mix warnings.",
                 "annotations": annotations("Run program", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "program": { "type": "string", "description": "Executable path (.exe optional)." },
+                        "program": { "type": "string", "description": "Exe path (.exe optional)." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
                         "workspace": { "type": "string", "description": "Working dir." },
                         "stdin": { "type": "string", "description": "Stdin text." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (30)." },
-                        "anvil_env": { "type": "boolean", "description": "Add Anvil toolchain DLLs to PATH (false)." }
+                        "anvil_env": { "type": "boolean", "description": "Add Anvil DLLs to PATH (false)." },
+                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
                     "required": ["program"]
                 }
@@ -277,13 +280,13 @@ impl ToolRegistry {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "program": { "type": "string", "description": "Executable path (.exe optional)." },
+                        "program": { "type": "string", "description": "Exe path (.exe optional)." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
                         "workspace": { "type": "string", "description": "Working dir." },
-                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or function names." },
+                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` (paths ok) or function names." },
                         "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra LLDB commands at stop." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
-                        "verbose": { "type": "boolean", "description": "Full transcript (default: last 4000 chars)." }
+                        "verbose": { "type": "boolean", "description": "Full transcript (omitted when parsed and no commands)." }
                     },
                     "required": ["program"]
                 }
@@ -355,7 +358,8 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
                         "new_name": { "type": "string", "description": "New identifier." },
-                        "apply": { "type": "boolean", "description": "Write edits (true); false previews." }
+                        "apply": { "type": "boolean", "description": "Write edits (true); false previews." },
+                        "verbose": { "type": "boolean", "description": "Include individual edits after apply (false)." }
                     })),
                     "required": ["file", "line", "col", "new_name"]
                 }
@@ -419,7 +423,7 @@ impl ToolRegistry {
             "lsp_definition" => self.call_lsp_definition(args),
             "lsp_references" => self.call_lsp_references(args),
             "lsp_symbols" => self.call_lsp_symbols(args),
-            "lsp_rename" => self.call_lsp_rename(args),
+            "lsp_rename" => self.call_lsp_rename(args, ctx),
             "lsp_code_actions" => self.call_lsp_code_actions(args),
             "skill_list" => self.call_skill_list(),
             "skill_read" => self.call_skill_read(args),
@@ -492,6 +496,7 @@ impl ToolRegistry {
             build_type: str_arg(args, "build_type").unwrap_or("Debug").to_string(),
             target: str_arg(args, "target").map(str::to_string),
             static_link: bool_arg(args, "static_link"),
+            reconfigure: bool_arg(args, "reconfigure").unwrap_or(false),
             extra_args: string_vec(args, "extra_args"),
             timeout: timeout_arg(args, 180),
         }
@@ -786,7 +791,7 @@ impl ToolRegistry {
         }
     }
 
-    fn call_lsp_rename(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_rename(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
@@ -796,7 +801,10 @@ impl ToolRegistry {
         };
         let apply = bool_arg(args, "apply").unwrap_or(true);
         match self.lsp.rename(&path, line, col, new_name, apply) {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                if outcome.applied && !ctx.verbose {
+                    outcome.edits.clear();
+                }
                 let files = outcome.changes.len();
                 let mut payload = serde_json::to_value(&outcome).expect("rename outcome serializes");
                 payload["ok"] = json!(true);
@@ -834,12 +842,14 @@ impl ToolRegistry {
             return match self.lsp.code_actions(&path, (line, col), (end_line, end_col)) {
                 Ok(actions) => {
                     let empty = actions.is_empty();
-                    let payload = json!({
+                    let mut payload = json!({
                         "ok": true,
                         "count": actions.len(),
-                        "actions": actions,
-                        "hint": "call again with `apply: <index>` to apply one"
+                        "actions": actions
                     });
+                    if !empty {
+                        payload["hint"] = json!("call again with `apply: <index>` to apply one");
+                    }
                     ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
@@ -1121,13 +1131,29 @@ mod tests {
         assert_eq!(u32_arg(&json!({ "line": 0 }), "line"), None);
         assert_eq!(u32_arg(&json!({ "line": 1 }), "line"), Some(1));
 
-        // `lsp_hover` schema exposes `verbose` alongside `expand_macro`.
+        // Schemas expose new parameters (`verbose` on run_program/lsp_rename, `doc`, `reconfigure`).
         let tools = registry.list_tools();
-        let hover_schema = tools.iter().find(|t| t["name"] == "lsp_hover").unwrap();
+        let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+        for name in ["lsp_hover", "run_program", "lsp_rename"] {
+            assert!(
+                tool(name)["inputSchema"]["properties"]["verbose"].is_object(),
+                "{name} must declare verbose in schema"
+            );
+        }
         assert!(
-            hover_schema["inputSchema"]["properties"]["verbose"].is_object(),
-            "lsp_hover must declare verbose in schema: {hover_schema}"
+            tool("rust_cargo")["inputSchema"]["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "doc"),
+            "rust_cargo must declare `doc` action"
         );
+        for name in ["cc_build", "cc_test"] {
+            assert!(
+                tool(name)["inputSchema"]["properties"]["reconfigure"].is_object(),
+                "{name} must declare reconfigure"
+            );
+        }
 
         // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
         let list_json = serde_json::to_string(&tools).unwrap();

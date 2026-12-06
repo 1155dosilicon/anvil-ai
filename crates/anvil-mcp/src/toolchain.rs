@@ -34,6 +34,8 @@ const CONTEXT_OUTPUT_CHARS: usize = 0;
 const PROGRAM_OUTPUT_CHARS: usize = 8_000;
 /// LLDB transcript kept by default.
 const DEBUG_TRANSCRIPT_CHARS: usize = 4_000;
+/// Maximum warnings kept alongside errors when `!verbose` (errors always come first).
+const MAX_WARNINGS_ON_ERROR: usize = 5;
 
 /// Flags seeded into fresh builds (single-file and new CMake build directories):
 /// the warnings every reviewer expects, and machine-readable fix-its.
@@ -114,6 +116,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolchainRunReport {
     pub ok: bool,
@@ -121,19 +127,30 @@ pub struct ToolchainRunReport {
     pub summary: String,
     pub tool: String,
     pub toolchain: ToolchainSource,
+    #[serde(skip_serializing_if = "is_zero")]
     pub error_count: usize,
+    #[serde(skip_serializing_if = "is_zero")]
     pub warning_count: usize,
+    /// Warnings left out of `diagnostics` because errors were present (`verbose: true` includes all).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub warnings_omitted: usize,
     /// Notes from Anvil itself (PATH fallbacks, ignored options).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Executed command (included with `verbose: true` or unexplained failures).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
-    pub cwd: PathBuf,
+    /// Working directory (included with `verbose: true` or unexplained failures).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "is_false")]
     pub timed_out: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub cancelled: bool,
     pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<CompilerDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests: Option<TestSummary>,
@@ -143,9 +160,12 @@ pub struct ToolchainRunReport {
     /// DLLs the program imports that the Windows loader could not find.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_dlls: Vec<String>,
-    /// Executable produced by a single-file build.
+    /// Single executable produced by a build (single-file C/C++, or 1-binary Cargo/CMake build).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<PathBuf>,
+    /// Multiple executables produced by a Cargo/CMake build.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub executables: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compile_commands: Option<PathBuf>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -180,6 +200,7 @@ struct RunParts {
     diagnostics: Vec<CompilerDiagnostic>,
     tests: Option<TestSummary>,
     output: Option<PathBuf>,
+    executables: Vec<PathBuf>,
     compile_commands: Option<PathBuf>,
     /// `run_program`: output is the result and crashes are decoded.
     program: bool,
@@ -204,8 +225,17 @@ impl RunParts {
             diagnostics: Vec::new(),
             tests: None,
             output: None,
+            executables: Vec::new(),
             compile_commands: None,
             program: false,
+        }
+    }
+
+    fn set_executables(&mut self, mut exes: Vec<PathBuf>) {
+        match exes.len() {
+            0 => {}
+            1 => self.output = exes.pop(),
+            _ => self.executables = exes,
         }
     }
 
@@ -336,10 +366,34 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
     }
 }
 
-fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
+fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
     let ok = p.status.is_some_and(|s| s.success());
     let errors = p.diagnostics.iter().filter(|d| d.level == "error").count();
     let warnings = p.diagnostics.iter().filter(|d| d.level == "warning").count();
+    let mut warnings_omitted = 0;
+    if errors > 0 {
+        // Put errors before warnings (stable order within each group) and cap noisy
+        // secondary warnings unless `verbose: true`.
+        let (mut errs, mut rest): (Vec<_>, Vec<_>) = p.diagnostics.into_iter().partition(|d| d.level == "error");
+        if !ctx.verbose {
+            let mut kept_warnings = 0;
+            rest.retain(|d| {
+                if d.level == "warning" {
+                    if kept_warnings < MAX_WARNINGS_ON_ERROR {
+                        kept_warnings += 1;
+                        true
+                    } else {
+                        warnings_omitted += 1;
+                        false
+                    }
+                } else {
+                    true
+                }
+            });
+        }
+        errs.extend(rest);
+        p.diagnostics = errs;
+    }
     let exit_code = p.status.and_then(|s| s.code());
     let crash = if p.program {
         exit_code.and_then(describe_crash)
@@ -349,6 +403,7 @@ fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
     let summary = summarize(&p, ok, errors, warnings, crash.as_deref());
 
     let explained = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0);
+    let include_meta = ctx.verbose || (!ok && !explained && !p.program);
     let limit = if ctx.verbose {
         VERBOSE_OUTPUT_CHARS
     } else if p.program {
@@ -373,9 +428,10 @@ fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
         toolchain: p.toolchain,
         error_count: errors,
         warning_count: warnings,
+        warnings_omitted,
         warnings: p.warnings,
-        command: p.command,
-        cwd: p.cwd,
+        command: if include_meta { p.command } else { Vec::new() },
+        cwd: if include_meta { Some(p.cwd) } else { None },
         exit_code,
         timed_out: p.timed_out,
         cancelled: p.cancelled,
@@ -385,6 +441,7 @@ fn finish_report(ctx: &CallContext, p: RunParts) -> ToolchainRunReport {
         crash,
         missing_dlls: Vec::new(),
         output: p.output,
+        executables: p.executables,
         compile_commands: p.compile_commands,
         stdout,
         stderr,
@@ -472,6 +529,13 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
             args.extend(["clippy".into(), "--all-targets".into()]);
             true
         }
+        "doc" => {
+            args.push("doc".into());
+            if !req.extra_args.iter().any(|a| a == "--no-deps") {
+                args.push("--no-deps".into());
+            }
+            true
+        }
         "fmt_check" => {
             args.extend(["fmt".into(), "--check".into()]);
             false
@@ -482,7 +546,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         }
         other => {
             return Err(format!(
-                "unsupported cargo action '{other}' (expected: check, build, test, clippy, fmt_check, fmt)"
+                "unsupported cargo action '{other}' (expected: check, build, test, clippy, doc, fmt_check, fmt)"
             ));
         }
     };
@@ -490,11 +554,11 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         args.push("--message-format=json".into());
     }
 
-    if req.release && matches!(req.action.as_str(), "check" | "build" | "test" | "clippy") {
+    if req.release && matches!(req.action.as_str(), "check" | "build" | "test" | "clippy" | "doc") {
         args.push("--release".into());
     }
     if let Some(pkg) = &req.package {
-        if !pkg.trim().is_empty() && !matches!(req.action.as_str(), "fmt" | "fmt_check") {
+        if !pkg.trim().is_empty() {
             args.extend(["-p".into(), pkg.clone()]);
         }
     }
@@ -590,10 +654,13 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         (Vec::new(), out.stdout.clone())
     };
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
-    if out.success() && req.action == "build" && json_diags {
+    let built_exes = if out.success() && req.action == "build" && json_diags {
         let exes = cargo_built_executables(&out.stdout);
         warnings.extend(crt_mix_warnings(&exes));
-    }
+        exes
+    } else {
+        Vec::new()
+    };
     if !out.success() {
         let raw_link_text = format!("{}\n{}", out.stdout, out.stderr);
         attach_link_notes(
@@ -625,6 +692,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
     parts.command = full_command(&cargo.path, &args);
     parts.diagnostics = diagnostics;
     parts.tests = tests;
+    parts.set_executables(built_exes);
     Ok(finish_report(ctx, parts))
 }
 
@@ -644,6 +712,8 @@ pub struct CcBuildRequest {
     /// `None` = automatic: on for single-file C++ and for fresh CMake build directories,
     /// off with sanitizers or shared libraries (see [`cmake_static_args`]).
     pub static_link: Option<bool>,
+    /// Force running `cmake -S ... -B ...` even when `build.ninja` + `CMakeCache.txt` already match.
+    pub reconfigure: bool,
     pub extra_args: Vec<String>,
     pub timeout: Duration,
 }
@@ -676,59 +746,65 @@ pub fn run_cc_build(
     let build_path = req.workspace.join(&req.build_dir);
     let env = ToolEnv::for_layout(layout);
 
-    // Step 1: Configure with Ninja + compile_commands.json.
-    let mut cfg_args = vec![
-        "-S".into(),
-        req.workspace.display().to_string(),
-        "-B".into(),
-        build_path.display().to_string(),
-        "-G".into(),
-        "Ninja".into(),
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into(),
-        format!("-DCMAKE_BUILD_TYPE={}", req.build_type),
-    ];
-    if let Some(clang) = resolve_tool(layout, "clang") {
-        if let Some(w) = path_fallback_warning(layout, "clang", &clang) {
-            toolchain = ToolchainSource::Path;
-            warnings.push(w);
-        }
-        cfg_args.push(format!("-DCMAKE_C_COMPILER={}", clang.path.display()));
-    }
-    if let Some(clangxx) = resolve_tool(layout, "clang++") {
-        if let Some(w) = path_fallback_warning(layout, "clang++", &clangxx) {
-            toolchain = ToolchainSource::Path;
-            warnings.push(w);
-        }
-        cfg_args.push(format!("-DCMAKE_CXX_COMPILER={}", clangxx.path.display()));
-    }
+    // Step 1: Configure with Ninja + compile_commands.json (skipped when already configured
+    // with matching settings; Ninja itself re-runs CMake if CMakeLists.txt changed).
     let cached_linker_flags = read_cmake_cache_value(&build_path, "CMAKE_EXE_LINKER_FLAGS");
-    cfg_args.extend(cmake_static_args(
-        req.static_link,
-        &req.extra_args,
-        cached_linker_flags.as_deref(),
-        &mut warnings,
-    ));
-    cfg_args.extend(cmake_flag_init_args(&req.extra_args));
-    cfg_args.extend(req.extra_args.iter().cloned());
+    let cfg_elapsed = if can_skip_cmake_configure(&build_path, req, cached_linker_flags.as_deref()) {
+        Duration::ZERO
+    } else {
+        let mut cfg_args = vec![
+            "-S".into(),
+            req.workspace.display().to_string(),
+            "-B".into(),
+            build_path.display().to_string(),
+            "-G".into(),
+            "Ninja".into(),
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into(),
+            format!("-DCMAKE_BUILD_TYPE={}", req.build_type),
+        ];
+        if let Some(clang) = resolve_tool(layout, "clang") {
+            if let Some(w) = path_fallback_warning(layout, "clang", &clang) {
+                toolchain = ToolchainSource::Path;
+                warnings.push(w);
+            }
+            cfg_args.push(format!("-DCMAKE_C_COMPILER={}", clang.path.display()));
+        }
+        if let Some(clangxx) = resolve_tool(layout, "clang++") {
+            if let Some(w) = path_fallback_warning(layout, "clang++", &clangxx) {
+                toolchain = ToolchainSource::Path;
+                warnings.push(w);
+            }
+            cfg_args.push(format!("-DCMAKE_CXX_COMPILER={}", clangxx.path.display()));
+        }
+        cfg_args.extend(cmake_static_args(
+            req.static_link,
+            &req.extra_args,
+            cached_linker_flags.as_deref(),
+            &mut warnings,
+        ));
+        cfg_args.extend(cmake_flag_init_args(&req.extra_args));
+        cfg_args.extend(req.extra_args.iter().cloned());
 
-    let mut cfg_cmd = Command::new(&cmake.path);
-    cfg_cmd.args(&cfg_args).current_dir(&req.workspace);
-    if cmake.source == ToolchainSource::Anvil {
-        env.apply(&mut cfg_cmd);
-    }
-    let cfg_out = ctx
-        .run(&mut cfg_cmd, req.timeout, "cmake configure", None)
-        .map_err(|e| format!("failed to run cmake configure: {e}"))?;
-    if !cfg_out.success() {
-        let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", cfg_out.stdout, cfg_out.stderr));
-        absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
-        let mut parts =
-            RunParts::new("cmake configure", "cmake", toolchain, &req.workspace).captured(&cfg_out, req.timeout);
-        parts.warnings = warnings;
-        parts.command = full_command(&cmake.path, &cfg_args);
-        parts.diagnostics = diagnostics;
-        return Ok(finish_report(ctx, parts));
-    }
+        let mut cfg_cmd = Command::new(&cmake.path);
+        cfg_cmd.args(&cfg_args).current_dir(&req.workspace);
+        if cmake.source == ToolchainSource::Anvil {
+            env.apply(&mut cfg_cmd);
+        }
+        let cfg_out = ctx
+            .run(&mut cfg_cmd, req.timeout, "cmake configure", None)
+            .map_err(|e| format!("failed to run cmake configure: {e}"))?;
+        if !cfg_out.success() {
+            let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", cfg_out.stdout, cfg_out.stderr));
+            absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+            let mut parts =
+                RunParts::new("cmake configure", "cmake", toolchain, &req.workspace).captured(&cfg_out, req.timeout);
+            parts.warnings = warnings;
+            parts.command = full_command(&cmake.path, &cfg_args);
+            parts.diagnostics = diagnostics;
+            return Ok(finish_report(ctx, parts));
+        }
+        cfg_out.elapsed
+    };
 
     // Step 2: Build.
     let mut build_args = vec!["--build".into(), build_path.display().to_string()];
@@ -772,10 +848,11 @@ pub fn run_cc_build(
     let mut diagnostics = parse_clang_diagnostics(&combined_build);
     absolutize_diagnostics(&mut diagnostics, &[&build_path, &req.workspace]);
 
-    if build_out.success() {
+    let built_exes = if build_out.success() {
         let exes = built_executables(&build_path);
         warnings.extend(standalone_warning(layout, &exes));
         warnings.extend(crt_mix_warnings(&exes));
+        exes
     } else {
         attach_link_notes(
             layout,
@@ -786,13 +863,15 @@ pub fn run_cc_build(
             &combined_build,
             &[&build_path, &req.workspace],
         );
-    }
+        Vec::new()
+    };
     let mut parts = RunParts::new("cmake build", "cmake", toolchain, &req.workspace).captured(&build_out, req.timeout);
-    parts.duration += cfg_out.elapsed;
+    parts.duration += cfg_elapsed;
     parts.warnings = warnings;
     parts.command = full_command(&cmake.path, &build_args);
     parts.diagnostics = diagnostics;
     parts.compile_commands = compile_commands;
+    parts.set_executables(built_exes);
     Ok(finish_report(ctx, parts))
 }
 
@@ -1011,6 +1090,58 @@ fn read_cmake_cache_value(build_dir: &Path, name: &str) -> Option<String> {
         let (key, value) = line.split_once('=')?;
         (key.split(':').next() == Some(name)).then(|| value.to_string())
     })
+}
+
+fn norm_path_key(p: &Path) -> String {
+    let s = p.display().to_string().replace('/', "\\").to_ascii_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_string()
+}
+
+fn has_static_flag(flags: Option<&str>) -> bool {
+    flags.is_some_and(|f| f.split_whitespace().any(|t| t == "-static"))
+}
+
+/// Skip `cmake -S ... -B ...` when the Ninja build directory already exists and matches
+/// the requested source dir, build type and `static_link` mode (Ninja itself triggers a
+/// reconfigure when `CMakeLists.txt` changes).
+fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest, cached_linker_flags: Option<&str>) -> bool {
+    if req.reconfigure || !req.extra_args.is_empty() {
+        return false;
+    }
+    if !build_path.join("build.ninja").is_file() || !build_path.join("CMakeCache.txt").is_file() {
+        return false;
+    }
+    if read_cmake_cache_value(build_path, "CMAKE_GENERATOR").as_deref() != Some("Ninja") {
+        return false;
+    }
+    if read_cmake_cache_value(build_path, "CMAKE_BUILD_TYPE").as_deref() != Some(req.build_type.as_str()) {
+        return false;
+    }
+    let Some(home) = read_cmake_cache_value(build_path, "CMAKE_HOME_DIRECTORY") else {
+        return false;
+    };
+    let ws_match = norm_path_key(Path::new(&home)) == norm_path_key(&req.workspace)
+        || std::fs::canonicalize(&home)
+            .ok()
+            .zip(std::fs::canonicalize(&req.workspace).ok())
+            .is_some_and(|(a, b)| norm_path_key(&a) == norm_path_key(&b));
+    if !ws_match {
+        return false;
+    }
+    match req.static_link {
+        Some(true) if !has_static_flag(cached_linker_flags) => return false,
+        Some(false) if has_static_flag(cached_linker_flags) => return false,
+        _ => {}
+    }
+    for key in ["CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER"] {
+        if let Some(compiler) = read_cmake_cache_value(build_path, key).filter(|v| !v.is_empty()) {
+            if !Path::new(&compiler).is_file() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `-DCMAKE_<LANG>_FLAGS_INIT=-Wall -Wextra -fdiagnostics-parseable-fixits`: like
@@ -1614,10 +1745,14 @@ pub struct DebugReport {
     #[serde(skip_serializing_if = "is_false")]
     pub cancelled: bool,
     pub duration_ms: u64,
-    /// LLDB transcript (program output included), tail only unless `verbose`.
+    /// LLDB transcript (program output included), omitted when structured backtrace/variables
+    /// already cover the stop and no custom `commands` were requested (`verbose: true` includes it).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub transcript: String,
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub transcript_omitted: bool,
 }
 
 /// Escape a value for an LLDB double-quoted command argument and strip line breaks/NULs.
@@ -1637,16 +1772,14 @@ fn escape_lldb_arg(s: &str) -> String {
 }
 
 /// `file:line` → `breakpoint set --file F --line L`; anything else → `--name`.
+/// Keeps relative/full paths intact so duplicate basenames (`a/mod.rs` vs `b/mod.rs`) disambiguate.
 fn breakpoint_command(spec: &str) -> String {
     let spec = spec.trim();
     if let Some((file, line)) = spec.rsplit_once(':') {
         if let Ok(line) = line.trim().parse::<u32>() {
+            let file = file.trim();
             if !file.is_empty() {
-                let file = Path::new(file)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                return format!("breakpoint set --file \"{}\" --line {line}", escape_lldb_arg(&file));
+                return format!("breakpoint set --file \"{}\" --line {line}", escape_lldb_arg(file));
             }
         }
     }
@@ -1727,15 +1860,26 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
     let out = ctx
         .run(&mut cmd, req.timeout, "lldb", None)
         .map_err(|e| format!("failed to run lldb: {e}"))?;
-    let transcript = clean_text(&format!("{}\n{}", out.stdout, out.stderr));
-    let outcome = parse_lldb(&transcript);
+    let raw_transcript = clean_text(&format!("{}\n{}", out.stdout, out.stderr));
+    let outcome = parse_lldb(&raw_transcript);
     let summary = debug_summary(&outcome, out.timed_out(), out.cancelled, req.timeout);
-    let limit = if ctx.verbose {
-        VERBOSE_OUTPUT_CHARS
+    let omit_transcript = !ctx.verbose
+        && outcome.launched
+        && !outcome.backtrace.is_empty()
+        && req.commands.is_empty()
+        && !out.timed_out()
+        && !out.cancelled;
+    let (transcript, truncated, transcript_omitted) = if omit_transcript {
+        (String::new(), false, !raw_transcript.trim().is_empty())
     } else {
-        DEBUG_TRANSCRIPT_CHARS
+        let limit = if ctx.verbose {
+            VERBOSE_OUTPUT_CHARS
+        } else {
+            DEBUG_TRANSCRIPT_CHARS
+        };
+        let (t, trunc) = truncate_tail(raw_transcript.trim(), limit);
+        (t, trunc, false)
     };
-    let (transcript, truncated) = truncate_tail(transcript.trim(), limit);
     Ok(DebugReport {
         ok: outcome.launched && !out.timed_out() && !out.cancelled,
         summary,
@@ -1747,6 +1891,7 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
         duration_ms: out.elapsed.as_millis() as u64,
         transcript,
         truncated,
+        transcript_omitted,
     })
 }
 
@@ -2122,7 +2267,16 @@ mod tests {
         };
         let args = lldb_args(&req, Path::new("C:\\w\\app.exe"));
         let joined = args.join(" | ");
-        assert!(joined.starts_with("-b | -o | breakpoint set --file \"main.cpp\" --line 7 | -o | breakpoint set --name \"compute\" | -o | run"), "{joined}");
+        assert!(
+            joined.starts_with(
+                "-b | -o | breakpoint set --file \"C:\\\\w\\\\src\\\\main.cpp\" --line 7 | -o | breakpoint set --name \"compute\" | -o | run"
+            ),
+            "{joined}"
+        );
+        assert_eq!(
+            breakpoint_command("src/sub/main.cpp:42"),
+            "breakpoint set --file \"src/sub/main.cpp\" --line 42"
+        );
         assert!(
             joined.contains("-o | p total") && joined.contains("-k | p total"),
             "{joined}"
@@ -2309,5 +2463,146 @@ mod tests {
         .to_string();
         let raw = format!("{json_line}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
         assert_eq!(cargo_built_executables(&raw), vec![exe]);
+    }
+
+    #[test]
+    fn report_prioritizes_errors_caps_warnings_and_drops_verbose_fields() {
+        let ok = Command::new("cmd").args(["/C", "exit 0"]).status().unwrap();
+        let fail = Command::new("cmd").args(["/C", "exit 1"]).status().unwrap();
+
+        // Clean success omits empty/zero/verbose fields (`command`, `cwd`, `diagnostics`, `error_count`, `warning_count`).
+        let mut p = RunParts::new("cargo check", "cargo", ToolchainSource::Anvil, Path::new("C:\\w"));
+        p.status = Some(ok);
+        p.command = vec!["cargo".into(), "check".into()];
+        let clean = finish_report(&CallContext::default(), p);
+        let v = serde_json::to_value(&clean).unwrap();
+        assert!(v.get("command").is_none(), "{v}");
+        assert!(v.get("cwd").is_none(), "{v}");
+        assert!(v.get("diagnostics").is_none(), "{v}");
+        assert!(v.get("error_count").is_none(), "{v}");
+        assert!(v.get("warning_count").is_none(), "{v}");
+
+        // Errors come before warnings, and > MAX_WARNINGS_ON_ERROR warnings are capped unless verbose.
+        let make_fail = || {
+            let mut p = RunParts::new("cargo check", "cargo", ToolchainSource::Anvil, Path::new("C:\\w"));
+            p.status = Some(fail);
+            p.command = vec!["cargo".into(), "check".into()];
+            for i in 0..8 {
+                p.diagnostics.push(diag("warning", &format!("warn {i}")));
+            }
+            p.diagnostics.push(diag("error", "real error"));
+            p
+        };
+        let compact = finish_report(&CallContext::default(), make_fail());
+        assert_eq!(compact.error_count, 1);
+        assert_eq!(compact.warning_count, 8);
+        assert_eq!(compact.warnings_omitted, 8 - MAX_WARNINGS_ON_ERROR);
+        assert_eq!(compact.diagnostics.len(), 1 + MAX_WARNINGS_ON_ERROR);
+        assert_eq!(compact.diagnostics[0].level, "error");
+        assert_eq!(compact.diagnostics[0].message, "real error");
+        assert!(compact.command.is_empty(), "explained error drops command");
+
+        let verbose = finish_report(
+            &CallContext {
+                verbose: true,
+                ..CallContext::default()
+            },
+            make_fail(),
+        );
+        assert_eq!(verbose.warnings_omitted, 0);
+        assert_eq!(verbose.diagnostics.len(), 9);
+        assert_eq!(verbose.diagnostics[0].level, "error");
+        assert!(!verbose.command.is_empty());
+        assert!(verbose.cwd.is_some());
+
+        // Single vs multiple executables populate `output` vs `executables`.
+        let mut p1 = RunParts::new("cargo build", "cargo", ToolchainSource::Anvil, Path::new("C:\\w"));
+        p1.set_executables(vec![PathBuf::from("C:\\w\\app.exe")]);
+        assert_eq!(p1.output, Some(PathBuf::from("C:\\w\\app.exe")));
+        assert!(p1.executables.is_empty());
+
+        let mut p2 = RunParts::new("cargo build", "cargo", ToolchainSource::Anvil, Path::new("C:\\w"));
+        p2.set_executables(vec![PathBuf::from("C:\\w\\a.exe"), PathBuf::from("C:\\w\\b.exe")]);
+        assert!(p2.output.is_none());
+        assert_eq!(p2.executables.len(), 2);
+    }
+
+    #[test]
+    fn cmake_configure_skip_respects_cache_and_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("proj");
+        let build = ws.join("build");
+        let fake_cc = tmp.path().join("clang.exe");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(&fake_cc, b"x").unwrap();
+        std::fs::write(build.join("build.ninja"), "# ninja\n").unwrap();
+        let home_cmake = ws.display().to_string().replace('\\', "/");
+        let cc_cmake = fake_cc.display().to_string().replace('\\', "/");
+        std::fs::write(
+            build.join("CMakeCache.txt"),
+            format!(
+                "CMAKE_GENERATOR:INTERNAL=Ninja\n\
+                 CMAKE_BUILD_TYPE:STRING=Debug\n\
+                 CMAKE_HOME_DIRECTORY:INTERNAL={home_cmake}\n\
+                 CMAKE_CXX_COMPILER:FILEPATH={cc_cmake}\n\
+                 CMAKE_EXE_LINKER_FLAGS:STRING=-static\n"
+            ),
+        )
+        .unwrap();
+
+        let base = || CcBuildRequest {
+            workspace: ws.clone(),
+            files: Vec::new(),
+            output: None,
+            build_dir: "build".into(),
+            build_type: "Debug".into(),
+            target: None,
+            static_link: None,
+            reconfigure: false,
+            extra_args: Vec::new(),
+            timeout: Duration::from_secs(10),
+        };
+        let cached = read_cmake_cache_value(&build, "CMAKE_EXE_LINKER_FLAGS");
+        assert!(can_skip_cmake_configure(&build, &base(), cached.as_deref()));
+        assert!(can_skip_cmake_configure(
+            &build,
+            &CcBuildRequest {
+                static_link: Some(true),
+                ..base()
+            },
+            cached.as_deref()
+        ));
+        assert!(!can_skip_cmake_configure(
+            &build,
+            &CcBuildRequest {
+                static_link: Some(false),
+                ..base()
+            },
+            cached.as_deref()
+        ));
+        assert!(!can_skip_cmake_configure(
+            &build,
+            &CcBuildRequest {
+                build_type: "Release".into(),
+                ..base()
+            },
+            cached.as_deref()
+        ));
+        assert!(!can_skip_cmake_configure(
+            &build,
+            &CcBuildRequest {
+                reconfigure: true,
+                ..base()
+            },
+            cached.as_deref()
+        ));
+        assert!(!can_skip_cmake_configure(
+            &build,
+            &CcBuildRequest {
+                extra_args: vec!["-DFOO=ON".into()],
+                ..base()
+            },
+            cached.as_deref()
+        ));
     }
 }
