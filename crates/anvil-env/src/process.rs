@@ -258,7 +258,7 @@ fn snapshot_tail(buf: &SharedBuf) -> String {
 }
 
 /// Spawn `cmd` with stdin closed and stdout/stderr captured; kill the child and every
-/// process it started (orphans included, see [`Job`]) after `timeout`.
+/// process it started (orphans included, via a Windows Job Object) after `timeout`.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Captured> {
     run_captured(cmd, &RunOptions::new(timeout))
 }

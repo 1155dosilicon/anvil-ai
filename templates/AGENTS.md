@@ -27,7 +27,7 @@ Otherwise report `errors[]` to the user.
 - Open a NEW terminal so PATH includes `ANVIL_HOME\bin`, or load into the
   current PowerShell session: `anvil env | Invoke-Expression`.
 - Tools: `clang`, `clang++`, `cargo`, `rustc`, `cmake`, `ctest`, `ninja`,
-  `mingw32-make`, `clangd`, `rust-analyzer`, `lldb`, `clang-format`,
+  `nasm`, `mingw32-make`, `clangd`, `rust-analyzer`, `lldb`, `clang-format`,
   `clang-tidy`, `llvm-ar`, `llvm-windres`, `windres`, `llvm-cov`, `llvm-lib`,
   `gendef`, etc.
 - Do NOT install compilers with rustup, winget, choco or Visual Studio.
@@ -37,14 +37,17 @@ Otherwise report `errors[]` to the user.
 - Guides: `anvil skills list` then `anvil skills read <name>`.
 - Agents (Claude, Codex, Antigravity, SiliconFlower) are configured by
   step 1 automatically (MCP server `anvil mcp` + skills). Through MCP, build
-  with `rust_cargo` / `cc_build`, lint/format C/C++ with `cc_lint_format`,
-  test with `rust_cargo` (test) / `cc_test`, run with `run_program`, and debug
-  crashes with `debug_run`; read each result's `summary`, then `diagnostics`
-  (with exact `fixes`) or `tests.failures`. Check with `anvil agents detect --json`.
+  with `rust_cargo` (`check`/`build`/`test`/`clippy`/`doc`/`fmt`) or `cc_build`
+  (returns `output`/`executables`), lint/format C/C++ with `cc_lint_format`,
+  test with `rust_cargo(test)` / `cc_test`, run with `run_program`, and debug
+  crashes with `debug_run`; read `summary` first, then `diagnostics` (errors
+  first, with `fixes`) or `tests.failures`. Use `grep`/`rg` for plain text
+  search and `lsp_*` for types, `expand_macro`, references and rename. Check
+  with `anvil agents detect --json`.
 
 ## Rules
 
 - Always pass `--json` and `--yes`; never wait for interactive prompts.
 - Never edit files under `ANVIL_HOME` by hand.
-- Re-running step 1 is safe (idempotent); it is also how an existing install
-  is updated to the `anvil.exe` on this drive.
+- Updating: re-run step 1 from a drive with a newer `anvil.exe`, or run
+  `.\anvil.exe install --refresh --yes --json` to update an existing PC in place.

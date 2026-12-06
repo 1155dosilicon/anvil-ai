@@ -53,7 +53,8 @@ Always pass `--json` (single JSON document on stdout, warnings on stderr) and
 
 ```powershell
 anvil doctor --smoke-test --json          # ok:true; "failed" in smoke_tests is an error, "skipped" is not installed
-.\anvil.exe install --yes --json          # idempotent install/repair/update; verifies SHA-256
+.\anvil.exe install --yes --json          # idempotent install/repair/update from USB; verifies SHA-256
+.\anvil.exe install --refresh --yes --json # update binary, shims, skills, registry and state.json in place (no USB)
 anvil env | Invoke-Expression             # load ANVIL_HOME\bin in current PowerShell (or open a new terminal)
 anvil agents detect --json                # detected/configured agents (siliconflower, claude, codex, antigravity)
 anvil agents setup --yes --json           # configure MCP + skills (backs up modified files to ANVIL_HOME\backups\)

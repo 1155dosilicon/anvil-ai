@@ -710,7 +710,7 @@ pub struct CcBuildRequest {
     pub target: Option<String>,
     /// Link the C/C++ runtime statically (`-static`) for standalone Windows `.exe` binaries.
     /// `None` = automatic: on for single-file C++ and for fresh CMake build directories,
-    /// off with sanitizers or shared libraries (see [`cmake_static_args`]).
+    /// off with sanitizers or shared libraries (see `cmake_static_args`).
     pub static_link: Option<bool>,
     /// Force running `cmake -S ... -B ...` even when `build.ninja` + `CMakeCache.txt` already match.
     pub reconfigure: bool,

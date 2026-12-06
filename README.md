@@ -111,18 +111,18 @@ Todos os números de linha e coluna são **1-based** (como em compiladores e edi
 | Tool | Descrição |
 | :--- | :--- |
 | `anvil_doctor` | Verifica toolchains, versões e agentes (resumo só com problemas; `verbose: true` para tudo) e, opcionalmente, compila/executa smoke-tests em C, C++ standalone, Rust, Rust + C (UCRT), Rust `raw-dylib` e alvos `gnu`/`gnullvm` sob `PATH` limpo. |
-| `rust_cargo` | `check`, `build`, `test`, `clippy`, `fmt_check` ou `fmt`. Diagnósticos com `label` ("expected `String`, found `i32`"), `notes` (help/note) e `fixes` (substituição exata); `fmt_check` devolve um diagnóstico por trecho fora do padrão com o diff em `notes`. Em `test`, resultado estruturado em `tests` (falhas com mensagem do panic, arquivo/linha e saída impressa). |
-| `cc_build` | CMake + Ninja (gera `compile_commands.json` para o `clangd`) ou `files: [...]` compilados direto com Clang. Builds novos recebem `-Wall -Wextra` e fix-its do Clang (e `-g` mesmo com `-O`); C++ sai standalone por padrão (libc++ estática + `-static`), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON` (`static_link: true\|false` força ou desliga), e avisa em `warnings` quando o `.exe` gerado não é standalone. Erros de compilação, **de link** (`code: "linker"`) e do CMake viram diagnósticos. |
-| `cc_test` | Compila o projeto CMake e roda o CTest (`--output-on-failure`), com falhas estruturadas em `tests`. |
+| `rust_cargo` | `check`, `build`, `test`, `clippy`, `doc` (`--no-deps`), `fmt_check` ou `fmt` (com suporte a `-p <package>` em todas). Erros são priorizados antes de warnings (nunca descartados por excesso de warnings; em `!verbose` warnings secundários são limitados com `warnings_omitted`). Diagnósticos trazem `label`, `notes` e `fixes`; `fmt_check` devolve um diagnóstico por trecho fora do padrão com diff; `build` retorna `output`/`executables`; `test` devolve falhas estruturadas em `tests`. |
+| `cc_build` | CMake + Ninja (gera `compile_commands.json` para o `clangd` e pula `cmake configure` quando `build.ninja`/`CMakeCache.txt` já batem; `reconfigure: true` força) ou `files: [...]` compilados direto com Clang. Builds novos recebem `-Wall -Wextra`, fix-its e `-g` mesmo com `-O`; C++ sai standalone por padrão (libc++ estática + `-static`), exceto com sanitizers ou `BUILD_SHARED_LIBS=ON` (`static_link: true\|false` força ou desliga), devolve `output`/`executables` e avisa em `warnings` quando o `.exe` não é standalone. Erros de compilação, **de link** (`code: "linker"`) e do CMake viram diagnósticos. |
+| `cc_test` | Compila o projeto CMake (reaproveitando o cache quando inalterado; aceita `reconfigure: true`) e roda o CTest (`--output-on-failure`), com falhas estruturadas em `tests`. |
 | `cc_lint_format` | Roda `clang-format` ou `clang-tidy` em modo `check` ou `fix`. Sem `.clang-tidy` no projeto, o clang-tidy usa checks padrão do Anvil (`clang-analyzer-*`, `bugprone-*`, `performance-*`, `portability-*`) e acha `build/compile_commands.json` sozinho. |
-| `run_program` | Executa um binário com argumentos, `stdin` e timeout; crashes do Windows são decodificados em `crash` (access violation, stack overflow...); DLL faltando vem com o nome em `missing_dlls` e a dica `anvil_env: true` quando ela está nos toolchains do Anvil; achados do ASan/UBSan entram no `summary` (inclusive com exit 0). No timeout, mata o processo e tudo o que ele abriu (Job Object, inclusive netos órfãos). |
-| `debug_run` | Executa sob o LLDB em modo batch: para em `breakpoints` (`main.cpp:12` ou nome de função) ou no crash e devolve `stop_reason`, `backtrace` (função, arquivo, linha) e `variables`. |
+| `run_program` | Executa um binário com argumentos, `stdin`, timeout e `verbose`; crashes do Windows são decodificados em `crash` (access violation, stack overflow...); DLL faltando vem com o nome em `missing_dlls` e a dica `anvil_env: true` quando ela está nos toolchains do Anvil; achados do ASan/UBSan entram no `summary` (inclusive com exit 0). No timeout, mata o processo e tudo o que ele abriu (Job Object, inclusive netos órfãos). |
+| `debug_run` | Executa sob o LLDB em modo batch: para em `breakpoints` (`src/main.cpp:12`, `main.cpp:12` ou nome de função) ou no crash e devolve `stop_reason`, `backtrace` (função, arquivo, linha) e `variables`. Omite o `transcript` bruto redundante quando já parseado e sem `commands` extras (`transcript_omitted: true`; `verbose: true` inclui). |
 | `lsp_diagnostics` | Diagnósticos em tempo real via `rust-analyzer` ou `clangd`; `complete: false` avisa quando o servidor ainda estava analisando. |
 | `lsp_hover` | Tipo, assinatura e documentação em `(file, line, col)`; com `expand_macro: true`, expande a macro/derive Rust na posição via `rust-analyzer/expandMacro`. |
 | `lsp_definition` | Ir para definição em `(file, line, col)`. |
 | `lsp_references` | Listar referências do símbolo em `(file, line, col)`. |
 | `lsp_symbols` | Listar símbolos do arquivo (`file`) ou buscar no workspace (`query`): resultados do projeto primeiro; os de fora (headers do sistema, dependências) só com `include_external: true` quando o projeto tem resultados. |
-| `lsp_rename` | Rename semântico em todos os arquivos (`apply: false` só mostra as edições). Espera o índice do `clangd`; se ele ainda estiver indexando, devolve `complete: false` sem gravar nada. Edições fora do projeto (e do repositório Git) são recusadas. |
+| `lsp_rename` | Rename semântico em todos os arquivos (`apply: false` só mostra as edições). Após `apply: true`, omite os `edits` individuais (mantém `summary`/`changes`; `verbose: true` inclui). Espera o índice do `clangd`; se ele ainda estiver indexando, devolve `complete: false` sem gravar nada. Edições fora do projeto (e do repositório Git) são recusadas. |
 | `lsp_code_actions` | Lista quick fixes e refatorações (assists do rust-analyzer, fix-its/tweaks do clangd) e aplica uma com `apply: <índice>` ou `title`. |
 | `skill_list` | Lista as 5 skills embutidas. |
 | `skill_read` | Lê o conteúdo completo de uma skill (`anvil-toolkit`, `rust-systems`, `c-modern`, `cpp-modern`, `cmake-ninja-debug`). |
@@ -130,8 +130,8 @@ Todos os números de linha e coluna são **1-based** (como em compiladores e edi
 Para os agentes:
 
 - **`summary` primeiro.** Toda resposta de build/teste traz uma linha como `cargo check failed with 1 error. First error: src\main.rs:4:21: mismatched types (expected `String`, found `i32`)`.
-- **Saída enxuta.** O stdout/stderr bruto fica de fora no sucesso e nas falhas que `diagnostics`/`tests` já explicam (aí a resposta traz `output_omitted: true`); `truncated: true` só aparece quando a saída foi cortada. `verbose: true` traz tudo de volta. O JSON é compacto e o `anvil_doctor` resume a ~600 bytes.
-- **Sem falso "0 erros".** As tools LSP esperam o servidor terminar de carregar (até 15 s no primeiro uso) e marcam `indexing`/`complete: false` quando ainda não dá para confiar no resultado.
+- **Saída enxuta.** Campos vazios/zero, `command`/`cwd`, stdout/stderr bruto, `transcript` redundante do LLDB e `edits` já aplicados no `lsp_rename` ficam de fora por padrão (`output_omitted`, `truncated`, `warnings_omitted` e `transcript_omitted` sinalizam cortes; `verbose: true` traz tudo de volta). O JSON é compacto (~113 bytes num build limpo; `anvil_doctor` ~600 bytes).
+- **LSP quando importa, sem falso "0 erros".** As instruções orientam a usar `grep`/`rg` para busca textual simples e reservar `lsp_*` para tipos, `expand_macro`, navegação semântica e rename; quando chamadas, as tools LSP esperam o servidor carregar (até 15 s no primeiro uso) e marcam `indexing`/`complete: false` se ainda não der para confiar no resultado.
 - **Protocolo MCP completo.** `annotations` (`readOnlyHint`/`destructiveHint`) em cada tool, cancelamento (`notifications/cancelled` mata a árvore de processos), progresso (`notifications/progress` com a linha atual do Ninja/Cargo quando o cliente envia `progressToken`) e as skills também como **prompts** e **resources** (`anvil://skills/<nome>`).
 
 ---
@@ -182,8 +182,11 @@ Qualquer agente de IA que abrir a pasta do pendrive e ler [AGENTS.md](templates/
 .\anvil-windows-x86_64.exe bundle init-usb --usb E:\anvil --win-exe .\anvil-windows-x86_64.exe
 E:\anvil\anvil.exe bundle verify --usb E:\anvil
 
-# PC: reinstale a partir do pendrive (toolchains de mesma versão são mantidos)
+# PC (a partir do pendrive; toolchains de mesma versão são mantidos):
 E:\anvil\anvil.exe install --from E:\anvil --yes
+
+# PC (in-place sem pendrive, apenas atualizando binário, shims, skills, registro e state.json):
+.\anvil-windows-x86_64.exe install --refresh --yes
 ```
 
 Depois reinicie os agentes de IA abertos para carregarem o novo servidor `anvil mcp`. As mudanças de cada versão estão no [CHANGELOG](CHANGELOG.md).
@@ -193,7 +196,7 @@ Depois reinicie os agentes de IA abertos para carregarem o novo servidor `anvil 
 ## 💻 Referência da CLI
 
 ```text
-anvil install         Instala bundles .tar.zst em streaming, cria shims, configura PATH e agentes
+anvil install         Instala bundles .tar.zst em streaming (ou --refresh in-place), cria shims, configura PATH e agentes
 anvil doctor          Verifica instalação, versões, agentes e (--smoke-test) compila/roda C, C++, Rust, Rust + C, Rust raw-dylib e os alvos gnu/gnullvm
 anvil env             Imprime comandos PowerShell (ou JSON) para a sessão atual
 anvil agents          detect | setup | remove | print-config
@@ -235,5 +238,6 @@ Os toolchains baixados localmente pelo comando `anvil bundle sync` pertencem aos
 | Rust / Cargo / Clippy / rustfmt / rust-analyzer | MIT OR Apache-2.0 |
 | CMake / CTest | BSD-3-Clause |
 | Ninja | Apache-2.0 |
+| NASM | BSD-2-Clause |
 | MinGW-w64 / binutils (`rust-mingw`: `dlltool`, `ld`) | ZPL / GPL-3.0 (ferramentas, não ligadas ao seu código) |
 | Crates do bundle `crates` (crates.io) | Licença própria de cada crate (em geral MIT OR Apache-2.0) |

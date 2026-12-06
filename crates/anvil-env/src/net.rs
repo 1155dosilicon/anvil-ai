@@ -48,7 +48,7 @@ fn read_cached(path: &Path, now: u64) -> Option<bool> {
     }
 }
 
-/// DNS + TCP connect to crates.io, bounded by [`PROBE_TIMEOUT`] even when DNS hangs.
+/// DNS + TCP connect to crates.io, bounded by `PROBE_TIMEOUT` even when DNS hangs.
 ///
 /// Tries IPv4 addresses before IPv6 so IPv4-only networks with `AAAA` records do not
 /// waste the probe budget on an unreachable IPv6 route.

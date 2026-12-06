@@ -104,7 +104,7 @@ jobs:
           $section = if ($changelog -match $pattern) { $Matches[1].Trim() } else { "" }
 
           $header = @'
-          Portable, 100% offline native toolchain for AI agents on Windows x86_64: Clang/LLVM (`llvm-mingw`), Rust, CMake/CTest/Ninja, LLDB, `clangd`, and `rust-analyzer` behind a single multicall binary (`anvil.exe`) and unified MCP server.
+          Portable, 100% offline native toolchain for AI agents on Windows x86_64: Clang/LLVM (`llvm-mingw`), Rust, CMake/CTest/Ninja/NASM, LLDB, `clangd`, and `rust-analyzer` behind a single multicall binary (`anvil.exe`) and unified MCP server.
           '@
 
           $footer = @'

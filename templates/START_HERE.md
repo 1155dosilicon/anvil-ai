@@ -2,9 +2,9 @@
 
 Anvil installs a complete, offline C/C++/Rust toolchain for Windows x86_64
 from this drive: Clang/LLVM (llvm-mingw), Rust (cargo, clippy, rustfmt,
-rust-analyzer, rustdoc), CMake, CTest, Ninja, clangd, clang-tidy, clang-format
-and lldb. Everything goes into your user profile; no administrator rights and
-no internet connection are needed.
+rust-analyzer, rustdoc), CMake, CTest, Ninja, NASM, clangd, clang-tidy,
+clang-format and lldb. Everything goes into your user profile; no administrator
+rights and no internet connection are needed.
 
 ## Windows 10/11 (x86_64)
 
@@ -22,9 +22,10 @@ and the exact `Cargo.lock` versions of the projects it was built for. Without
 internet, `cargo` switches to offline mode automatically.
 
 To update an existing install, run `install.ps1` again from a drive with the
-newer `anvil.exe`: toolchains that did not change are skipped, shims and agent
-configuration are refreshed. Restart open AI agents afterwards so they load
-the new `anvil mcp` server.
+newer `anvil.exe` (or run `.\anvil.exe install --refresh --yes` in place):
+toolchains that did not change are skipped, while the binary, shims, skills,
+registry entry, `state.json` and agent configuration are refreshed. Restart open
+AI agents afterwards so they load the new `anvil mcp` server.
 
 ## AI agents
 
