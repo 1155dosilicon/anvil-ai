@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.2
+
+Leaner MCP payloads and skills for AI agents, faster incremental CMake builds, `cargo doc` diagnostics, and Windows metadata/registration polish.
+
+- **Leaner MCP payloads (`anvil-mcp`, `anvil-lsp`):**
+  - `ToolchainRunReport` omits empty/zero fields (`diagnostics`, `error_count`, `warning_count`) and drops `command`/`cwd` unless `verbose: true` or a failure has no structured diagnostics (~64% smaller clean build responses).
+  - Diagnostic parsers (`parse_cargo_json_diagnostics`, `parse_clang_diagnostics`) never evict errors when `MAX_DIAGNOSTICS` is filled by warnings; when errors are present and `!verbose`, errors are sorted first and secondary warnings are capped (`warnings_omitted`).
+  - `debug_run` omits redundant raw LLDB `transcript` when `backtrace` is parsed and no custom `commands` were requested (`transcript_omitted: true`; `verbose: true` restores it).
+  - `lsp_rename` omits individual `edits` after `apply: true` unless `verbose: true` (previews with `apply: false` still include them); `lsp_code_actions` omits the apply hint when no actions are available.
+- **Faster CMake builds & richer build outputs (`anvil-mcp`):**
+  - `cc_build` skips `cmake configure` when `build.ninja` + `CMakeCache.txt` already match `workspace`, `build_type`, `static_link`, and empty `extra_args` (pass `reconfigure: true` to force).
+  - `rust_cargo(build)` and CMake `cc_build` return built executable paths in `output` (single binary) or `executables` (multiple binaries).
+  - Added `action: "doc"` (`--no-deps`, structured rustdoc diagnostics) to `rust_cargo` and fixed `-p <package>` forwarding for `fmt` / `fmt_check`.
+  - Exposed `verbose` in `run_program` and `lsp_rename` schemas, `reconfigure` in `cc_build`/`cc_test`, and preserved relative/full paths in LLDB `breakpoint_command` to disambiguate duplicate basenames.
+- **Trimmed skills & `INSTRUCTIONS` (`skills/`, `anvil-mcp`):**
+  - Trimmed all 5 built-in skills by ~41% (31 KB -> 18.4 KB) to focus on Anvil/Windows gotchas and MCP-first workflows without generic language tutorials or schema duplication.
+  - Updated MCP `INSTRUCTIONS` to guide agents to use `grep`/`rg` for plain text searches and reserve `lsp_*` for semantic operations.
+- **Windows metadata & installer registration:** embedded 1155dosilicon executable metadata and Windows Programs and Features registry integration.
+
 ## 0.5.1
 
 NASM 3.02 in `build-tools`, Rust macro expansion via `lsp_hover`, and security/stability hardening across bundle repacking, shim dispatch, LSP, and MCP.
