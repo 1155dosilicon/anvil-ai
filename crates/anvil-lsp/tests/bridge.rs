@@ -314,7 +314,7 @@ fn main() {
 
     let started = std::time::Instant::now();
     let err = pool.diagnostics(&file, Some(Duration::from_secs(10))).unwrap_err();
-    assert!(matches!(err, anvil_lsp::LspError::Disconnected), "{err:?}");
+    assert!(matches!(err, anvil_lsp::LspError::Disconnected { .. }), "{err:?}");
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "diagnostics waiter stalled after server crash: {:?}",

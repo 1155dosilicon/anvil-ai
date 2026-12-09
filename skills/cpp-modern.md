@@ -6,15 +6,17 @@ description: Build, lint, sanitize and debug C++20/23 on Windows x86_64 with Anv
 
 ## MCP workflow (prefer over shell)
 
-1. **Single file(s)**: `cc_build(files: ["main.cpp"], extra_args: ["-std=c++20"])`
-   (or `-std=c++23`). Injects `-Wall -Wextra -g`, fix-its and `-static`
-   automatically (skipped for sanitizers/DLLs) and returns `output`. For
-   multiple files use CMake (`cmake-ninja-debug` skill).
+1. **Single file(s) & NASM**: `cc_build(files: ["main.cpp"], extra_args: ["-std=c++20"])`
+   (or `-std=c++23`; `.asm`/`.nasm` files can be mixed directly with C++ sources).
+   Injects `-Wall -Wextra -g`, fix-its and `-static` automatically (skipped for
+   `sanitizers`/DLLs) and returns `output`. For multiple files use CMake
+   (`cmake-ninja-debug` skill).
 2. **Lint / format**: `cc_lint_format(tool: "clang-format" | "clang-tidy", mode: "check" | "fix", files: [...])`.
-   `clang-tidy` auto-finds `build/compile_commands.json` and uses Anvil default
-   checks when `.clang-tidy` is absent.
-3. **Test / run / debug**: `cc_test`, `run_program`, `debug_run` (LLDB
-   pretty-prints `libc++` containers).
+   `clang-tidy` auto-finds `build/compile_commands.json` (and `build-san/`) and
+   uses Anvil default checks when `.clang-tidy` is absent.
+3. **Test / run / debug**: `cc_test` (supports `sanitizers`, `env`),
+   `run_program` (`stdin`, `env`), `debug_run` (`stdin`, `env`,
+   `unresolved_breakpoints`; LLDB pretty-prints `libc++` containers).
 4. **CLI fallback**: `clang++ -std=c++20 -Wall -Wextra -Wpedantic -g main.cpp -o main.exe`.
 
 ## Standalone linking (`llvm-mingw` + `libc++`)
@@ -38,10 +40,11 @@ description: Build, lint, sanitize and debug C++20/23 on Windows x86_64 with Anv
   `zoned_time` and `locate_zone` do not exist in `libc++` on Windows. Use
   `std::chrono::system_clock` (UTC) + Win32 `GetDynamicTimeZoneInformation` or
   an external tz library.
-- **Sanitizers**: never combine `-static` with `-fsanitize=address`; ASan needs
-  `libclang_rt.asan_dynamic-x86_64.dll` (`cc_build` drops `-static`
-  automatically). Run with `run_program(anvil_env: true)` or `debug_run` (in
-  shell, prepend `$env:ANVIL_HOME\toolchains\llvm\bin` to `PATH`).
+- **Sanitizers**: pass `sanitizers: ["address", "undefined"]` to `cc_build` /
+  `cc_test` (routes CMake builds to `build-san/` and drops `-static`
+  automatically). Never combine `-static` with `-fsanitize=address`; ASan needs
+  `libclang_rt.asan_dynamic-x86_64.dll`. Run with `run_program(anvil_env: true)`
+  or `debug_run` (in shell, prepend `$env:ANVIL_HOME\toolchains\llvm\bin` to `PATH`).
 - **MSVC interop**: MSVC DLLs link via import `.lib`; MSVC static `.lib`
   (`/MD`/`/MT`/`/GL`) cannot link with Clang/`ld.lld` (see `c-modern` skill).
 - **clangd**: requires `compile_commands.json` (`cc_build` CMake generates

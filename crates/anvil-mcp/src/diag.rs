@@ -359,7 +359,7 @@ fn split_flag(msg: &str) -> (&str, Option<String>) {
 
 /// `<file>:<line>[:<col>]: <level>: <message>`
 fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
-    for level in ["fatal error", "error", "warning", "note"] {
+    for level in ["fatal error", "fatal", "error", "warning", "note"] {
         let marker = format!(": {level}: ");
         let Some((lhs, rhs)) = line.split_once(&marker) else {
             continue;
@@ -383,7 +383,12 @@ fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
             continue;
         }
         let (message, code) = split_flag(rhs);
-        let mut d = CompilerDiagnostic::new(if level == "fatal error" { "error" } else { level }, message);
+        let norm_level = if matches!(level, "fatal error" | "fatal") {
+            "error"
+        } else {
+            level
+        };
+        let mut d = CompilerDiagnostic::new(norm_level, message);
         d.file = Some(file.trim().to_string());
         d.line = Some(line_no);
         d.col = col_no;
@@ -393,9 +398,9 @@ fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
     None
 }
 
-/// `ld.lld: error: undefined symbol: foo`, `clang++: error: no such file or directory: 'x.cpp'`.
+/// `ld.lld: error: undefined symbol: foo`, `clang++: error: no such file or directory: 'x.cpp'`, `nasm: fatal: ...`.
 fn parse_tool_line(line: &str) -> Option<CompilerDiagnostic> {
-    for level in ["error", "warning"] {
+    for level in ["fatal", "error", "warning"] {
         let marker = format!(": {level}: ");
         let Some((tool, msg)) = line.trim().split_once(&marker) else {
             continue;
@@ -414,7 +419,8 @@ fn parse_tool_line(line: &str) -> Option<CompilerDiagnostic> {
         } else {
             "driver"
         };
-        let mut d = CompilerDiagnostic::new(level, msg.trim());
+        let norm_level = if level == "fatal" { "error" } else { level };
+        let mut d = CompilerDiagnostic::new(norm_level, msg.trim());
         d.code = Some(code.to_string());
         return Some(d);
     }
@@ -1107,6 +1113,8 @@ pub struct LldbOutcome {
     pub backtrace: Vec<Frame>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_breakpoints: Vec<String>,
 }
 
 /// `frame #0: 0x00007ff7 crash.exe`deref(p=0x0) at crash.cpp:2:28`
@@ -1145,18 +1153,44 @@ fn parse_frame(line: &str) -> Option<Frame> {
     Some(frame)
 }
 
+fn extract_lldb_bp_spec(cmd: &str) -> String {
+    let rest = cmd.strip_prefix("(lldb) breakpoint set ").unwrap_or(cmd).trim();
+    if let Some(after) = rest.strip_prefix("--name ") {
+        return after.trim().trim_matches('"').to_string();
+    }
+    if let Some(after_file) = rest.strip_prefix("--file ") {
+        if let Some((f, l)) = after_file.split_once(" --line ") {
+            return format!("{}:{}", f.trim().trim_matches('"'), l.trim());
+        }
+    }
+    rest.to_string()
+}
+
 /// Extract stop reason, exit status, backtrace and frame variables from an `lldb -b` transcript.
 pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     let mut out = LldbOutcome::default();
     let lines: Vec<&str> = transcript.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut frames: Vec<Frame> = Vec::new();
     let mut in_vars = false;
+    let mut last_bp_spec: Option<String> = None;
     for line in &lines {
         let t = line.trim();
         if t.starts_with("(lldb) ") {
+            if t.starts_with("(lldb) breakpoint set ") {
+                last_bp_spec = Some(extract_lldb_bp_spec(t));
+            } else {
+                last_bp_spec = None;
+            }
             in_vars = t == "(lldb) frame variable" || t.starts_with("(lldb) frame variable ");
             if in_vars {
                 out.variables.clear();
+            }
+            continue;
+        }
+        if t.contains("no locations (pending)") || t.contains("Unable to resolve breakpoint to any actual locations") {
+            let label = last_bp_spec.clone().unwrap_or_else(|| t.to_string());
+            if !out.unresolved_breakpoints.contains(&label) {
+                out.unresolved_breakpoints.push(label);
             }
             continue;
         }

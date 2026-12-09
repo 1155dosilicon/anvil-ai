@@ -168,7 +168,7 @@ fn full_usb_build_install_and_live_mcp_stdio_round_trip() {
         .collect();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "anvil");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 19);
 
     let skill_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let skill_json: Value = serde_json::from_str(skill_text).unwrap();

@@ -23,12 +23,18 @@ Visual Studio Build Tools) with shims in `ANVIL_HOME\bin` and an MCP server
   structured 1-based `diagnostics` (with `fixes`), crash/missing-DLL decoding
   and built executable paths (`output`/`executables`), omitting raw stdout/stderr
   unless needed (`verbose: true` restores raw output, `command` and full
-  transcripts). Check `tools/list` for exact parameters.
+  transcripts). All build/test/run/debug tools accept `env`; `cc_build`/`cc_test`
+  support first-class `sanitizers` (`address`, `undefined`) and direct NASM
+  (`win64`) assembly; `debug_run` accepts `stdin` and reports `unresolved_breakpoints`.
+  Check `tools/list` for exact parameters.
 - **LSP vs text search**: use fast local grep/`rg` for plain text lookups; use
-  `lsp_*` for types, `expand_macro`, semantic definitions/references, code
-  actions and `lsp_rename` (avoids cold-starting `rust-analyzer`/`clangd`
-  unnecessarily). If an LSP call returns `indexing` or `complete: false`, call
-  it again.
+  `lsp_*` for types, `expand_macro`, semantic definitions/implementations/type
+  definitions/references/call hierarchy (with source snippets), code actions and
+  `lsp_rename` (avoids cold-starting `rust-analyzer`/`clangd` unnecessarily).
+  Pass `symbol` (and optional `occurrence`) on `line` instead of counting `col`;
+  read-only `lsp_*` calls execute in parallel. If an LSP call returns `indexing`
+  or `complete: false`, call it again. `cc_build`/`cc_test` auto-refresh `clangd`
+  when `compile_commands.json` updates.
 - **Shared UCRT runtime & standalone binaries**:
   - Rust host/default target is `x86_64-pc-windows-gnullvm` (UCRT + `+crt-static`,
     matching Anvil's Clang/C++ CRT so `cc`/`cxx` crates share one heap/stdio).

@@ -6,15 +6,18 @@ description: Build, lint, sanitize and debug C11/C17/C23 on Windows x86_64 with 
 
 ## MCP workflow (prefer over shell)
 
-1. **Single file(s)**: `cc_build(files: ["main.c"], extra_args: ["-std=c17"])`
-   (or `-std=c23`). Adds `-Wall -Wextra -g` and fix-its automatically, writes
-   `<stem>.exe` alongside the source, and returns `output`. For multi-file
-   projects use CMake (`cmake-ninja-debug` skill).
+1. **Single file(s) & NASM**: `cc_build(files: ["main.c"], extra_args: ["-std=c17"])`
+   (or `-std=c23`, or `.asm`/`.nasm` assembled with `nasm -f win64 -g` and linked
+   with Clang — standalone or mixed with C/C++). Adds `-Wall -Wextra -g` and
+   fix-its automatically, writes `<stem>.exe` alongside the source, and returns
+   `output`. For multi-file projects use CMake (`cmake-ninja-debug` skill).
 2. **Lint / format**: `cc_lint_format(tool: "clang-format" | "clang-tidy", mode: "check" | "fix", files: [...])`.
-   `clang-tidy` auto-detects `build/compile_commands.json` and uses Anvil's
-   default checks when `.clang-tidy` is absent.
-3. **Run / debug**: `run_program` (reports crashes, ASan/UBSan summaries and
-   `missing_dlls`) and `debug_run` (LLDB backtrace, `variables`, `breakpoints`).
+   `clang-tidy` auto-detects `build/compile_commands.json` (and `build-san/`) and
+   uses Anvil's default checks when `.clang-tidy` is absent.
+3. **Run / debug**: `run_program` (supports `stdin`, `env`; reports crashes,
+   ASan/UBSan summaries and `missing_dlls`) and `debug_run` (supports `stdin`,
+   `env`, `breakpoints`; returns LLDB backtrace, `variables`, and
+   `unresolved_breakpoints`).
 4. **CLI fallback**: `clang -std=c17 -Wall -Wextra -Wpedantic -g main.c -o main.exe`.
 
 ## UCRT runtime & linking gotchas
@@ -36,7 +39,10 @@ description: Build, lint, sanitize and debug C11/C17/C23 on Windows x86_64 with 
 ## Sanitizers
 
 ```powershell
-# via cc_build extra_args or CLI:
+# via MCP (auto-routes CMake builds to build-san/ and disables -static):
+# cc_build(files: ["main.c"], sanitizers: ["address", "undefined"])
+# cc_test(workspace: ".", sanitizers: ["address", "undefined"])
+# or CLI:
 clang -std=c17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined main.c -o main.exe
 ```
 

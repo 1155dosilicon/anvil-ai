@@ -82,15 +82,24 @@ fn handshake_tools_list_skills_doctor_and_errors() {
 
     // Notification produced no response: 8 responses for 9 messages.
     assert_eq!(responses.len(), 8);
+    let by_id = |id: u64| {
+        responses
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing response for id {id}: {responses:?}"))
+    };
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "anvil");
     assert_eq!(responses[1]["id"], 2);
 
-    let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    let tools = by_id(3)["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 19);
     for name in [
         "lsp_diagnostics",
+        "lsp_implementation",
+        "lsp_type_definition",
+        "lsp_call_hierarchy",
         "cc_test",
         "run_program",
         "debug_run",
@@ -111,25 +120,25 @@ fn handshake_tools_list_skills_doctor_and_errors() {
     assert!(tools.iter().any(|t| t["name"] == "rust_cargo"));
     assert!(tools.iter().any(|t| t["name"] == "cc_build"));
 
-    let (skill_list, err) = parse_tool_payload(&responses[3]);
+    let (skill_list, err) = parse_tool_payload(by_id(4));
     assert!(!err);
     assert_eq!(skill_list["count"], 5);
 
-    let (skill_doc, err) = parse_tool_payload(&responses[4]);
+    let (skill_doc, err) = parse_tool_payload(by_id(5));
     assert!(!err);
     assert_eq!(skill_doc["name"], "rust-systems");
     assert!(skill_doc["content"].as_str().unwrap().len() > 200);
 
-    let (doctor, err) = parse_tool_payload(&responses[5]);
+    let (doctor, err) = parse_tool_payload(by_id(6));
     assert!(!err);
     // Compact by default: state status, tool problems only.
     assert_eq!(doctor["state"], "missing", "{doctor}");
     assert!(doctor["tools"]["problems"].is_array(), "{doctor}");
     assert!(doctor.get("hint").is_some());
 
-    assert_eq!(responses[6]["error"]["code"], -32601);
+    assert_eq!(by_id(7)["error"]["code"], -32601);
 
-    let (unknown_tool, err) = parse_tool_payload(&responses[7]);
+    let (unknown_tool, err) = parse_tool_payload(by_id(8));
     assert!(err);
     assert_eq!(unknown_tool["ok"], false);
 }
@@ -1072,4 +1081,239 @@ fn real_cc_build_test_run_and_debug_loop() {
             "applied rename omits edits when !verbose: {p}"
         );
     }
+}
+
+/// End-to-end test of ported AI ergonomics & NASM support against the real Anvil toolchain:
+/// NASM win64 builds (pure + C interop + -c), `env`/`stdin`/`unresolved_breakpoints` in run & debug,
+/// first-class `sanitizers` -> `build-san/`, `clangd` auto-refresh, `symbol` lookup, snippets, and
+/// `lsp_implementation` / `lsp_type_definition` / `lsp_call_hierarchy`.
+#[test]
+fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
+    let home = std::env::var_os("ANVIL_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("anvil")))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"D:\anvil-home"));
+    let layout = InstallLayout::new(&home);
+    let clangxx = layout.toolchain_dir("llvm").join("bin").join("clang++.exe");
+    let cmake = layout.toolchain_dir("build-tools").join("bin").join("cmake.exe");
+    let nasm = layout.toolchain_dir("build-tools").join("bin").join("nasm.exe");
+    if !clangxx.is_file() || !cmake.is_file() || !nasm.is_file() {
+        eprintln!("skipping real_nasm_sanitizers_env_debug_and_lsp_upgrades: Anvil toolchains not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("upgrades");
+    std::fs::create_dir_all(ws.join("inc")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    let w = |rel: &str, text: &str| std::fs::write(ws.join(rel), text).unwrap();
+
+    // 1. NASM win64 + C interop and pure NASM `main`.
+    w(
+        "src/add.asm",
+        "default rel\nglobal add_nums\nsection .text\nadd_nums:\n    lea eax, [ecx + edx]\n    ret\n",
+    );
+    w(
+        "src/use_asm.c",
+        "#include <stdio.h>\n#include <stdlib.h>\nextern int add_nums(int a, int b);\nint main(void) {\n    const char *tag = getenv(\"ANVIL_TAG\");\n    printf(\"%s=%d\\n\", tag ? tag : \"none\", add_nums(20, 22));\n    return 0;\n}\n",
+    );
+    w(
+        "src/pure_main.asm",
+        "default rel\nglobal main\nsection .text\nmain:\n    mov eax, 7\n    ret\n",
+    );
+    w(
+        "src/dbg_io.c",
+        "#include <stdio.h>\n#include <stdlib.h>\nint main(void) {\n    char buf[64] = {0};\n    if (fgets(buf, sizeof(buf), stdin)) printf(\"IN=%s\", buf);\n    const char *a = getenv(\"A_VAR\");\n    const char *b = getenv(\"B_VAR\");\n    printf(\"A=%s B=%s\\n\", a ? a : \"\", b ? b : \"\");\n    return 0;\n}\n",
+    );
+    // CMake project with custom include dir for clangd refresh + LSP implementation/type_def/call_hierarchy.
+    w(
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.20)\nproject(demo LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 17)\nadd_executable(demo src/main.cpp)\ntarget_include_directories(demo PRIVATE inc)\n",
+    );
+    w(
+        "inc/greeter.hpp",
+        "struct Greeter { virtual int greet() const = 0; virtual ~Greeter() = default; };\nstruct FormalGreeter : Greeter { int greet() const override { return 42; } };\n",
+    );
+    w(
+        "src/main.cpp",
+        "#include \"greeter.hpp\"\nint call_it(const Greeter &g) { return g.greet(); }\nint main() { FormalGreeter fg; return call_it(fg) - 42; }\n",
+    );
+
+    let registry = ToolRegistry::new(layout, ws.clone(), EnvMode::Sandbox(tmp.path().join("sandbox")));
+    let call = |id: u64, name: &str, args: Value| {
+        let r = run_session(
+            &registry,
+            &[json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})],
+        );
+        parse_tool_payload(&r[0])
+    };
+
+    // Mixed NASM + C build, then run_program with `env`.
+    let (p, err) = call(1, "cc_build", json!({ "files": ["src/use_asm.c", "src/add.asm"] }));
+    assert!(!err, "{p}");
+    let asm_exe = p["output"].as_str().unwrap().to_string();
+    let (p, err) = call(
+        2,
+        "run_program",
+        json!({ "program": asm_exe, "env": { "ANVIL_TAG": "sum" } }),
+    );
+    assert!(!err, "{p}");
+    assert_eq!(p["stdout"], "sum=42", "{p}");
+
+    // Pure NASM `main` build + run.
+    let (p, err) = call(3, "cc_build", json!({ "file": "src/pure_main.asm" }));
+    assert!(!err, "{p}");
+    let pure_exe = p["output"].as_str().unwrap().to_string();
+    let (p, err) = call(4, "run_program", json!({ "program": pure_exe }));
+    assert!(!err, "{p}");
+    assert_eq!(p["exit_code"], 7, "{p}");
+
+    // NASM compile-only (`-c`) produces `.obj`, and refuses mixing `-c` with C/C++ sources.
+    let (p, err) = call(5, "cc_build", json!({ "file": "src/add.asm", "extra_args": ["-c"] }));
+    assert!(!err, "{p}");
+    assert!(p["output"].as_str().unwrap().ends_with("add.obj"), "{p}");
+    let (p, err) = call(
+        50,
+        "cc_build",
+        json!({ "files": ["src/use_asm.c", "src/add.asm"], "extra_args": ["-c"] }),
+    );
+    assert!(err && p["error"].as_str().unwrap().contains("separate cc_build"), "{p}");
+
+    // Mixed NASM + C++ honors `static_link: false` (skips clang++.cfg static libc++).
+    w(
+        "src/use_asm_cpp.cpp",
+        "#include <iostream>\nextern \"C\" int add_nums(int a, int b);\nint main() { std::cout << add_nums(1, 2) << \"\\n\"; return 0; }\n",
+    );
+    let (p, err) = call(
+        51,
+        "cc_build",
+        json!({ "files": ["src/use_asm_cpp.cpp", "src/add.asm"], "static_link": false }),
+    );
+    assert!(!err, "{p}");
+    assert!(
+        p["warnings"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| w.as_str().unwrap_or("").contains("libc++.dll"))),
+        "expected libc++.dll dynamic warning on mixed C++ + NASM with static_link=false: {p}"
+    );
+
+    // `debug_run` with `stdin`, multiple `env` vars, and an unresolved breakpoint.
+    let (p, err) = call(6, "cc_build", json!({ "file": "src/dbg_io.c" }));
+    assert!(!err, "{p}");
+    let dbg_exe = p["output"].as_str().unwrap().to_string();
+    let (p, err) = call(
+        7,
+        "debug_run",
+        json!({
+            "program": dbg_exe,
+            "stdin": "hello_dbg\n",
+            "env": { "A_VAR": "one two", "B_VAR": "three" },
+            "breakpoints": ["nonexistent_symbol_xyz"],
+            "verbose": true
+        }),
+    );
+    assert!(!err, "{p}");
+    let tr = p["transcript"].as_str().unwrap();
+    assert!(tr.contains("IN=hello_dbg"), "{p}");
+    assert!(tr.contains("A=one two B=three"), "{p}");
+    assert!(
+        p["unresolved_breakpoints"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "nonexistent_symbol_xyz")),
+        "expected unresolved_breakpoints: {p}"
+    );
+    assert!(p["summary"].as_str().unwrap().contains("unresolved breakpoint"), "{p}");
+
+    // First-class `sanitizers` routes CMake build to `build-san/` automatically,
+    // and building `build-san` again without `sanitizers` clears cached `-fsanitize=` flags cleanly.
+    let (p, err) = call(8, "cc_build", json!({ "sanitizers": ["address", "undefined"] }));
+    assert!(!err, "{p}");
+    assert!(ws.join("build-san").join("compile_commands.json").is_file(), "{p}");
+    assert!(
+        p["warnings"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| w.as_str().unwrap_or("").contains("asan"))),
+        "expected ASan DLL warning: {p}"
+    );
+    let (p, err) = call(81, "cc_build", json!({ "build_dir": "build-san" }));
+    assert!(!err, "{p}");
+    assert!(
+        p.get("warnings").is_none()
+            || !p["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("asan")),
+        "clearing sanitizers in build-san must drop ASan DLL dependency: {p}"
+    );
+
+    // Cold clangd before standard `build/` exists -> then `cc_build` refreshes clangd.
+    let _ = call(9, "lsp_diagnostics", json!({ "file": "src/main.cpp" }));
+    let (p, err) = call(10, "cc_build", json!({}));
+    assert!(!err, "{p}");
+    let (after, err) = call(11, "lsp_diagnostics", json!({ "file": "src/main.cpp" }));
+    assert!(!err, "{after}");
+    assert_eq!(after["error_count"], 0, "clangd must see inc/greeter.hpp: {after}");
+
+    // `lsp_definition`, `lsp_type_definition`, `lsp_implementation`, `lsp_call_hierarchy` via `symbol` (no `col`) + snippets.
+    let (def, err) = call(
+        12,
+        "lsp_definition",
+        json!({ "file": "src/main.cpp", "line": 3, "symbol": "call_it" }),
+    );
+    assert!(!err, "{def}");
+    assert!(
+        def["locations"][0]["snippet"]
+            .as_str()
+            .unwrap_or("")
+            .contains("int call_it"),
+        "{def}"
+    );
+
+    let (tdef, err) = call(
+        13,
+        "lsp_type_definition",
+        json!({ "file": "src/main.cpp", "line": 3, "symbol": "fg" }),
+    );
+    assert!(!err, "{tdef}");
+    assert!(
+        tdef["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
+        "{tdef}"
+    );
+
+    let (imp, err) = call(
+        14,
+        "lsp_implementation",
+        json!({ "file": "src/main.cpp", "line": 2, "symbol": "greet" }),
+    );
+    assert!(!err, "{imp}");
+    assert!(
+        imp["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
+        "{imp}"
+    );
+
+    let (ch, err) = call(
+        15,
+        "lsp_call_hierarchy",
+        json!({ "file": "src/main.cpp", "line": 2, "symbol": "call_it", "direction": "incoming" }),
+    );
+    assert!(!err, "{ch}");
+    assert!(
+        ch["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["item"]["name"] == "main"),
+        "{ch}"
+    );
+
+    registry.shutdown();
 }

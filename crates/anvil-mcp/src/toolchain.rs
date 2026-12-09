@@ -1,12 +1,13 @@
 //! Structured toolchain runners for Cargo (Rust), Clang/CMake/Ninja/CTest (C/C++),
 //! plain program runs and LLDB batch debugging.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
@@ -180,6 +181,10 @@ pub struct ToolchainRunReport {
     /// always left out and nothing is flagged.)
     #[serde(skip_serializing_if = "is_false")]
     pub output_omitted: bool,
+    /// Internal signal for the MCP dispatcher: `compile_commands.json` was generated or
+    /// updated, so any cached `clangd` for this workspace should be invalidated.
+    #[serde(skip)]
+    pub refresh_clangd: bool,
 }
 
 /// Inputs to [`finish_report`].
@@ -204,6 +209,7 @@ struct RunParts {
     compile_commands: Option<PathBuf>,
     /// `run_program`: output is the result and crashes are decoded.
     program: bool,
+    refresh_clangd: bool,
 }
 
 impl RunParts {
@@ -228,6 +234,7 @@ impl RunParts {
             executables: Vec::new(),
             compile_commands: None,
             program: false,
+            refresh_clangd: false,
         }
     }
 
@@ -447,6 +454,13 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         stderr,
         truncated: t1 || t2,
         output_omitted: !ok && limit == 0 && has_raw,
+        refresh_clangd: p.refresh_clangd,
+    }
+}
+
+fn apply_extra_env(cmd: &mut Command, env: &BTreeMap<String, String>) {
+    for (k, v) in env {
+        cmd.env(k, v);
     }
 }
 
@@ -506,6 +520,7 @@ pub struct CargoRequest {
     pub package: Option<String>,
     pub test_filter: Option<String>,
     pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub timeout: Duration,
 }
 
@@ -595,6 +610,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         if offline {
             cmd.env("CARGO_NET_OFFLINE", "true");
         }
+        apply_extra_env(&mut cmd, &req.env);
         cmd
     };
     let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
@@ -613,8 +629,9 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         .run(&mut make_cmd(offline), req.timeout, &label, None)
         .map_err(|e| format!("failed to run cargo: {e}"))?;
     // DNS worked but the download failed (proxy, captive portal...): retry offline once.
-    let explicit_offline =
-        os_args.iter().any(|a| a == "--offline" || a == "--frozen") || std::env::var_os("CARGO_NET_OFFLINE").is_some();
+    let explicit_offline = os_args.iter().any(|a| a == "--offline" || a == "--frozen")
+        || std::env::var_os("CARGO_NET_OFFLINE").is_some()
+        || req.env.contains_key("CARGO_NET_OFFLINE");
     let mut used_offline = offline;
     if !out.success() && !offline && !explicit_offline && !ctx.cancelled() && is_network_failure(&out.stderr) {
         warnings.push(
@@ -702,12 +719,17 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
 
 pub struct CcBuildRequest {
     pub workspace: PathBuf,
-    /// Source files for a direct Clang build (empty = CMake project in `workspace`).
+    /// Source files for a direct Clang/NASM build (empty = CMake project in `workspace`).
     pub files: Vec<PathBuf>,
     pub output: Option<PathBuf>,
     pub build_dir: String,
+    /// True when the caller explicitly passed `build_dir` (so `sanitizers` won't reroute it).
+    pub build_dir_explicit: bool,
     pub build_type: String,
     pub target: Option<String>,
+    /// Sanitizers to enable (`address`, `undefined`; aliases `asan`, `ubsan`).
+    /// Auto-routes default `build` dir to `build-san` and disables `-static`.
+    pub sanitizers: Vec<String>,
     /// Link the C/C++ runtime statically (`-static`) for standalone Windows `.exe` binaries.
     /// `None` = automatic: on for single-file C++ and for fresh CMake build directories,
     /// off with sanitizers or shared libraries (see `cmake_static_args`).
@@ -715,10 +737,64 @@ pub struct CcBuildRequest {
     /// Force running `cmake -S ... -B ...` even when `build.ninja` + `CMakeCache.txt` already match.
     pub reconfigure: bool,
     pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub timeout: Duration,
 }
 
-/// Build a C/C++ project via CMake + Ninja (generating `compile_commands.json`) or compile source files with Clang.
+fn is_nasm_source(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("asm" | "nasm")
+    )
+}
+
+fn normalize_sanitizers(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            let norm = match trimmed.as_str() {
+                "" => continue,
+                "address" | "asan" => "address",
+                "undefined" | "ubsan" => "undefined",
+                "leak" | "lsan" | "thread" | "tsan" | "memory" | "msan" => {
+                    return Err(format!(
+                        "sanitizer `{trimmed}` is not supported by llvm-mingw on Windows x86_64 (use `address` and/or `undefined`)"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported sanitizer `{other}` (use `address` and/or `undefined`)"
+                    ));
+                }
+            };
+            let s = norm.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -> PathBuf {
+    let dir_name = if !req.build_dir_explicit && !sanitizers.is_empty() && req.build_dir == "build" {
+        "build-san"
+    } else {
+        req.build_dir.as_str()
+    };
+    let p = Path::new(dir_name);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        req.workspace.join(p)
+    }
+}
+
+/// Build a C/C++/NASM project via CMake + Ninja (generating `compile_commands.json`) or compile source files directly.
 pub fn run_cc_build(
     layout: &InstallLayout,
     req: &CcBuildRequest,
@@ -731,11 +807,12 @@ pub fn run_cc_build(
     let cmake_lists = req.workspace.join("CMakeLists.txt");
     if !cmake_lists.is_file() {
         return Err(format!(
-            "no CMakeLists.txt in {} (pass `files` to compile C/C++ source files directly)",
+            "no CMakeLists.txt in {} (pass `files` to compile C/C++/NASM source files directly)",
             req.workspace.display()
         ));
     }
 
+    let sanitizers = normalize_sanitizers(&req.sanitizers)?;
     let cmake = require_tool(layout, "cmake")?;
     let mut warnings = Vec::new();
     let mut toolchain = cmake.source;
@@ -743,15 +820,28 @@ pub fn run_cc_build(
         warnings.push(w);
     }
 
-    let build_path = req.workspace.join(&req.build_dir);
+    let build_path = effective_build_dir(req, &sanitizers);
     let env = ToolEnv::for_layout(layout);
 
     // Step 1: Configure with Ninja + compile_commands.json (skipped when already configured
     // with matching settings; Ninja itself re-runs CMake if CMakeLists.txt changed).
     let cached_linker_flags = read_cmake_cache_value(&build_path, "CMAKE_EXE_LINKER_FLAGS");
-    let cfg_elapsed = if can_skip_cmake_configure(&build_path, req, cached_linker_flags.as_deref()) {
+    let cached_shared_linker_flags = read_cmake_cache_value(&build_path, "CMAKE_SHARED_LINKER_FLAGS");
+    let cached_c_flags = read_cmake_cache_value(&build_path, "CMAKE_C_FLAGS");
+    let cached_cxx_flags = read_cmake_cache_value(&build_path, "CMAKE_CXX_FLAGS");
+    let had_cached_sanitizer = [
+        &cached_c_flags,
+        &cached_cxx_flags,
+        &cached_linker_flags,
+        &cached_shared_linker_flags,
+    ]
+    .iter()
+    .any(|v| v.as_deref().is_some_and(|s| s.contains("-fsanitize=")));
+    let mut did_configure = false;
+    let cfg_elapsed = if can_skip_cmake_configure(&build_path, req, &sanitizers, cached_linker_flags.as_deref()) {
         Duration::ZERO
     } else {
+        did_configure = true;
         let mut cfg_args = vec![
             "-S".into(),
             req.workspace.display().to_string(),
@@ -778,11 +868,12 @@ pub fn run_cc_build(
         }
         cfg_args.extend(cmake_static_args(
             req.static_link,
+            !sanitizers.is_empty(),
             &req.extra_args,
             cached_linker_flags.as_deref(),
             &mut warnings,
         ));
-        cfg_args.extend(cmake_flag_init_args(&req.extra_args));
+        cfg_args.extend(cmake_flag_init_args(&req.extra_args, &sanitizers, had_cached_sanitizer));
         cfg_args.extend(req.extra_args.iter().cloned());
 
         let mut cfg_cmd = Command::new(&cmake.path);
@@ -790,6 +881,7 @@ pub fn run_cc_build(
         if cmake.source == ToolchainSource::Anvil {
             env.apply(&mut cfg_cmd);
         }
+        apply_extra_env(&mut cfg_cmd, &req.env);
         let cfg_out = ctx
             .run(&mut cfg_cmd, req.timeout, "cmake configure", None)
             .map_err(|e| format!("failed to run cmake configure: {e}"))?;
@@ -819,6 +911,7 @@ pub fn run_cc_build(
         if cmake.source == ToolchainSource::Anvil {
             env.apply(&mut cmd);
         }
+        apply_extra_env(&mut cmd, &req.env);
         cmd
     };
     let mut build_out = ctx
@@ -870,6 +963,7 @@ pub fn run_cc_build(
     parts.warnings = warnings;
     parts.command = full_command(&cmake.path, &build_args);
     parts.diagnostics = diagnostics;
+    parts.refresh_clangd = did_configure && compile_commands.is_some();
     parts.compile_commands = compile_commands;
     parts.set_executables(built_exes);
     Ok(finish_report(ctx, parts))
@@ -885,11 +979,338 @@ fn is_cpp_source(path: &Path) -> bool {
     )
 }
 
+fn nasm_defines_entry(path: &Path, symbol: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let label = format!("{symbol}:");
+    text.lines().any(|l| {
+        let code = l.split(';').next().unwrap_or("").trim();
+        if code == label || code.starts_with(&format!("{label} ")) || code.starts_with(&format!("{label}\t")) {
+            return true;
+        }
+        let mut parts = code.split_whitespace();
+        if parts.next().is_some_and(|kw| kw.eq_ignore_ascii_case("global")) {
+            let rest = &code[6..];
+            return rest
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .any(|tok| tok == symbol);
+        }
+        false
+    })
+}
+
+fn compile_nasm_files(
+    layout: &InstallLayout,
+    req: &CcBuildRequest,
+    abs_files: &[PathBuf],
+    nasm_files: &[PathBuf],
+    cc_files: &[PathBuf],
+    sanitizers: &[String],
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    let nasm = require_tool(layout, "nasm")?;
+    let mut warnings: Vec<String> = path_fallback_warning(layout, "nasm", &nasm).into_iter().collect();
+    let extra_out = extra_args_output(&req.extra_args);
+    if req.output.is_some() && extra_out.is_some() {
+        return Err("cannot specify both `output` and `-o` in `extra_args`".into());
+    }
+    let compile_only = req.extra_args.iter().any(|a| matches!(a.as_str(), "-c" | "-S" | "-E"));
+    if compile_only && !cc_files.is_empty() {
+        return Err(
+            "compile-only flags (-c/-S/-E) cannot be combined with mixed NASM and C/C++ files; compile them in separate cc_build calls".into(),
+        );
+    }
+    let _obj_tmp = if compile_only {
+        None
+    } else {
+        Some(tempfile::tempdir().map_err(|e| format!("failed to create temp dir for objects: {e}"))?)
+    };
+
+    let started = Instant::now();
+    let mut obj_paths = Vec::with_capacity(nasm_files.len());
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut diagnostics = Vec::new();
+    let mut last_cmd = Vec::new();
+    let mut last_cap: Option<Captured> = None;
+
+    for (idx, asm) in nasm_files.iter().enumerate() {
+        let obj = if let Some(tmp) = &_obj_tmp {
+            let stem = asm.file_stem().and_then(|s| s.to_str()).unwrap_or("asm");
+            tmp.path().join(format!("{stem}_{idx}.obj"))
+        } else if nasm_files.len() == 1 && cc_files.is_empty() {
+            if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
+                if p.is_absolute() {
+                    p
+                } else {
+                    req.workspace.join(p)
+                }
+            } else {
+                asm.with_extension("obj")
+            }
+        } else {
+            asm.with_extension("obj")
+        };
+
+        let mut nasm_args = vec!["-f".into(), "win64".into()];
+        if wants_default_debug_info(&req.extra_args) {
+            nasm_args.push("-g".into());
+        }
+        // Forward preprocessor/include flags (`-I`, `-D`) to NASM so `%include` and macros work.
+        let mut extra_it = req.extra_args.iter();
+        while let Some(arg) = extra_it.next() {
+            if matches!(arg.as_str(), "-I" | "-i" | "-D" | "-d") {
+                nasm_args.push(arg.clone());
+                if let Some(val) = extra_it.next() {
+                    nasm_args.push(val.clone());
+                }
+            } else if arg.starts_with("-I") || arg.starts_with("-D") {
+                nasm_args.push(arg.clone());
+            }
+        }
+        nasm_args.extend([asm.display().to_string(), "-o".into(), obj.display().to_string()]);
+        last_cmd = full_command(&nasm.path, &nasm_args);
+        let mut cmd = Command::new(&nasm.path);
+        cmd.args(&nasm_args).current_dir(&req.workspace);
+        if nasm.source == ToolchainSource::Anvil {
+            ToolEnv::for_layout(layout).apply(&mut cmd);
+        }
+        apply_extra_env(&mut cmd, &req.env);
+        let cap = ctx
+            .run(&mut cmd, req.timeout, "nasm", None)
+            .map_err(|e| format!("failed to run nasm: {e}"))?;
+        let out = clean_text(&cap.stdout);
+        let err = clean_text(&cap.stderr);
+        combined_stdout.push_str(&out);
+        combined_stderr.push_str(&err);
+        diagnostics.extend(parse_clang_diagnostics(&err));
+        if !cap.success() {
+            absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+            let mut parts =
+                RunParts::new("nasm assemble", "nasm", nasm.source, &req.workspace).captured(&cap, req.timeout);
+            parts.duration = started.elapsed();
+            parts.stdout = combined_stdout;
+            parts.stderr = combined_stderr;
+            parts.warnings = warnings;
+            parts.command = last_cmd;
+            parts.diagnostics = diagnostics;
+            return Ok(finish_report(ctx, parts));
+        }
+        last_cap = Some(cap);
+        obj_paths.push(obj);
+    }
+
+    if compile_only && cc_files.is_empty() {
+        let mut cap = last_cap.expect("nasm_files is non-empty");
+        cap.elapsed = started.elapsed();
+        absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+        let mut parts = RunParts::new("nasm assemble", "nasm", nasm.source, &req.workspace).captured(&cap, req.timeout);
+        parts.stdout = combined_stdout;
+        parts.stderr = combined_stderr;
+        parts.warnings = warnings;
+        parts.command = last_cmd;
+        parts.diagnostics = diagnostics;
+        parts.set_executables(obj_paths);
+        return Ok(finish_report(ctx, parts));
+    }
+
+    let first = &abs_files[0];
+    let source_dir = first
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&req.workspace);
+    let out_path = if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
+        if p.is_absolute() {
+            p
+        } else {
+            req.workspace.join(p)
+        }
+    } else {
+        let stem = first
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "a".into());
+        source_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
+    };
+
+    let is_cpp = cc_files.iter().any(|f| is_cpp_source(f));
+    let tool_name = if is_cpp { "clang++" } else { "clang" };
+    let compiler = require_tool(layout, tool_name)?;
+    if let Some(w) = path_fallback_warning(layout, tool_name, &compiler) {
+        warnings.push(w);
+    }
+
+    let standalone_entry = if cc_files.is_empty() && !nasm_files.iter().any(|f| nasm_defines_entry(f, "main")) {
+        if nasm_files.iter().any(|f| nasm_defines_entry(f, "_start")) {
+            Some("_start")
+        } else if nasm_files.iter().any(|f| nasm_defines_entry(f, "mainCRTStartup")) {
+            Some("mainCRTStartup")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut args = Vec::new();
+    if !cc_files.is_empty() {
+        for default_flag in DEFAULT_CC_FLAGS {
+            if !req.extra_args.iter().any(|a| a == default_flag) {
+                args.push((*default_flag).to_string());
+            }
+        }
+    }
+    if wants_default_debug_info(&req.extra_args) {
+        args.push("-g".into());
+    }
+    if !sanitizers.is_empty() {
+        args.push(format!("-fsanitize={}", sanitizers.join(",")));
+        args.push("-fno-omit-frame-pointer".into());
+    }
+    if let Some(entry) = standalone_entry {
+        if !req.extra_args.iter().any(|a| a == "-nostdlib") {
+            args.push("-nostdlib".into());
+        }
+        if !req
+            .extra_args
+            .iter()
+            .any(|a| a.starts_with("-Wl,-e,") || a.starts_with("-Wl,--entry"))
+        {
+            args.push(format!("-Wl,-e,{entry}"));
+        }
+    } else {
+        match resolve_single_file_static_link(is_cpp, req.static_link, !sanitizers.is_empty(), &req.extra_args) {
+            StaticLinkDecision::Add => args.push("-static".into()),
+            StaticLinkDecision::SkipWithWarning(w) => warnings.push(w),
+            StaticLinkDecision::Skip => {}
+        }
+        // Anvil's `clang++.cfg` links libc++/libunwind statically; `static_link: false`
+        // asks for the DLLs, so skip it (keeping llvm-mingw's own configuration).
+        let anvil_cxx_cfg = anvil_env::toolchain_config::clangxx_cfg_path(layout);
+        if is_cpp
+            && req.static_link == Some(false)
+            && compiler.source == ToolchainSource::Anvil
+            && anvil_cxx_cfg.is_file()
+            && !req.extra_args.iter().any(|a| a.contains("-config"))
+        {
+            args.extend(
+                anvil_env::toolchain_config::DYNAMIC_CXX_RUNTIME_ARGS
+                    .iter()
+                    .map(|a| a.to_string()),
+            );
+        }
+    }
+    for f in cc_files {
+        args.push(f.display().to_string());
+    }
+    for obj in &obj_paths {
+        args.push(obj.display().to_string());
+    }
+    if cc_files.is_empty() {
+        // Do not forward NASM-only preprocessor flags when there are no C/C++ sources.
+        let mut extra_it = req.extra_args.iter();
+        while let Some(arg) = extra_it.next() {
+            if matches!(arg.as_str(), "-I" | "-i" | "-D" | "-d") {
+                let _ = extra_it.next();
+            } else if arg.starts_with("-I") || arg.starts_with("-D") {
+                continue;
+            } else {
+                args.push(arg.clone());
+            }
+        }
+    } else {
+        args.extend(req.extra_args.iter().cloned());
+    }
+    if standalone_entry.is_some() && !req.extra_args.iter().any(|a| a.eq_ignore_ascii_case("-lkernel32")) {
+        args.push("-lkernel32".into());
+    }
+    if req.output.is_some() || extra_out.is_none() {
+        args.push("-o".into());
+        args.push(out_path.display().to_string());
+    }
+
+    let make_link_cmd = || {
+        let mut cmd = Command::new(&compiler.path);
+        cmd.args(&args).current_dir(&req.workspace);
+        if compiler.source == ToolchainSource::Anvil {
+            ToolEnv::for_layout(layout).apply(&mut cmd);
+        }
+        apply_extra_env(&mut cmd, &req.env);
+        cmd
+    };
+
+    let stage = format!("nasm+{tool_name}");
+    let mut out = ctx
+        .run(&mut make_link_cmd(), req.timeout, &stage, None)
+        .map_err(|e| format!("failed to run {tool_name}: {e}"))?;
+    let lock_notes = if !out.success() {
+        retry_or_diagnose_output_lock(
+            &mut out,
+            &[&req.workspace, source_dir],
+            Some(&out_path),
+            out_path.parent().unwrap_or(&req.workspace),
+            &mut warnings,
+            ctx,
+            || {
+                ctx.run(&mut make_link_cmd(), req.timeout, &format!("{stage} (retry)"), None)
+                    .map_err(|e| format!("failed to run {tool_name}: {e}"))
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+    out.elapsed = started.elapsed();
+    let link_out = clean_text(&out.stdout);
+    let link_err = clean_text(&out.stderr);
+    combined_stdout.push_str(&link_out);
+    combined_stderr.push_str(&link_err);
+    let combined_link = format!("{link_out}\n{link_err}");
+    diagnostics.extend(parse_clang_diagnostics(&combined_link));
+    absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+
+    let ok = out.success();
+    let output = (ok && out_path.is_file()).then_some(out_path);
+    let is_exe = output.as_ref().is_some_and(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(std::env::consts::EXE_EXTENSION))
+    });
+    if is_exe {
+        warnings.extend(standalone_warning(layout, output.as_slice()));
+        warnings.extend(crt_mix_warnings(output.as_slice()));
+    } else if !ok {
+        attach_link_notes(
+            layout,
+            &mut diagnostics,
+            &mut warnings,
+            &lock_notes,
+            &req.extra_args,
+            &combined_link,
+            &[&req.workspace, source_dir],
+        );
+    }
+
+    let toolchain = if nasm.source == ToolchainSource::Path || compiler.source == ToolchainSource::Path {
+        ToolchainSource::Path
+    } else {
+        ToolchainSource::Anvil
+    };
+    let mut parts = RunParts::new("nasm build", stage, toolchain, &req.workspace).captured(&out, req.timeout);
+    parts.stdout = combined_stdout;
+    parts.stderr = combined_stderr;
+    parts.warnings = warnings;
+    parts.command = full_command(&compiler.path, &args);
+    parts.diagnostics = diagnostics;
+    parts.output = output;
+    Ok(finish_report(ctx, parts))
+}
+
 fn compile_cc_files(
     layout: &InstallLayout,
     req: &CcBuildRequest,
     ctx: &CallContext,
 ) -> Result<ToolchainRunReport, String> {
+    let sanitizers = normalize_sanitizers(&req.sanitizers)?;
     let abs_files: Vec<PathBuf> = req
         .files
         .iter()
@@ -901,6 +1322,17 @@ fn compile_cc_files(
             }
         })
         .collect();
+    for f in &abs_files {
+        if !f.is_file() {
+            return Err(format!("source file does not exist: {}", f.display()));
+        }
+    }
+    let (nasm_files, cc_files): (Vec<PathBuf>, Vec<PathBuf>) =
+        abs_files.iter().cloned().partition(|f| is_nasm_source(f));
+    if !nasm_files.is_empty() {
+        return compile_nasm_files(layout, req, &abs_files, &nasm_files, &cc_files, &sanitizers, ctx);
+    }
+
     let first = &abs_files[0];
     let is_cpp = abs_files.iter().any(|f| is_cpp_source(f));
     let tool_name = if is_cpp { "clang++" } else { "clang" };
@@ -941,7 +1373,11 @@ fn compile_cc_files(
     if wants_default_debug_info(&req.extra_args) {
         args.push("-g".into());
     }
-    match resolve_single_file_static_link(is_cpp, req.static_link, &req.extra_args) {
+    if !sanitizers.is_empty() {
+        args.push(format!("-fsanitize={}", sanitizers.join(",")));
+        args.push("-fno-omit-frame-pointer".into());
+    }
+    match resolve_single_file_static_link(is_cpp, req.static_link, !sanitizers.is_empty(), &req.extra_args) {
         StaticLinkDecision::Add => args.push("-static".into()),
         StaticLinkDecision::SkipWithWarning(w) => warnings.push(w),
         StaticLinkDecision::Skip => {}
@@ -976,6 +1412,7 @@ fn compile_cc_files(
         if compiler.source == ToolchainSource::Anvil {
             ToolEnv::for_layout(layout).apply(&mut cmd);
         }
+        apply_extra_env(&mut cmd, &req.env);
         cmd
     };
 
@@ -1103,9 +1540,14 @@ fn has_static_flag(flags: Option<&str>) -> bool {
 }
 
 /// Skip `cmake -S ... -B ...` when the Ninja build directory already exists and matches
-/// the requested source dir, build type and `static_link` mode (Ninja itself triggers a
+/// the requested source dir, build type, `sanitizers`, and `static_link` mode (Ninja itself triggers a
 /// reconfigure when `CMakeLists.txt` changes).
-fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest, cached_linker_flags: Option<&str>) -> bool {
+fn can_skip_cmake_configure(
+    build_path: &Path,
+    req: &CcBuildRequest,
+    sanitizers: &[String],
+    cached_linker_flags: Option<&str>,
+) -> bool {
     if req.reconfigure || !req.extra_args.is_empty() {
         return false;
     }
@@ -1129,6 +1571,20 @@ fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest, cached_link
     if !ws_match {
         return false;
     }
+    let cached_c = read_cmake_cache_value(build_path, "CMAKE_C_FLAGS").unwrap_or_default();
+    let cached_cxx = read_cmake_cache_value(build_path, "CMAKE_CXX_FLAGS").unwrap_or_default();
+    if !sanitizers.is_empty() {
+        let needle = format!("-fsanitize={}", sanitizers.join(","));
+        let has_exact = |s: &str| s.split_whitespace().any(|tok| tok == needle);
+        if !has_exact(&cached_c) && !has_exact(&cached_cxx) {
+            return false;
+        }
+    } else if cached_c.contains("-fsanitize=")
+        || cached_cxx.contains("-fsanitize=")
+        || cached_linker_flags.is_some_and(|f| f.contains("-fsanitize="))
+    {
+        return false;
+    }
     match req.static_link {
         Some(true) if !has_static_flag(cached_linker_flags) => return false,
         Some(false) if has_static_flag(cached_linker_flags) => return false,
@@ -1146,13 +1602,44 @@ fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest, cached_link
 
 /// `-DCMAKE_<LANG>_FLAGS_INIT=-Wall -Wextra -fdiagnostics-parseable-fixits`: like
 /// `CMAKE_EXE_LINKER_FLAGS_INIT`, only seeds a *fresh* build directory, so the build,
-/// `compile_commands.json` and clangd all report the usual warnings. Skipped when the
+/// `compile_commands.json` and clangd all report the usual warnings. When `sanitizers`
+/// is non-empty, passes `-fsanitize=... -fno-omit-frame-pointer` explicitly on both
+/// compiler and linker flags; when switching off sanitizers in a cached sanitizer build
+/// dir (`had_cached_sanitizer`), actively clears those cached flags. Skipped when the
 /// caller sets any C/C++ flags variable itself.
-fn cmake_flag_init_args(extra_args: &[String]) -> Vec<String> {
+fn cmake_flag_init_args(extra_args: &[String], sanitizers: &[String], had_cached_sanitizer: bool) -> Vec<String> {
     let user_flags = extra_args.iter().filter_map(|a| cmake_define(a)).any(|(name, _)| {
         let n = name.to_ascii_uppercase();
         n.starts_with("CMAKE_C_FLAGS") || n.starts_with("CMAKE_CXX_FLAGS")
     });
+    if !sanitizers.is_empty() {
+        let san = format!("-fsanitize={}", sanitizers.join(","));
+        let mut out = Vec::new();
+        if !user_flags {
+            let flags = format!("{} {san} -fno-omit-frame-pointer", DEFAULT_CC_FLAGS.join(" "));
+            out.push(format!("-DCMAKE_C_FLAGS={flags}"));
+            out.push(format!("-DCMAKE_CXX_FLAGS={flags}"));
+        }
+        if !extra_args.iter().any(|a| a.contains("CMAKE_EXE_LINKER_FLAGS")) {
+            out.push(format!("-DCMAKE_EXE_LINKER_FLAGS={san}"));
+        }
+        if !extra_args.iter().any(|a| a.contains("CMAKE_SHARED_LINKER_FLAGS")) {
+            out.push(format!("-DCMAKE_SHARED_LINKER_FLAGS={san}"));
+        }
+        return out;
+    }
+    if had_cached_sanitizer {
+        let mut out = Vec::new();
+        if !user_flags {
+            let flags = DEFAULT_CC_FLAGS.join(" ");
+            out.push(format!("-DCMAKE_C_FLAGS={flags}"));
+            out.push(format!("-DCMAKE_CXX_FLAGS={flags}"));
+        }
+        if !extra_args.iter().any(|a| a.contains("CMAKE_SHARED_LINKER_FLAGS")) {
+            out.push("-DCMAKE_SHARED_LINKER_FLAGS=".into());
+        }
+        return out;
+    }
     if user_flags {
         return Vec::new();
     }
@@ -1168,12 +1655,14 @@ fn cmake_flag_init_args(extra_args: &[String]) -> Vec<String> {
 ///
 /// * user-provided `CMAKE_EXE_LINKER_FLAGS` always wins (nothing added);
 /// * `None` (default): `-DCMAKE_EXE_LINKER_FLAGS_INIT=-static`, which only seeds a
-///   fresh build directory and never overrides flags cached by an earlier configure;
+///   fresh build directory and never overrides flags cached by an earlier configure
+///   (unless replacing a cached `-fsanitize=` left by an earlier sanitizer run);
 /// * `Some(true)`: forces `-DCMAKE_EXE_LINKER_FLAGS=-static`;
 /// * sanitizers / shared libs / `Some(false)`: no `-static`, and a cached `-static`
-///   left by Anvil is reset.
+///   or `-fsanitize=` left by Anvil is reset.
 fn cmake_static_args(
     explicit: Option<bool>,
+    has_sanitizers: bool,
     extra_args: &[String],
     cached_linker_flags: Option<&str>,
     warnings: &mut Vec<String>,
@@ -1181,7 +1670,9 @@ fn cmake_static_args(
     if extra_args.iter().any(|a| a.contains("CMAKE_EXE_LINKER_FLAGS")) {
         return Vec::new();
     }
-    let reset = if cached_linker_flags.map(str::trim) == Some("-static") {
+    let cached_trimmed = cached_linker_flags.map(str::trim);
+    let cached_is_anvil_sanitizer = cached_trimmed.is_some_and(|f| f.starts_with("-fsanitize="));
+    let reset = if (cached_trimmed == Some("-static") || cached_is_anvil_sanitizer) && !has_sanitizers {
         vec!["-DCMAKE_EXE_LINKER_FLAGS=".to_string()]
     } else {
         Vec::new()
@@ -1189,13 +1680,13 @@ fn cmake_static_args(
     if explicit == Some(false) {
         return reset;
     }
-    if cmake_static_incompatible(extra_args) {
+    if has_sanitizers || cmake_static_incompatible(extra_args) {
         if explicit == Some(true) {
             warnings.push(STATIC_SKIPPED_SANITIZERS.into());
         }
         return reset;
     }
-    if explicit == Some(true) {
+    if explicit == Some(true) || cached_is_anvil_sanitizer {
         vec!["-DCMAKE_EXE_LINKER_FLAGS=-static".into()]
     } else {
         vec!["-DCMAKE_EXE_LINKER_FLAGS_INIT=-static".into()]
@@ -1213,7 +1704,12 @@ fn has_sanitizer_flag(extra_args: &[String]) -> bool {
     extra_args.iter().any(|a| a.contains("-fsanitize="))
 }
 
-fn resolve_single_file_static_link(is_cpp: bool, explicit: Option<bool>, extra_args: &[String]) -> StaticLinkDecision {
+fn resolve_single_file_static_link(
+    is_cpp: bool,
+    explicit: Option<bool>,
+    has_sanitizers: bool,
+    extra_args: &[String],
+) -> StaticLinkDecision {
     if explicit == Some(false) {
         return StaticLinkDecision::Skip;
     }
@@ -1231,7 +1727,7 @@ fn resolve_single_file_static_link(is_cpp: bool, explicit: Option<bool>, extra_a
     if already_or_incompatible {
         return StaticLinkDecision::Skip;
     }
-    if has_sanitizer_flag(extra_args) {
+    if has_sanitizers || has_sanitizer_flag(extra_args) {
         if explicit == Some(true) {
             return StaticLinkDecision::SkipWithWarning(STATIC_SKIPPED_SANITIZERS.into());
         }
@@ -1258,6 +1754,7 @@ pub fn run_cc_test(
     req: &CcTestRequest,
     ctx: &CallContext,
 ) -> Result<ToolchainRunReport, String> {
+    let sanitizers = normalize_sanitizers(&req.build.sanitizers)?;
     let mut build_report = None;
     if req.build_first {
         let mut report = run_cc_build(layout, &req.build, ctx)?;
@@ -1271,7 +1768,7 @@ pub fn run_cc_test(
         return Err("cancelled".into());
     }
     let ctest = require_tool(layout, "ctest")?;
-    let build_path = req.build.workspace.join(&req.build.build_dir);
+    let build_path = effective_build_dir(&req.build, &sanitizers);
     if !build_path.join("CTestTestfile.cmake").is_file() {
         return Err(format!(
             "no CTestTestfile.cmake in {} (add `enable_testing()` and `add_test(...)` to CMakeLists.txt)",
@@ -1294,6 +1791,7 @@ pub fn run_cc_test(
     if ctest.source == ToolchainSource::Anvil {
         ToolEnv::for_layout(layout).apply(&mut cmd);
     }
+    apply_extra_env(&mut cmd, &req.build.env);
     let out = ctx
         .run(&mut cmd, req.build.timeout, "ctest", None)
         .map_err(|e| format!("failed to run ctest: {e}"))?;
@@ -1309,6 +1807,7 @@ pub fn run_cc_test(
         parts.warnings.extend(b.warnings);
         parts.duration += Duration::from_millis(b.duration_ms);
         parts.compile_commands = b.compile_commands;
+        parts.refresh_clangd = b.refresh_clangd;
     }
     Ok(finish_report(ctx, parts))
 }
@@ -1322,6 +1821,7 @@ pub struct ProgramRequest {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub stdin: Option<String>,
+    pub env: BTreeMap<String, String>,
     pub timeout: Duration,
     /// Run with the Anvil toolchain environment (toolchain DLLs on `PATH`).
     /// Off by default so missing-DLL problems show up exactly as on another PC.
@@ -1364,6 +1864,7 @@ pub fn run_program(
     } else if let Some(path) = child_path(layout, false) {
         cmd.env("PATH", path);
     }
+    apply_extra_env(&mut cmd, &req.env);
     let name = program
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1724,6 +2225,8 @@ pub struct DebugRequest {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub stdin: Option<String>,
+    pub env: BTreeMap<String, String>,
     /// `file:line` or a function name.
     pub breakpoints: Vec<String>,
     /// Extra LLDB commands run where the program stopped (`p x`, `frame select 1`, ...).
@@ -1786,14 +2289,37 @@ fn breakpoint_command(spec: &str) -> String {
     format!("breakpoint set --name \"{}\"", escape_lldb_arg(spec))
 }
 
-/// LLDB batch arguments: breakpoints, `run`, then backtrace + locals wherever the
+/// Strip line breaks and NULs for raw LLDB settings arguments (`target.input-path`).
+fn sanitize_lldb_raw(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect()
+}
+
+/// LLDB batch arguments: optional stdin/env, breakpoints, `run`, then backtrace + locals wherever the
 /// program stopped (breakpoint via `-o`, crash via `-k`).
-fn lldb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
-    let mut args = vec!["-b".to_string()];
+fn lldb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>) -> Vec<String> {
+    let mut args = vec!["-b".to_string(), "--no-lldbinit".to_string()];
     let mut one = |flag: &str, cmd: String| {
         args.push(flag.to_string());
         args.push(cmd);
     };
+    if let Some(path) = stdin_file {
+        one(
+            "-o",
+            format!(
+                "settings set target.input-path {}",
+                sanitize_lldb_raw(&path.display().to_string())
+            ),
+        );
+    }
+    for (k, v) in &req.env {
+        one(
+            "-o",
+            format!(
+                "settings append target.env-vars \"{}\"",
+                escape_lldb_arg(&format!("{k}={v}"))
+            ),
+        );
+    }
     for bp in &req.breakpoints {
         one("-o", breakpoint_command(bp));
     }
@@ -1830,6 +2356,17 @@ fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Dur
     if !o.launched {
         return "lldb could not launch the program; see transcript".into();
     }
+    let bp_warn = if o.unresolved_breakpoints.is_empty() {
+        String::new()
+    } else {
+        let joined = o
+            .unresolved_breakpoints
+            .iter()
+            .map(|s| s.trim_end_matches('.'))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" (warning: unresolved breakpoint(s): {joined})")
+    };
     let top = o.backtrace.iter().find(|f| f.file.is_some()).or(o.backtrace.first());
     let at = top
         .map(|f| match (&f.file, f.line) {
@@ -1838,10 +2375,10 @@ fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Dur
         })
         .unwrap_or_default();
     match (&o.stop_reason, o.exit_status) {
-        (Some(r), _) if r.starts_with("breakpoint") => format!("stopped at {r}{at}"),
-        (Some(r), _) => format!("crashed: {r}{at}"),
-        (None, Some(code)) => format!("program exited with status {code} (no crash)"),
-        (None, None) => "program finished; see transcript".into(),
+        (Some(r), _) if r.starts_with("breakpoint") => format!("stopped at {r}{at}{bp_warn}"),
+        (Some(r), _) => format!("crashed: {r}{at}{bp_warn}"),
+        (None, Some(code)) => format!("program exited with status {code} (no crash){bp_warn}"),
+        (None, None) => format!("program finished; see transcript{bp_warn}"),
     }
 }
 
@@ -1851,7 +2388,18 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
     let program = resolve_program(&req.program, &req.cwd)?;
     let lldb = require_tool(layout, "lldb")?;
     let warnings: Vec<String> = path_fallback_warning(layout, "lldb", &lldb).into_iter().collect();
-    let args = lldb_args(req, &program);
+    // Use a TempDir + closed file so Windows never hits a sharing violation when LLDB opens stdin.
+    let _stdin_dir = match &req.stdin {
+        Some(text) => {
+            let dir = tempfile::tempdir().map_err(|e| format!("failed to create stdin temp dir for lldb: {e}"))?;
+            let path = dir.path().join("stdin.txt");
+            std::fs::write(&path, text.as_bytes()).map_err(|e| format!("failed to write stdin temp file: {e}"))?;
+            Some((dir, path))
+        }
+        None => None,
+    };
+    let stdin_path = _stdin_dir.as_ref().map(|(_, p)| p.as_path());
+    let args = lldb_args(req, &program, stdin_path);
     let mut cmd = Command::new(&lldb.path);
     cmd.args(&args).current_dir(&req.cwd);
     if lldb.source == ToolchainSource::Anvil {
@@ -2014,7 +2562,15 @@ fn find_build_dir(file: &Path) -> Option<PathBuf> {
         if dir.join("compile_commands.json").is_file() {
             return None;
         }
-        for rel in ["build", "out/build", "cmake-build-debug"] {
+        for rel in [
+            "build",
+            "build-san",
+            "out/build",
+            "build-debug",
+            "build-release",
+            "cmake-build-debug",
+            "cmake-build-release",
+        ] {
             let build = dir.join(rel);
             if build.join("compile_commands.json").is_file() {
                 return Some(build);
@@ -2057,7 +2613,7 @@ mod tests {
         let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         let run = |explicit, args: &[&str], cached: Option<&str>| {
             let mut w = Vec::new();
-            let out = cmake_static_args(explicit, &s(args), cached, &mut w);
+            let out = cmake_static_args(explicit, false, &s(args), cached, &mut w);
             (out, w)
         };
         // Default: only seeds a fresh build dir.
@@ -2096,15 +2652,35 @@ mod tests {
     #[test]
     fn cmake_seeds_warning_flags_unless_user_sets_flags() {
         let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
-        let seeded = cmake_flag_init_args(&[]);
+        let seeded = cmake_flag_init_args(&[], &[], false);
         assert_eq!(seeded.len(), 2);
         assert!(
             seeded[1].starts_with("-DCMAKE_CXX_FLAGS_INIT=-Wall -Wextra"),
             "{seeded:?}"
         );
-        assert!(cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS=-O2"])).is_empty());
-        assert!(cmake_flag_init_args(&s(&["-DCMAKE_C_FLAGS_DEBUG:STRING=-g3"])).is_empty());
-        assert_eq!(cmake_flag_init_args(&s(&["-DBUILD_TESTING=ON"])).len(), 2);
+        assert!(cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS=-O2"]), &[], false).is_empty());
+        assert!(cmake_flag_init_args(&s(&["-DCMAKE_C_FLAGS_DEBUG:STRING=-g3"]), &[], false).is_empty());
+        assert_eq!(cmake_flag_init_args(&s(&["-DBUILD_TESTING=ON"]), &[], false).len(), 2);
+        let san_flags = cmake_flag_init_args(&[], &s(&["address", "undefined"]), false);
+        assert!(san_flags.iter().any(|a| a.contains("-fsanitize=address,undefined")));
+        assert!(san_flags
+            .iter()
+            .any(|a| a == "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"));
+        // Clearing cached sanitizers resets C/CXX/SHARED flags explicitly (not just `_INIT`).
+        let cleared = cmake_flag_init_args(&[], &[], true);
+        assert!(cleared.iter().any(|a| a.starts_with("-DCMAKE_C_FLAGS=-Wall")));
+        assert!(cleared.iter().any(|a| a.starts_with("-DCMAKE_CXX_FLAGS=-Wall")));
+        assert!(cleared.iter().any(|a| a == "-DCMAKE_SHARED_LINKER_FLAGS="));
+        // And `cmake_static_args` replaces a cached `-fsanitize=` linker flag when switching off sanitizers.
+        let mut w = Vec::new();
+        assert_eq!(
+            cmake_static_args(None, false, &[], Some("-fsanitize=address"), &mut w),
+            s(&["-DCMAKE_EXE_LINKER_FLAGS=-static"])
+        );
+        assert_eq!(
+            cmake_static_args(Some(false), false, &[], Some("-fsanitize=address"), &mut w),
+            s(&["-DCMAKE_EXE_LINKER_FLAGS="])
+        );
     }
 
     #[test]
@@ -2112,42 +2688,50 @@ mod tests {
         let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         // C++ defaults to -static so standalone Windows .exe runs without libc++.dll/libunwind.dll.
         assert_eq!(
-            resolve_single_file_static_link(true, None, &[]),
+            resolve_single_file_static_link(true, None, false, &[]),
             StaticLinkDecision::Add
         );
         // C defaults to UCRT only (no -static needed unless explicitly requested).
         assert_eq!(
-            resolve_single_file_static_link(false, None, &[]),
+            resolve_single_file_static_link(false, None, false, &[]),
             StaticLinkDecision::Skip
         );
         assert_eq!(
-            resolve_single_file_static_link(false, Some(true), &[]),
+            resolve_single_file_static_link(false, Some(true), false, &[]),
             StaticLinkDecision::Add
         );
         // Opting out explicitly works.
         assert_eq!(
-            resolve_single_file_static_link(true, Some(false), &[]),
+            resolve_single_file_static_link(true, Some(false), false, &[]),
             StaticLinkDecision::Skip
         );
         // Sanitizers, -shared, -c, and existing -static disable automatic injection.
         assert_eq!(
-            resolve_single_file_static_link(true, None, &s(&["-fsanitize=address,undefined"])),
+            resolve_single_file_static_link(true, None, false, &s(&["-fsanitize=address,undefined"])),
+            StaticLinkDecision::Skip
+        );
+        assert_eq!(
+            resolve_single_file_static_link(true, None, true, &[]),
             StaticLinkDecision::Skip
         );
         assert!(matches!(
-            resolve_single_file_static_link(true, Some(true), &s(&["-fsanitize=address"])),
+            resolve_single_file_static_link(true, Some(true), false, &s(&["-fsanitize=address"])),
+            StaticLinkDecision::SkipWithWarning(_)
+        ));
+        assert!(matches!(
+            resolve_single_file_static_link(true, Some(true), true, &[]),
             StaticLinkDecision::SkipWithWarning(_)
         ));
         assert_eq!(
-            resolve_single_file_static_link(true, None, &s(&["-shared"])),
+            resolve_single_file_static_link(true, None, false, &s(&["-shared"])),
             StaticLinkDecision::Skip
         );
         assert_eq!(
-            resolve_single_file_static_link(true, None, &s(&["-c"])),
+            resolve_single_file_static_link(true, None, false, &s(&["-c"])),
             StaticLinkDecision::Skip
         );
         assert_eq!(
-            resolve_single_file_static_link(true, None, &s(&["-static"])),
+            resolve_single_file_static_link(true, None, false, &s(&["-static"])),
             StaticLinkDecision::Skip
         );
     }
@@ -2257,19 +2841,23 @@ mod tests {
 
     #[test]
     fn lldb_arguments_cover_breakpoints_and_crashes() {
+        let mut env = BTreeMap::new();
+        env.insert("FOO".into(), "hello world".into());
         let req = DebugRequest {
             program: PathBuf::from("app.exe"),
             args: vec!["--x".into()],
             cwd: PathBuf::from("C:\\w"),
+            stdin: Some("input\n".into()),
+            env,
             breakpoints: vec!["C:\\w\\src\\main.cpp:7".into(), "compute".into()],
             commands: vec!["p total".into()],
             timeout: Duration::from_secs(5),
         };
-        let args = lldb_args(&req, Path::new("C:\\w\\app.exe"));
+        let args = lldb_args(&req, Path::new("C:\\w\\app.exe"), Some(Path::new("C:\\tmp\\in.txt")));
         let joined = args.join(" | ");
         assert!(
             joined.starts_with(
-                "-b | -o | breakpoint set --file \"C:\\\\w\\\\src\\\\main.cpp\" --line 7 | -o | breakpoint set --name \"compute\" | -o | run"
+                "-b | --no-lldbinit | -o | settings set target.input-path C:\\tmp\\in.txt | -o | settings append target.env-vars \"FOO=hello world\" | -o | breakpoint set --file \"C:\\\\w\\\\src\\\\main.cpp\" --line 7 | -o | breakpoint set --name \"compute\" | -o | run"
             ),
             "{joined}"
         );
@@ -2284,11 +2872,13 @@ mod tests {
         assert!(joined.ends_with("-k | quit | -- | C:\\w\\app.exe | --x"), "{joined}");
 
         let no_bp = DebugRequest {
+            stdin: None,
+            env: BTreeMap::new(),
             breakpoints: vec![],
             commands: vec![],
             ..req
         };
-        let args = lldb_args(&no_bp, Path::new("app.exe"));
+        let args = lldb_args(&no_bp, Path::new("app.exe"), None);
         assert_eq!(args.iter().filter(|a| *a == "-o").count(), 1, "only `run`: {args:?}");
 
         // Quotes, backslashes, and newlines in breakpoints stay safely escaped inside LLDB strings.
@@ -2300,6 +2890,22 @@ mod tests {
             breakpoint_command(r#"weird"file.cpp:12"#),
             r#"breakpoint set --file "weird\"file.cpp" --line 12"#
         );
+    }
+
+    #[test]
+    fn sanitizers_normalize_and_reject_linux_only_ones() {
+        assert_eq!(
+            normalize_sanitizers(&["asan".into(), "ubsan".into()]).unwrap(),
+            vec!["address", "undefined"]
+        );
+        assert_eq!(
+            normalize_sanitizers(&["address,undefined".into(), "address".into()]).unwrap(),
+            vec!["address", "undefined"]
+        );
+        let err = normalize_sanitizers(&["thread".into()]).unwrap_err();
+        assert!(err.contains("not supported by llvm-mingw"), "{err}");
+        let err2 = normalize_sanitizers(&["bogus".into()]).unwrap_err();
+        assert!(err2.contains("unsupported sanitizer"), "{err2}");
     }
 
     #[test]
@@ -2555,21 +3161,25 @@ mod tests {
             files: Vec::new(),
             output: None,
             build_dir: "build".into(),
+            build_dir_explicit: false,
             build_type: "Debug".into(),
             target: None,
+            sanitizers: Vec::new(),
             static_link: None,
             reconfigure: false,
             extra_args: Vec::new(),
+            env: BTreeMap::new(),
             timeout: Duration::from_secs(10),
         };
         let cached = read_cmake_cache_value(&build, "CMAKE_EXE_LINKER_FLAGS");
-        assert!(can_skip_cmake_configure(&build, &base(), cached.as_deref()));
+        assert!(can_skip_cmake_configure(&build, &base(), &[], cached.as_deref()));
         assert!(can_skip_cmake_configure(
             &build,
             &CcBuildRequest {
                 static_link: Some(true),
                 ..base()
             },
+            &[],
             cached.as_deref()
         ));
         assert!(!can_skip_cmake_configure(
@@ -2578,6 +3188,7 @@ mod tests {
                 static_link: Some(false),
                 ..base()
             },
+            &[],
             cached.as_deref()
         ));
         assert!(!can_skip_cmake_configure(
@@ -2586,6 +3197,7 @@ mod tests {
                 build_type: "Release".into(),
                 ..base()
             },
+            &[],
             cached.as_deref()
         ));
         assert!(!can_skip_cmake_configure(
@@ -2594,6 +3206,7 @@ mod tests {
                 reconfigure: true,
                 ..base()
             },
+            &[],
             cached.as_deref()
         ));
         assert!(!can_skip_cmake_configure(
@@ -2602,7 +3215,52 @@ mod tests {
                 extra_args: vec!["-DFOO=ON".into()],
                 ..base()
             },
+            &[],
             cached.as_deref()
         ));
+        assert!(!can_skip_cmake_configure(
+            &build,
+            &base(),
+            &["address".to_string()],
+            cached.as_deref()
+        ));
+
+        // Exact sanitizer token matching: cached `-fsanitize=address,undefined` must NOT match `["address"]`.
+        std::fs::write(
+            build.join("CMakeCache.txt"),
+            format!(
+                "CMAKE_GENERATOR:INTERNAL=Ninja\n\
+                 CMAKE_BUILD_TYPE:STRING=Debug\n\
+                 CMAKE_HOME_DIRECTORY:INTERNAL={home_cmake}\n\
+                 CMAKE_CXX_COMPILER:FILEPATH={cc_cmake}\n\
+                 CMAKE_CXX_FLAGS:STRING=-Wall -fsanitize=address,undefined -fno-omit-frame-pointer\n\
+                 CMAKE_EXE_LINKER_FLAGS:STRING=-fsanitize=address,undefined\n"
+            ),
+        )
+        .unwrap();
+        let cached_san = read_cmake_cache_value(&build, "CMAKE_EXE_LINKER_FLAGS");
+        assert!(can_skip_cmake_configure(
+            &build,
+            &base(),
+            &["address".to_string(), "undefined".to_string()],
+            cached_san.as_deref()
+        ));
+        assert!(!can_skip_cmake_configure(
+            &build,
+            &base(),
+            &["address".to_string()],
+            cached_san.as_deref()
+        ));
+        assert!(!can_skip_cmake_configure(&build, &base(), &[], cached_san.as_deref()));
+    }
+
+    #[test]
+    fn nasm_defines_entry_handles_uppercase_tabs_and_comma_lists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f1 = tmp.path().join("upper.asm");
+        std::fs::write(&f1, "GLOBAL\tfoo, _start ; entry\n_start:\n    ret\n").unwrap();
+        assert!(nasm_defines_entry(&f1, "_start"));
+        assert!(nasm_defines_entry(&f1, "foo"));
+        assert!(!nasm_defines_entry(&f1, "main"));
     }
 }
