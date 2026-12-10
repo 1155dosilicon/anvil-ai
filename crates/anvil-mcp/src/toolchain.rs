@@ -526,8 +526,28 @@ pub struct CargoRequest {
     pub timeout: Duration,
 }
 
+/// Fail fast, like `cc_build` does for a missing `CMakeLists.txt`, instead of returning the raw OS
+/// error from spawning cargo in a missing directory (`os error 267` on Windows). Cargo itself
+/// searches parent directories for `Cargo.toml`, so a crate subdirectory is accepted.
+fn check_cargo_workspace(workspace: &Path, extra_args: &[String]) -> Result<(), String> {
+    if !workspace.is_dir() {
+        return Err(format!("workspace directory does not exist: {}", workspace.display()));
+    }
+    let manifest_path = extra_args
+        .iter()
+        .any(|a| a == "--manifest-path" || a.starts_with("--manifest-path="));
+    if !manifest_path && !workspace.ancestors().any(|dir| dir.join("Cargo.toml").is_file()) {
+        return Err(format!(
+            "no Cargo.toml in {} or its parent directories (set `workspace` to the crate or Cargo workspace root)",
+            workspace.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Run Cargo with isolated Anvil environment and structured diagnostic parsing.
 pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
+    check_cargo_workspace(&req.workspace, &req.extra_args)?;
     let cargo = require_tool(layout, "cargo")?;
     let mut warnings: Vec<String> = path_fallback_warning(layout, "cargo", &cargo).into_iter().collect();
 
@@ -3046,6 +3066,33 @@ mod tests {
         assert_eq!(from_anvil.source, ToolchainSource::Anvil);
         assert_eq!(from_anvil.path, anvil_cargo);
         assert!(path_fallback_warning(&layout, "cargo", &from_anvil).is_none());
+    }
+
+    #[test]
+    fn cargo_workspace_is_validated_before_spawning_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nao_existe");
+        let err = check_cargo_workspace(&missing, &[]).unwrap_err();
+        assert!(err.contains("does not exist") && err.contains("nao_existe"), "{err}");
+
+        let no_manifest = tmp.path().join("empty");
+        std::fs::create_dir_all(&no_manifest).unwrap();
+        let err = check_cargo_workspace(&no_manifest, &[]).unwrap_err();
+        assert!(err.contains("no Cargo.toml"), "{err}");
+        // `--manifest-path` points cargo elsewhere, so the working directory needs no manifest.
+        for args in [
+            vec!["--manifest-path".to_string(), "x/Cargo.toml".into()],
+            vec!["--manifest-path=x/Cargo.toml".into()],
+        ] {
+            assert!(check_cargo_workspace(&no_manifest, &args).is_ok());
+        }
+
+        // Cargo searches upward, so a crate subdirectory is a valid workspace.
+        let krate = tmp.path().join("krate");
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"krate\"\n").unwrap();
+        assert!(check_cargo_workspace(&krate, &[]).is_ok());
+        assert!(check_cargo_workspace(&krate.join("src"), &[]).is_ok());
     }
 
     #[test]

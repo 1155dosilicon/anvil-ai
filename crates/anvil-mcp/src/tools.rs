@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use anvil_agents::skills as agent_skills;
@@ -113,6 +113,14 @@ pub struct ToolRegistry {
     roots: RwLock<Vec<PathBuf>>,
     env_mode: EnvMode,
     lsp: LspPool,
+    /// Declared parameters per tool, built once from `list_tools`.
+    params: OnceLock<BTreeMap<String, ToolParams>>,
+}
+
+/// Parameter names declared in a tool's `inputSchema`, in schema order.
+struct ToolParams {
+    names: Vec<String>,
+    required: Vec<String>,
 }
 
 /// MCP tool annotations (spec 2025-03-26+): hints for clients deciding what needs confirmation.
@@ -164,6 +172,7 @@ impl ToolRegistry {
             roots: RwLock::new(Vec::new()),
             env_mode,
             lsp,
+            params: OnceLock::new(),
         }
     }
 
@@ -498,6 +507,12 @@ impl ToolRegistry {
 
     /// Execute a tool; `ctx` carries cancellation and progress from the MCP request.
     pub fn call_tool_with(&self, name: &str, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        if let Err(e) = self
+            .check_params(name, args)
+            .and_then(|()| self.check_workspace_arg(args))
+        {
+            return ToolCallOutcome::err(e);
+        }
         let mut ctx = ctx.clone();
         ctx.verbose = bool_arg(args, "verbose").unwrap_or(false);
         let ctx = &ctx;
@@ -522,6 +537,75 @@ impl ToolRegistry {
             "skill_list" => self.call_skill_list(),
             "skill_read" => self.call_skill_read(args),
             other => ToolCallOutcome::err(format!("unknown tool '{other}' (call tools/list to see valid tools)")),
+        }
+    }
+
+    fn tool_params(&self) -> &BTreeMap<String, ToolParams> {
+        self.params.get_or_init(|| {
+            self.list_tools()
+                .iter()
+                .filter_map(|tool| {
+                    let schema = &tool["inputSchema"];
+                    let names = schema["properties"].as_object()?.keys().cloned().collect();
+                    let required = schema["required"]
+                        .as_array()
+                        .map(|r| r.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    Some((tool["name"].as_str()?.to_string(), ToolParams { names, required }))
+                })
+                .collect()
+        })
+    }
+
+    /// Reject argument names the tool's `inputSchema` does not declare. Without this, a guessed
+    /// name (`path` instead of `workspace`) was silently ignored and the tool ran on the default
+    /// workspace. `null` values count as absent; unknown tools are reported by the dispatcher.
+    fn check_params(&self, tool: &str, args: &Value) -> Result<(), String> {
+        let (Some(params), Some(obj)) = (self.tool_params().get(tool), args.as_object()) else {
+            return Ok(());
+        };
+        let unknown: Vec<String> = obj
+            .iter()
+            .filter(|(k, v)| !v.is_null() && !params.names.contains(k))
+            .map(|(k, _)| match closest_param(k, &params.names) {
+                Some(hint) => format!("`{k}` (did you mean `{hint}`?)"),
+                None => format!("`{k}`"),
+            })
+            .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let valid: Vec<String> = params
+            .required
+            .iter()
+            .map(|n| format!("{n} (required)"))
+            .chain(params.names.iter().filter(|n| !params.required.contains(n)).cloned())
+            .collect();
+        Err(format!(
+            "unknown parameter{} {} for tool `{tool}`; valid parameters: {}",
+            if unknown.len() > 1 { "s" } else { "" },
+            unknown.join(", "),
+            if valid.is_empty() {
+                "none".to_string()
+            } else {
+                valid.join(", ")
+            }
+        ))
+    }
+
+    /// An explicit `workspace` must be an existing directory; otherwise spawning the tool there
+    /// fails with a raw OS error (`os error 267` on Windows) instead of naming the bad path.
+    fn check_workspace_arg(&self, args: &Value) -> Result<(), String> {
+        let Some(raw) = str_arg(args, "workspace") else {
+            return Ok(());
+        };
+        let ws = self.absolute(raw);
+        if ws.is_dir() {
+            Ok(())
+        } else if ws.exists() {
+            Err(format!("`workspace` must be a directory, got a file: {}", ws.display()))
+        } else {
+            Err(format!("`workspace` directory does not exist: {}", ws.display()))
         }
     }
 
@@ -628,7 +712,7 @@ impl ToolRegistry {
             build_dir_explicit: explicit_dir.is_some(),
             build_type: str_arg(args, "build_type").unwrap_or("Debug").to_string(),
             target: str_arg(args, "target").map(str::to_string),
-            sanitizers: string_vec_checked(args, "sanitizers")?,
+            sanitizers: string_list_lenient(args, "sanitizers")?,
             static_link: bool_arg(args, "static_link"),
             reconfigure: bool_arg(args, "reconfigure").unwrap_or(false),
             extra_args: string_vec_checked(args, "extra_args")?,
@@ -638,7 +722,7 @@ impl ToolRegistry {
     }
 
     fn call_cc_build(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
-        let raw_files = match string_vec_checked(args, "files") {
+        let raw_files = match string_list_lenient(args, "files") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
@@ -703,7 +787,7 @@ impl ToolRegistry {
         let Some(tool) = str_arg(args, "tool") else {
             return ToolCallOutcome::err("missing required parameter `tool`");
         };
-        let raw_files = match string_vec_checked(args, "files") {
+        let raw_files = match string_list_lenient(args, "files") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
@@ -791,11 +875,11 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        let breakpoints = match string_vec_checked(args, "breakpoints") {
+        let breakpoints = match string_list_lenient(args, "breakpoints") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        let commands = match string_vec_checked(args, "commands") {
+        let commands = match string_list_lenient(args, "commands") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
@@ -872,7 +956,7 @@ impl ToolRegistry {
             .get("wait_ms")
             .and_then(Value::as_u64)
             .map(|ms| Duration::from_millis(ms.clamp(50, 120_000)));
-        let raw_files = match string_vec_checked(args, "files") {
+        let raw_files = match string_list_lenient(args, "files") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
@@ -1514,6 +1598,59 @@ fn string_vec_checked(args: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// Like [`string_vec_checked`], but a lone string is a one-element list. Only for lists whose
+/// items are whole values (files, breakpoints, LLDB commands, sanitizers): argv lists (`args`,
+/// `extra_args`) stay strict because a string such as `"--release -p app"` cannot be split safely.
+fn string_list_lenient(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        _ => string_vec_checked(args, key),
+    }
+}
+
+/// Declared parameter closest to an unknown `name`: a case-insensitive typo (no edits allowed up
+/// to 4 chars, so `exe` never suggests `env`; 1 edit up to 7; else 2) or a prefix match such as
+/// `timeout` -> `timeout_secs`.
+fn closest_param<'a>(name: &str, declared: &'a [String]) -> Option<&'a str> {
+    let name = name.to_ascii_lowercase();
+    let max_dist = match name.chars().count() {
+        0..=4 => 0,
+        5..=7 => 1,
+        _ => 2,
+    };
+    declared
+        .iter()
+        .filter_map(|d| {
+            let dist = edit_distance(&name, d);
+            let prefix = name.len() >= 3 && (d.starts_with(&name) || name.starts_with(d.as_str()));
+            if dist <= max_dist {
+                Some((dist, d.as_str()))
+            } else if prefix {
+                Some((max_dist + 1, d.as_str()))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, d)| d)
+}
+
+/// Levenshtein distance over chars.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let subst = prev[j] + usize::from(ca != *cb);
+            cur[j + 1] = subst.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
 /// Truncate an oversized macro expansion at a UTF-8 newline boundary; returns `true` if cut.
 fn truncate_expansion(text: &mut String, max_bytes: usize) -> bool {
     if text.len() <= max_bytes {
@@ -1750,6 +1887,95 @@ mod tests {
             "tools/list grew too large: {} bytes",
             list_json.len()
         );
+    }
+
+    #[test]
+    fn unknown_params_missing_workspace_and_single_string_lists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let registry = ToolRegistry::new(
+            InstallLayout::new(tmp.path().join("anvil")),
+            ws.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+        let error = |tool: &str, args: Value| {
+            let out = registry.call_tool(tool, &args);
+            assert!(out.is_error, "{tool} should fail: {}", out.payload);
+            out.payload["error"].as_str().unwrap().to_string()
+        };
+
+        // A guessed name is rejected with the declared ones instead of running on the default workspace.
+        let msg = error(
+            "rust_cargo",
+            json!({ "action": "check", "path": ws.display().to_string() }),
+        );
+        assert!(
+            msg.starts_with("unknown parameter `path` for tool `rust_cargo`"),
+            "{msg}"
+        );
+        assert!(msg.contains("action (required)") && msg.contains("workspace"), "{msg}");
+        let msg = error("debug_run", json!({ "program": "app", "breakpoint": "main.c:3" }));
+        assert!(msg.contains("`breakpoint` (did you mean `breakpoints`?)"), "{msg}");
+        let msg = error("run_program", json!({ "program": "app", "exe": "a", "timeout": 5 }));
+        assert!(
+            msg.starts_with("unknown parameters `exe`, `timeout` (did you mean `timeout_secs`?)"),
+            "{msg}"
+        );
+        assert!(error("skill_list", json!({ "x": 1 })).ends_with("valid parameters: none"));
+        // `null` counts as absent (clients that send every optional field).
+        assert!(!registry.call_tool("skill_list", &json!({ "x": null })).is_error);
+
+        let declared: Vec<String> = ["col", "env", "files", "filter", "workspace", "timeout_secs"]
+            .map(String::from)
+            .into();
+        assert_eq!(closest_param("Workspace", &declared), Some("workspace"));
+        assert_eq!(closest_param("worksapce", &declared), Some("workspace"));
+        assert_eq!(closest_param("timeout", &declared), Some("timeout_secs"));
+        assert_eq!(closest_param("env_vars", &declared), Some("env"));
+        assert_eq!(closest_param("filez", &declared), Some("files"));
+        for unrelated in ["cwd", "exe", "path"] {
+            assert_eq!(closest_param(unrelated, &declared), None, "{unrelated}");
+        }
+
+        // A missing or non-directory `workspace` is named instead of surfacing `os error 267`.
+        let missing = tmp.path().join("nao_existe").join("projeto_xyz");
+        for tool in ["rust_cargo", "cc_build", "run_program"] {
+            let args = json!({ "action": "check", "program": "app", "workspace": missing.display().to_string() });
+            let mut args = args.as_object().unwrap().clone();
+            if tool != "rust_cargo" {
+                args.remove("action");
+            }
+            if tool != "run_program" {
+                args.remove("program");
+            }
+            let msg = error(tool, Value::Object(args));
+            assert!(
+                msg.contains("directory does not exist") && msg.contains("projeto_xyz"),
+                "{tool}: {msg}"
+            );
+        }
+        let file_ws = ws.join("Cargo.toml");
+        std::fs::write(&file_ws, "").unwrap();
+        let msg = error(
+            "rust_cargo",
+            json!({ "action": "check", "workspace": file_ws.display().to_string() }),
+        );
+        assert!(msg.contains("must be a directory"), "{msg}");
+        std::fs::remove_file(&file_ws).unwrap();
+        let msg = error(
+            "rust_cargo",
+            json!({ "action": "check", "workspace": ws.display().to_string() }),
+        );
+        assert!(msg.contains("no Cargo.toml"), "{msg}");
+
+        // Whole-value lists accept one string; argv lists stay strict.
+        let one = |v: Value| string_list_lenient(&json!({ "k": v }), "k");
+        assert_eq!(one(json!("main.c:3 if x > 1")).unwrap(), ["main.c:3 if x > 1"]);
+        assert_eq!(one(json!(["a", "b"])).unwrap(), ["a", "b"]);
+        assert!(one(json!(" ")).unwrap().is_empty());
+        assert!(one(json!(3)).is_err());
+        assert!(string_vec_checked(&json!({ "args": "--release -p app" }), "args").is_err());
     }
 
     #[test]

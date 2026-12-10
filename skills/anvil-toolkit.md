@@ -28,7 +28,9 @@ Visual Studio Build Tools) with shims in `ANVIL_HOME\bin` and an MCP server
   (`mingw32-make`) and direct NASM (`win64`) assembly; `rust_cargo` supports
   `clippy_fix` and `cached_crates` (inspect offline cache); `debug_run` accepts
   `stdin`, conditional/ignore-count breakpoints (`file:line ignore N if expr`)
-  and reports `unresolved_breakpoints`. Check `tools/list` for exact parameters.
+  and reports `unresolved_breakpoints`. Check `tools/list` for exact parameters:
+  an undeclared name (e.g. `path` for `workspace`) is rejected with the valid
+  names, and a missing `workspace` directory is reported before anything runs.
 - **LSP vs text search**: use fast local grep/`rg` for plain text lookups; use
   `lsp_*` for types, `expand_macro`, semantic definitions/implementations/type
   definitions/references/call hierarchy (with source snippets), code actions and

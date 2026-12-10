@@ -139,6 +139,7 @@ Para os agentes:
 
 - **`summary` primeiro.** Toda resposta de build/teste traz uma linha como `cargo check failed with 1 error. First error: src\main.rs:4:21: mismatched types (expected `String`, found `i32`)`.
 - **Saída enxuta.** Campos vazios/zero, `command`/`cwd`, stdout/stderr bruto, `transcript` redundante do LLDB e `edits` já aplicados no `lsp_rename` ficam de fora por padrão (`output_omitted`, `truncated`, `warnings_omitted` e `transcript_omitted` sinalizam cortes; `verbose: true` traz tudo de volta). O JSON é compacto (~113 bytes num build limpo; `anvil_doctor` ~600 bytes).
+- **Argumentos conferidos antes de rodar.** Um parâmetro que não está no schema da tool (por exemplo `path` no lugar de `workspace`) é recusado com sugestão (`did you mean`) e a lista dos nomes válidos, em vez de ser ignorado em silêncio; valores `null` contam como ausentes. Um `workspace` inexistente é recusado com o caminho no erro (em vez do `os error 267` do Windows), e o `rust_cargo` também exige um `Cargo.toml` no `workspace` ou em uma pasta acima (salvo `--manifest-path` em `extra_args`). `breakpoints`, `commands`, `files` e `sanitizers` aceitam uma string única como lista de um item; `args` e `extra_args` continuam exigindo lista.
 - **LSP quando importa, sem falso "0 erros".** As instruções orientam a usar `grep`/`rg` para busca textual simples e reservar `lsp_*` para tipos, `expand_macro`, navegação semântica e rename; quando chamadas, as tools LSP esperam o servidor carregar (até 15 s no primeiro uso) e marcam `indexing`/`complete: false` se ainda não der para confiar no resultado.
 - **Protocolo MCP completo.** `annotations` (`readOnlyHint`/`destructiveHint`) em cada tool, execução paralela de até 8 chamadas read-only simultâneas (com barreira FIFO para escritas/builds), cancelamento (`notifications/cancelled` mata a árvore de processos e cancela requisições LSP), progresso (`notifications/progress` com a linha atual do Ninja/Cargo quando o cliente envia `progressToken`) e as skills também como **prompts** e **resources** (`anvil://skills/<nome>`).
 
@@ -215,6 +216,8 @@ anvil uninstall       Remove instalação, shims, PATH e entradas do Anvil nos a
 ```
 
 Todos os comandos de automação aceitam `--json` (stdout sempre contém **exatamente um documento JSON**; progresso e avisos vão para `stderr`).
+
+Para agentes de IA e scripts, use sempre `--yes --json`. Os comandos que pedem confirmação (`install`, `agents setup`, `agents remove`, `uninstall`) sem `--yes` falham na hora com `confirmation required: re-run with --yes` quando recebem `--json` ou quando o stdin não é um terminal; só param esperando resposta num terminal interativo.
 
 ---
 

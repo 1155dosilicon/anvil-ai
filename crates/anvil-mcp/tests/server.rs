@@ -388,6 +388,13 @@ fn rust_cargo_reports_anvil_toolchain_without_path_warning() {
         .expect("failed to compile stub cargo");
     assert!(status.success());
 
+    // rust_cargo refuses a workspace without Cargo.toml before spawning cargo.
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"stub\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
     let registry = ToolRegistry::new(
         layout,
         tmp.path().to_path_buf(),
