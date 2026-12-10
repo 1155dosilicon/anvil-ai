@@ -12,6 +12,7 @@ Fatos estáveis sobre o projeto. Estado que muda (branch atual, versão, tags) c
 
 Não confunda:
 - `templates/AGENTS.md` vai para a raiz do **pendrive do usuário final**. Não é guia de desenvolvimento deste repositório.
+- `AGENTS.md` (Codex e outros) e `CLAUDE.md` (Claude Code) na raiz só apontam para este arquivo. Atualize as regras aqui, não neles.
 - `skills/*.md` são embutidos no binário (`include_str!` em `crates/anvil-agents/src/skills.rs`). O MCP os expõe como tools `guide_list`/`guide_read`, prompts e resources (`anvil://skills/<nome>`). Editar um skill muda o binário. O CLI e as configs de agentes chamam de "skill"; as tools MCP chamam de "guide" desde a 0.6.0.
 - `eval/tool-selection/` é um eval em Python para escolher nomes e descrições de tools. Não roda no CI. `tools_final.json` é o snapshot da 0.6.0 usado nos resultados: só regenere ao rodar um eval novo.
 
