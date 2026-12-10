@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+Repository cleanup for people and agents changing the code; tools, CLI and MCP responses behave as in 0.6.0.
+- **Code layout (`anvil-mcp`):** `toolchain.rs` (3,867 lines) is now the `toolchain/` module, with one file per runner (`cargo`, `cached_crates`, `cc_build`, `cmake`, `cc_files`, `make`, `ctest`, `program`, `debug`, `lint`), the shared report in `report.rs` and post-build checks in `artifacts.rs` and `link.rs`. The public API is unchanged.
+- **Tests:**
+  - Tool counts compare against the new `anvil_mcp::tools::TOOL_COUNT` and skill counts against `anvil_agents::skills::embedded().len()`, so adding a tool changes one number and adding a skill changes none.
+  - Tests that need installed toolchains find them like `anvil install` does (`ANVIL_HOME`, otherwise `%LOCALAPPDATA%\anvil`); the hardcoded `D:\anvil-home` fallback is gone.
+  - With `ANVIL_REQUIRE_REAL=1` those tests fail instead of skipping when the toolchains are missing.
+- **CI:** `actions/checkout@v7`, `actions/upload-artifact@v7` and `actions/download-artifact@v8`, which run on Node.js 24.
+- **Docs:** the agent guide (`.kiro/steering/anvil-dev.md`) and README describe the new layout and test options.
+
 ## 0.6.0
 MCP tool names and descriptions tuned for tool selection by AI agents, measured with a new eval (`eval/tool-selection`, 51 prompts x 3 runs on 6 models): 92.0% -> 97.6% correct tool + arguments, for about 7% more `tools/list` tokens.
 - **Breaking renames (`anvil-mcp`):** agents and configs must use the new names; the old ones are gone (no aliases).
