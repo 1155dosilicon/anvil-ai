@@ -1,0 +1,43 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+
+model=qwen3.8-flash prompts=51 repeat=3
+
+current: 137/153 (89.5%)  [explicit 97/105  vague 40/48]  errors=0
+  MISS x1 expected=cc_build  (explicit) Configure and build this CMake project.
+       got anvil_doctor {}
+  MISS x3 expected=debug_run  (explicit) build/app.exe crashes on start. Debug it and tell me where.
+       got run_program {"program": "build/app.exe", "verbose": true}
+  MISS x3 expected=skill_read  (explicit) Read the guide about modern C++.
+       got skill_read {"name": "c-modern"}
+  MISS x1 expected=lsp_hover  (explicit) What type does the variable `x` on line 7 of src/a.rs have? Show its docs.
+       got lsp_type_definition {"file": "src/a.rs", "line": 7, "symbol": "x"}
+  MISS x1 expected=debug_run  (vague) The program build/app.exe segfaults somewhere. Find the line that crashes.
+       got run_program {"program": "build/app.exe", "verbose": true}
+  MISS x1 expected=cc_lint_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_lint_format {"tool": "clang-format", "mode": "check", "files": ["src/net.cpp"]}
+  MISS x3 expected=cc_lint_format  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"files": ["src/parser.c"]}
+       got lsp_symbols {"file": "src/parser.c"}
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}
+
+v2: 140/153 (91.5%)  [explicit 99/105  vague 41/48]  errors=0
+  MISS x1 expected=cc_build  (explicit) Assemble boot.asm with NASM.
+       got lsp_symbols {"query": "boot"}
+  MISS x1 expected=cc_build  (explicit) Configure and build this CMake project.
+       got lsp_symbols {"query": "CMakeLists", "workspace": "."}
+  MISS x3 expected=cc_format  (explicit) Fix the formatting of all C++ files in src/.
+       got cc_format {"workspace": "src", "timeout_secs": 120}
+       got cc_format {"workspace": "src"}
+  MISS x1 expected=debug_run  (explicit) build/app.exe crashes on start. Debug it and tell me where.
+       got run_program {"program": "build/app.exe"}
+  MISS x1 expected=cc_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_format {}
+  MISS x3 expected=cc_lint  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c"}
+       got lsp_symbols {"file": "src/parser.c"}
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}

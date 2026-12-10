@@ -1,0 +1,19 @@
+{
+  "model": "qwen3.7-plus",
+  "repeat": 3,
+  "final": {
+    "ok": 150,
+    "total": 153,
+    "errors": 0,
+    "by_kind": {
+      "explicit": [
+        105,
+        105
+      ],
+      "vague": [
+        45,
+        48
+      ]
+    }
+  }
+}

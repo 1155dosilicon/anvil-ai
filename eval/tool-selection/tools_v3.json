@@ -1,0 +1,987 @@
+[
+  {
+    "name": "anvil_doctor",
+    "description": "Check toolchains, Windows settings (long paths, dev mode, disk, PATH) and agents; optional smoke tests.",
+    "annotations": {
+      "title": "Anvil doctor",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "smoke_test": {
+          "type": "boolean",
+          "description": "Compile+run C/C++/Rust smoke tests on clean PATH."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full tool versions/paths and agent configs."
+        }
+      }
+    }
+  },
+  {
+    "name": "rust_cargo",
+    "description": "Run Cargo (offline gnullvm/UCRT). Returns summary, diagnostics (errors first, notes/fixes), tests, output/executables, CRT-mix/lock/linker hints.",
+    "annotations": {
+      "title": "Cargo",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "check",
+            "build",
+            "test",
+            "clippy",
+            "clippy_fix",
+            "doc",
+            "fmt_check",
+            "fmt",
+            "cached_crates"
+          ],
+          "description": "Action (`doc` uses --no-deps; `fmt`/`clippy_fix` write; `cached_crates` lists offline cache, `package` filters)."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Dir with Cargo.toml."
+        },
+        "release": {
+          "type": "boolean",
+          "description": "Pass --release."
+        },
+        "package": {
+          "type": "string",
+          "description": "-p <package>."
+        },
+        "test_filter": {
+          "type": "string",
+          "description": "Test filter."
+        },
+        "extra_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra args."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra env vars (e.g. RUST_BACKTRACE, RUST_LOG, ASAN_OPTIONS)."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s (180)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full raw stdout/stderr."
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "cc_build",
+    "description": "Build C/C++/NASM: `files`/`file` for direct Clang/NASM (`win64`, output alongside the source file), or omit for CMake+Ninja (emits compile_commands.json, auto-refreshes clangd) or `Makefile` (`mingw32-make`). Standalone .exe + -g; warns on DLL/CRT-mix/locks/MSVC .lib.",
+    "annotations": {
+      "title": "Build C/C++/NASM",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workspace": {
+          "type": "string",
+          "description": "Project root."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Sources for direct Clang/NASM build."
+        },
+        "file": {
+          "type": "string",
+          "description": "Single source (alias)."
+        },
+        "output": {
+          "type": "string",
+          "description": "Output path (default `<stem>.exe` alongside the source file)."
+        },
+        "sanitizers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Sanitizers (address, undefined); defaults CMake to build-san/ and disables -static."
+        },
+        "build_dir": {
+          "type": "string",
+          "description": "CMake build dir ('build', or 'build-san' with sanitizers)."
+        },
+        "build_type": {
+          "type": "string",
+          "description": "CMAKE_BUILD_TYPE ('Debug')."
+        },
+        "target": {
+          "type": "string",
+          "description": "CMake/Make target."
+        },
+        "static_link": {
+          "type": "boolean",
+          "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = dynamic libc++)."
+        },
+        "reconfigure": {
+          "type": "boolean",
+          "description": "Force CMake reconfigure (false)."
+        },
+        "extra_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra flags."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra env vars (e.g. RUST_BACKTRACE, RUST_LOG, ASAN_OPTIONS)."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s (180)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full raw stdout/stderr."
+        }
+      }
+    }
+  },
+  {
+    "name": "cc_test",
+    "description": "Build CMake project and run CTest (--output-on-failure). Returns tests and diagnostics.",
+    "annotations": {
+      "title": "Test C/C++ (CTest)",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workspace": {
+          "type": "string",
+          "description": "Project root."
+        },
+        "sanitizers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Sanitizers (address, undefined)."
+        },
+        "build_dir": {
+          "type": "string",
+          "description": "CMake build dir ('build', or 'build-san' with sanitizers)."
+        },
+        "build_type": {
+          "type": "string",
+          "description": "CMAKE_BUILD_TYPE ('Debug')."
+        },
+        "filter": {
+          "type": "string",
+          "description": "Regex (ctest -R)."
+        },
+        "build": {
+          "type": "boolean",
+          "description": "Build first (true)."
+        },
+        "static_link": {
+          "type": "boolean",
+          "description": "Same as cc_build."
+        },
+        "reconfigure": {
+          "type": "boolean",
+          "description": "Force CMake reconfigure (false)."
+        },
+        "extra_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra CMake flags."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra env vars (e.g. RUST_BACKTRACE, RUST_LOG, ASAN_OPTIONS)."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s/step (180)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full raw stdout/stderr."
+        }
+      }
+    }
+  },
+  {
+    "name": "cc_lint",
+    "description": "Find likely bugs, bad practices and modernization issues in C/C++ files with clang-tidy; mode=fix applies its fixes. Uses default checks without .clang-tidy and auto-finds compile_commands.json.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "check",
+            "fix"
+          ],
+          "description": "check = only report; fix = rewrite the files."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Source files."
+        },
+        "file": {
+          "type": "string",
+          "description": "Single source (alias)."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Working dir."
+        },
+        "build_dir": {
+          "type": "string",
+          "description": "Dir with compile_commands.json."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s (120)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full raw stdout/stderr."
+        }
+      },
+      "required": [
+        "mode"
+      ]
+    }
+  },
+  {
+    "name": "cc_format",
+    "description": "Fix or check C/C++ code formatting (indentation, spacing, line breaks) with clang-format. Use mode=fix to reformat the files.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "check",
+            "fix"
+          ],
+          "description": "check = only report; fix = rewrite the files."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Source files."
+        },
+        "file": {
+          "type": "string",
+          "description": "Single source (alias)."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Working dir."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s (120)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full raw stdout/stderr."
+        }
+      },
+      "required": [
+        "mode"
+      ]
+    }
+  },
+  {
+    "name": "run_program",
+    "description": "Run a built .exe normally and return exit_code and stdout/stderr (plus sanitizer summary and crash decode). To find where a crash happens or stop at breakpoints, use debug_run.",
+    "annotations": {
+      "title": "Run program",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "program": {
+          "type": "string",
+          "description": "Exe path (.exe optional)."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Arguments."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Working dir."
+        },
+        "stdin": {
+          "type": "string",
+          "description": "Stdin text."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra env vars (e.g. RUST_BACKTRACE, RUST_LOG, ASAN_OPTIONS)."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s (30)."
+        },
+        "anvil_env": {
+          "type": "boolean",
+          "description": "Add Anvil DLLs to PATH (false)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full raw stdout/stderr."
+        }
+      },
+      "required": [
+        "program"
+      ]
+    }
+  },
+  {
+    "name": "debug_run",
+    "description": "Debug an .exe under LLDB: find where it crashes or stop at breakpoints. Returns stop_reason, backtrace and frame-0 variables. Supports stdin/env/breakpoints.",
+    "annotations": {
+      "title": "Debug with LLDB",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "program": {
+          "type": "string",
+          "description": "Exe path (.exe optional)."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Arguments."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Working dir."
+        },
+        "stdin": {
+          "type": "string",
+          "description": "Stdin text redirected to target."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra env vars (e.g. RUST_BACKTRACE, RUST_LOG, ASAN_OPTIONS)."
+        },
+        "breakpoints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "`file:line` or func, optional `ignore N` and/or `if expr`."
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra LLDB commands at stop."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Timeout s (60)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full transcript (omitted when parsed and no commands)."
+        }
+      },
+      "required": [
+        "program"
+      ]
+    }
+  },
+  {
+    "name": "lsp_diagnostics",
+    "description": "Show current compiler errors/warnings for Rust/C/C++ files from the language server, without building. To get an automatic fix for one of them, use lsp_code_actions. To build, use rust_cargo/cc_build. Call again if `complete: false`.",
+    "annotations": {
+      "title": "LSP diagnostics",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source/header path."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Multiple files (batch)."
+        },
+        "wait_ms": {
+          "type": "integer",
+          "description": "Wait budget ms (15000 Rust, 8000 C/C++)."
+        }
+      }
+    }
+  },
+  {
+    "name": "lsp_hover",
+    "description": "Show the type, signature and docs of the symbol at 1-based (line, col or symbol). Use this to learn what type something has. Set `expand_macro: true` on a Rust macro/derive to expand it.",
+    "annotations": {
+      "title": "LSP hover",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        },
+        "expand_macro": {
+          "type": "boolean",
+          "description": "Expand the Rust macro instead of hover (false)."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Full macro expansion when expand_macro is true."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "lsp_definition",
+    "description": "Go to definition at 1-based (line, col or symbol) with source snippets.",
+    "annotations": {
+      "title": "LSP go to definition",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "lsp_implementation",
+    "description": "Find concrete trait/virtual implementations at 1-based (line, col or symbol) with snippets.",
+    "annotations": {
+      "title": "LSP implementations",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "lsp_type_definition",
+    "description": "Jump to the source where the type of a variable/expression is defined, at 1-based (line, col or symbol). To just see the type, use lsp_hover.",
+    "annotations": {
+      "title": "LSP type definition",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "lsp_references",
+    "description": "Find all references at 1-based (line, col or symbol) with source snippets.",
+    "annotations": {
+      "title": "LSP references",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        },
+        "include_declaration": {
+          "type": "boolean",
+          "description": "Include declaration (true)."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "lsp_call_hierarchy",
+    "description": "Incoming callers and/or outgoing callees at 1-based (line, col or symbol) with snippets (externals omitted unless `include_external: true`).",
+    "annotations": {
+      "title": "LSP call hierarchy",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "incoming",
+            "outgoing",
+            "both"
+          ],
+          "description": "Direction ('incoming')."
+        },
+        "include_external": {
+          "type": "boolean",
+          "description": "Include stdlib/dep calls (false)."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "lsp_symbols",
+    "description": "Document symbols (`file`) or workspace search (`query`; project ranked first, externals omitted unless `include_external: true`).",
+    "annotations": {
+      "title": "LSP symbols",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "File for document symbols."
+        },
+        "query": {
+          "type": "string",
+          "description": "Workspace symbol query."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Workspace dir."
+        },
+        "language": {
+          "type": "string",
+          "enum": [
+            "rust",
+            "c",
+            "cpp"
+          ],
+          "description": "Language hint."
+        },
+        "include_external": {
+          "type": "boolean",
+          "description": "Include external headers/deps (false)."
+        }
+      }
+    }
+  },
+  {
+    "name": "lsp_rename",
+    "description": "Semantic rename at 1-based (line, col or symbol) across project (apply=false previews). Refuses edits outside project or while indexing.",
+    "annotations": {
+      "title": "LSP rename",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        },
+        "new_name": {
+          "type": "string",
+          "description": "New identifier."
+        },
+        "apply": {
+          "type": "boolean",
+          "description": "Write edits (true); false previews."
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Include individual edits after apply (false)."
+        }
+      },
+      "required": [
+        "file",
+        "line",
+        "new_name"
+      ]
+    }
+  },
+  {
+    "name": "lsp_code_actions",
+    "description": "Get the automatic quick fixes/refactorings offered for an error, warning or code at 1-based (line, col or symbol) / range, and apply one with `apply` (index) or `title`.",
+    "annotations": {
+      "title": "LSP code actions",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Source file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based col (omit if `symbol` set)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Identifier on `line` (alternative to `col`)."
+        },
+        "occurrence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based match index for `symbol` (1)."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based end line."
+        },
+        "end_col": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based end col (exclusive)."
+        },
+        "apply": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Action index."
+        },
+        "title": {
+          "type": "string",
+          "description": "Action title (exact or substring)."
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ]
+    }
+  },
+  {
+    "name": "guide_list",
+    "description": "List the built-in Anvil coding guides (anvil-toolkit, rust-systems, c-modern, cpp-modern, cmake-ninja-debug).",
+    "annotations": {
+      "title": "List skills",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "guide_read",
+    "description": "Read a built-in Anvil coding guide: anvil-toolkit (setup/MCP workflow), rust-systems (Rust), c-modern (C), cpp-modern (C++), cmake-ninja-debug (CMake, Ninja, LLDB).",
+    "annotations": {
+      "title": "Read skill",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "anvil-toolkit",
+            "rust-systems",
+            "c-modern",
+            "cpp-modern",
+            "cmake-ninja-debug"
+          ],
+          "description": "Guide name."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  }
+]

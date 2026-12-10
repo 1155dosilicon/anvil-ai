@@ -1,0 +1,23 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+           names only: 63 tokens
+proposed      29   20467    5116  approx chars/4
+           names only: 91 tokens
+
+model=qwen3.8-max prompts=35
+
+current : 32/35 correct (91%)
+  MISS expected=cc_lint_format got=anvil_doctor args={"verbose": true}
+       Fix the formatting of all C++ files in src/.
+  MISS expected=skill_read got=skill_list args={}
+       Read the guide about modern C++.
+  MISS expected=lsp_hover got=lsp_type_definition args={"file": "src/a.rs", "line": 7, "symbol": "x"}
+       What type does the variable `x` on line 7 of src/a.rs have? Show its docs.
+
+proposed: 32/35 correct (91%)
+  MISS expected=rust_clippy got=env_check args={"verbose": true}
+       Apply clippy's automatic fixes to the Rust code.
+  MISS expected=rust_fmt got=env_check args={"verbose": true}
+       Reformat all Rust files with rustfmt.
+  MISS expected=clang_format got=env_check args={"verbose": true}
+       Fix the formatting of all C++ files in src/.

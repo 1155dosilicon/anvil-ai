@@ -1,0 +1,15 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+v3            20   16352    4088  approx chars/4
+
+model=qwen3.6-flash prompts=51 repeat=3
+
+v3: 148/153 (96.7%)  [explicit 102/105  vague 46/48]  errors=0
+  MISS x3 expected=lsp_symbols  (explicit) Find where the function `decode_frame` is defined anywhere in the workspace.
+       got lsp_definition {"file": "main.rs", "line": 1, "symbol": "decode_frame"}
+  MISS x1 expected=rust_cargo  (vague) Can I use a JSON parsing crate offline here?
+       got anvil_doctor {"verbose": false}
+  MISS x1 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs", "wait_ms": 8000}

@@ -1,0 +1,17 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+           names only: 63 tokens
+proposed      29   20467    5116  approx chars/4
+           names only: 91 tokens
+
+model=deepseek-v4.1-flash prompts=35
+
+current : 34/35 correct (97%)
+  MISS expected=skill_read got=skill_read args={"name": "c-modern"}
+       Read the guide about modern C++.
+
+proposed: 33/35 correct (94%)
+  MISS expected=rust_doc got=ERROR The read operation timed out args={}
+       Generate the Rust API docs for this crate only.
+  MISS expected=guide_read got=guide_read args={"name": "c-modern"}
+       Read the guide about modern C++.

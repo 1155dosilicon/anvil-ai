@@ -1,0 +1,15 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+v3            20   16352    4088  approx chars/4
+
+model=qwen3.8-flash prompts=51 repeat=3
+
+v3: 150/153 (98.0%)  [explicit 105/105  vague 45/48]  errors=0
+  MISS x1 expected=guide_read  (vague) Is there documentation on how to write C with this toolchain? Show it.
+       got guide_list {}
+  MISS x1 expected=lsp_rename  (vague) Change the name of `parse` to `parse_input` across the codebase (src/lib.rs line 20).
+       got lsp_symbols {"file": "src/lib.rs"}
+  MISS x1 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}

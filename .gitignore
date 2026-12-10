@@ -9,3 +9,4 @@ dist/
 .anvil-cache/
 *.tar.zst
 *.part
+__pycache__/

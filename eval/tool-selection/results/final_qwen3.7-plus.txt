@@ -1,0 +1,12 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+v3            20   16352    4088  approx chars/4
+final         20   16250    4062  approx chars/4
+
+model=qwen3.7-plus prompts=51 repeat=3
+
+final: 150/153 (98.0%)  [explicit 105/105  vague 45/48]  errors=0
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}

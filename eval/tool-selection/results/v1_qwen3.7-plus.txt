@@ -1,0 +1,19 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+           names only: 63 tokens
+proposed      29   20467    5116  approx chars/4
+           names only: 91 tokens
+
+model=qwen3.7-plus prompts=35
+
+current : 33/35 correct (94%)
+  MISS expected=rust_cargo got=ERROR The read operation timed out args={}
+       Run clippy on the workspace and show warnings.
+  MISS expected=skill_read got=skill_list args={}
+       Read the guide about modern C++.
+
+proposed: 33/35 correct (94%)
+  MISS expected=guide_read got=guide_list args={}
+       Read the guide about modern C++.
+  MISS expected=lsp_diagnostics got=rust_check args={"workspace": "."}
+       List the compiler errors for src/main.rs without building.

@@ -1,0 +1,19 @@
+{
+  "model": "glm-5.2",
+  "repeat": 3,
+  "final": {
+    "ok": 153,
+    "total": 153,
+    "errors": 0,
+    "by_kind": {
+      "explicit": [
+        105,
+        105
+      ],
+      "vague": [
+        48,
+        48
+      ]
+    }
+  }
+}

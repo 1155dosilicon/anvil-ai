@@ -1,0 +1,31 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+
+model=qwen3.6-flash prompts=51 repeat=3
+
+current: 139/153 (90.8%)  [explicit 96/105  vague 43/48]  errors=0
+  MISS x3 expected=skill_read  (explicit) Read the guide about modern C++.
+       got skill_read {"name": "c-modern"}
+  MISS x3 expected=lsp_symbols  (explicit) Find where the function `decode_frame` is defined anywhere in the workspace.
+       got lsp_definition {"file": ".", "line": 1, "symbol": "decode_frame"}
+       got lsp_definition {"file": "main.rs", "line": 1, "symbol": "decode_frame"}
+  MISS x3 expected=lsp_hover  (explicit) What type does the variable `x` on line 7 of src/a.rs have? Show its docs.
+       got lsp_type_definition {"file": "src/a.rs", "line": 7, "symbol": "x"}
+       got lsp_type_definition {"file": "src/a.rs", "line": 7}
+  MISS x3 expected=cc_lint_format  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c"}
+  MISS x2 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs", "wait_ms": 15000}
+       got lsp_diagnostics {"file": "src/a.rs"}
+
+v2: 145/153 (94.8%)  [explicit 102/105  vague 43/48]  errors=0
+  MISS x3 expected=lsp_symbols  (explicit) Find where the function `decode_frame` is defined anywhere in the workspace.
+       got lsp_definition {"file": ".", "line": 1, "symbol": "decode_frame"}
+  MISS x1 expected=rust_cargo|rust_cargo  (vague) This is a Rust project. Make sure nothing is broken before I commit.
+       got anvil_doctor {"smoke_test": true, "verbose": true}
+  MISS x1 expected=rust_cargo  (vague) Make the Rust code follow the standard style.
+       got lsp_symbols {"language": "rust", "include_external": false}
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs", "wait_ms": 8000}

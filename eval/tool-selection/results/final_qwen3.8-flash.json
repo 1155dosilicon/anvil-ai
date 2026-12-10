@@ -1,0 +1,19 @@
+{
+  "model": "qwen3.8-flash",
+  "repeat": 3,
+  "final": {
+    "ok": 148,
+    "total": 153,
+    "errors": 0,
+    "by_kind": {
+      "explicit": [
+        104,
+        105
+      ],
+      "vague": [
+        44,
+        48
+      ]
+    }
+  }
+}

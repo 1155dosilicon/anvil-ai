@@ -1,0 +1,33 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+
+model=deepseek-v4.1-flash prompts=51 repeat=3
+
+current: 141/153 (92.2%)  [explicit 101/105  vague 40/48]  errors=0
+  MISS x3 expected=skill_read  (explicit) Read the guide about modern C++.
+       got skill_read {"name": "c-modern"}
+  MISS x1 expected=lsp_rename  (explicit) Rename `old_name` to `new_name` everywhere, starting at src/a.rs line 3.
+       got lsp_symbols {"file": "src/a.rs"}
+  MISS x1 expected=debug_run  (vague) The program build/app.exe segfaults somewhere. Find the line that crashes.
+       got run_program {"program": "build/app.exe"}
+  MISS x2 expected=cc_lint_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_lint_format {"tool": "clang-format", "mode": "check", "file": "src/net.cpp", "work
+       got cc_lint_format {"tool": "clang-format", "mode": "check", "files": ["src/net.cpp"], "w
+  MISS x3 expected=cc_lint_format  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c", "wait_ms": 8000}
+       got lsp_diagnostics {"file": "src/parser.c"}
+  MISS x2 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}
+
+v2: 145/153 (94.8%)  [explicit 104/105  vague 41/48]  errors=0
+  MISS x1 expected=cc_format  (explicit) Fix the formatting of all C++ files in src/.
+       got run_program {"program": "cmd", "args": ["/c", "dir", "/s", "/b", "src"]}
+  MISS x1 expected=cc_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_format {"file": "src/net.cpp", "workspace": ".", "timeout_secs": 120}
+  MISS x3 expected=cc_lint  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c", "wait_ms": 8000}
+       got lsp_symbols {"file": "src/parser.c"}
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}

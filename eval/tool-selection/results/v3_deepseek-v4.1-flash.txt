@@ -1,0 +1,11 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+v3            20   16352    4088  approx chars/4
+
+model=deepseek-v4.1-flash prompts=51 repeat=3
+
+v3: 152/153 (99.3%)  [explicit 105/105  vague 47/48]  errors=0
+  MISS x1 expected=lsp_implementation  (vague) src/shape.rs line 5 declares a trait method `area`. Which structs provide it?
+       got lsp_symbols {"file": "src/shape.rs"}

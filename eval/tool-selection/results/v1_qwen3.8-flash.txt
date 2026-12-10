@@ -1,0 +1,23 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+           names only: 63 tokens
+proposed      29   20467    5116  approx chars/4
+           names only: 91 tokens
+
+model=qwen3.8-flash prompts=35
+
+current : 33/35 correct (94%)
+  MISS expected=debug_run got=run_program args={"program": "build/app.exe", "verbose": true}
+       build/app.exe crashes on start. Debug it and tell me where.
+  MISS expected=skill_read got=skill_list args={}
+       Read the guide about modern C++.
+
+proposed: 31/35 correct (89%)
+  MISS expected=rust_fmt got=rust_fmt args={}
+       Reformat all Rust files with rustfmt.
+  MISS expected=clang_format got=run_exe args={"program": "cmd", "args": ["/c", "dir /s /b src"]}
+       Fix the formatting of all C++ files in src/.
+  MISS expected=lldb_run got=run_exe args={"program": "build/app.exe"}
+       build/app.exe crashes on start. Debug it and tell me where.
+  MISS expected=guide_read got=guide_read args={"name": "c-modern"}
+       Read the guide about modern C++.

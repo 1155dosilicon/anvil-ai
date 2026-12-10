@@ -1,0 +1,19 @@
+{
+  "model": "deepseek-v4.1-flash",
+  "repeat": 3,
+  "v3": {
+    "ok": 152,
+    "total": 153,
+    "errors": 0,
+    "by_kind": {
+      "explicit": [
+        105,
+        105
+      ],
+      "vague": [
+        47,
+        48
+      ]
+    }
+  }
+}

@@ -1,0 +1,41 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+
+model=qwen3.8-max prompts=51 repeat=3
+
+current: 139/153 (90.8%)  [explicit 98/105  vague 41/48]  errors=0
+  MISS x1 expected=rust_cargo  (explicit) Apply clippy's automatic fixes to the Rust code.
+       got anvil_doctor {"verbose": true}
+  MISS x2 expected=cc_lint_format  (explicit) Fix the formatting of all C++ files in src/.
+       got anvil_doctor {"verbose": true}
+       got lsp_symbols {"query": "", "language": "cpp", "include_external": false}
+  MISS x2 expected=debug_run  (explicit) build/app.exe crashes on start. Debug it and tell me where.
+       got run_program {"program": "build/app.exe"}
+  MISS x2 expected=skill_read  (explicit) Read the guide about modern C++.
+       got skill_list {}
+       got skill_read {"name": "c-modern"}
+  MISS x1 expected=cc_lint_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_lint_format {"tool": "clang-format", "mode": "check", "workspace": ".", "verbose":
+  MISS x1 expected=lsp_references|lsp_call_hierarchy  (vague) Who uses the function `load_config` (src/config.rs line 10)?
+       got lsp_symbols {"query": "load_config"}
+  MISS x1 expected=rust_cargo  (vague) Make the Rust code follow the standard style.
+       got anvil_doctor {"verbose": true}
+  MISS x1 expected=lsp_rename  (vague) Change the name of `parse` to `parse_input` across the codebase (src/lib.rs line 20).
+       got lsp_symbols {"file": "src/lib.rs"}
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}
+
+v2: 145/153 (94.8%)  [explicit 103/105  vague 42/48]  errors=0
+  MISS x2 expected=cc_format  (explicit) Fix the formatting of all C++ files in src/.
+       got anvil_doctor {"verbose": true}
+       got lsp_symbols {"query": "main", "language": "cpp"}
+  MISS x1 expected=cc_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_format {"file": "src/net.cpp", "workspace": ".", "timeout_secs": 120}
+  MISS x1 expected=cc_lint  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_symbols {"file": "src/parser.c"}
+  MISS x2 expected=lsp_rename  (vague) Change the name of `parse` to `parse_input` across the codebase (src/lib.rs line 20).
+       got lsp_hover {"file": "src/lib.rs", "line": 20, "symbol": "parse"}
+  MISS x2 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}

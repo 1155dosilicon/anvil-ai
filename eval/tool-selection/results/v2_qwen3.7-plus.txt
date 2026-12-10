@@ -1,0 +1,25 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+
+model=qwen3.7-plus prompts=51 repeat=3
+
+current: 143/153 (93.5%)  [explicit 102/105  vague 41/48]  errors=0
+  MISS x3 expected=skill_read  (explicit) Read the guide about modern C++.
+       got skill_list {}
+       got skill_read {"name": "c-modern"}
+  MISS x2 expected=debug_run  (vague) The program build/app.exe segfaults somewhere. Find the line that crashes.
+       got run_program {"program": "build/app.exe"}
+  MISS x2 expected=cc_lint_format  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c", "wait_ms": 15000}
+  MISS x3 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}
+
+v2: 150/153 (98.0%)  [explicit 105/105  vague 45/48]  errors=0
+  MISS x1 expected=cc_format  (vague) Clean up the indentation and spacing in src/net.cpp.
+       got cc_format {"file": "src/net.cpp", "workspace": ".", "verbose": true}
+  MISS x1 expected=cc_lint  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c", "wait_ms": 8000}
+  MISS x1 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}

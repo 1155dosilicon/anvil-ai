@@ -1,0 +1,17 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+v3            20   16352    4088  approx chars/4
+
+model=qwen3.8-max prompts=51 repeat=3
+
+v3: 149/153 (97.4%)  [explicit 104/105  vague 45/48]  errors=0
+  MISS x1 expected=rust_cargo  (explicit) Reformat all Rust files with rustfmt.
+       got anvil_doctor {"verbose": true}
+  MISS x1 expected=rust_cargo  (vague) Make the Rust code follow the standard style.
+       got anvil_doctor {"verbose": true}
+  MISS x1 expected=lsp_rename  (vague) Change the name of `parse` to `parse_input` across the codebase (src/lib.rs line 20).
+       got lsp_symbols {"query": "parse"}
+  MISS x1 expected=rust_cargo  (vague) Produce the executable for this Rust project.
+       got anvil_doctor {"verbose": true}

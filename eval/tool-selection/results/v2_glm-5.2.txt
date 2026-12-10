@@ -1,0 +1,18 @@
+set        tools   chars  tokens  method
+current       19   15085    3771  approx chars/4
+proposed      29   20467    5116  approx chars/4
+v2            20   16032    4008  approx chars/4
+
+model=glm-5.2 prompts=51 repeat=3
+
+current: 146/153 (95.4%)  [explicit 101/105  vague 45/48]  errors=0
+  MISS x1 expected=cc_lint_format  (explicit) Fix the formatting of all C++ files in src/.
+       got run_program {"program": "cmd", "args": ["/c", "dir /s /b src\\*.cpp src\\*.cc src\
+  MISS x3 expected=skill_read  (explicit) Read the guide about modern C++.
+       got skill_read {"name": "c-modern"}
+  MISS x3 expected=cc_lint_format  (vague) Look for likely bugs and bad practices in src/parser.c.
+       got lsp_diagnostics {"file": "src/parser.c"}
+
+v2: 151/153 (98.7%)  [explicit 105/105  vague 46/48]  errors=0
+  MISS x2 expected=lsp_code_actions  (vague) Is there an automatic fix for the warning on src/a.rs line 9?
+       got lsp_diagnostics {"file": "src/a.rs"}
