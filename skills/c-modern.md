@@ -11,7 +11,8 @@ description: Build, lint, sanitize and debug C11/C17/C23 on Windows x86_64 with 
    with Clang — standalone or mixed with C/C++). Adds `-Wall -Wextra -g` and
    fix-its automatically, writes `<stem>.exe` alongside the source, and returns
    `output`. For multi-file projects use CMake (`cmake-ninja-debug` skill).
-2. **Lint / format**: `cc_lint_format(tool: "clang-format" | "clang-tidy", mode: "check" | "fix", files: [...])`.
+2. **Lint / format**: `cc_lint(mode: "check" | "fix", files: [...])` runs clang-tidy;
+   `cc_format(mode: "check" | "fix", files: [...])` runs clang-format. `mode` is required.
    `clang-tidy` auto-detects `build/compile_commands.json` (and `build-san/`) and
    uses Anvil's default checks when `.clang-tidy` is absent.
 3. **Run / debug**: `run_program` (supports `stdin`, `env`; reports crashes,

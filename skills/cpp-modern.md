@@ -11,7 +11,8 @@ description: Build, lint, sanitize and debug C++20/23 on Windows x86_64 with Anv
    Injects `-Wall -Wextra -g`, fix-its and `-static` automatically (skipped for
    `sanitizers`/DLLs) and returns `output`. For multiple files use CMake
    (`cmake-ninja-debug` skill).
-2. **Lint / format**: `cc_lint_format(tool: "clang-format" | "clang-tidy", mode: "check" | "fix", files: [...])`.
+2. **Lint / format**: `cc_lint(mode: "check" | "fix", files: [...])` runs clang-tidy;
+   `cc_format(mode: "check" | "fix", files: [...])` runs clang-format. `mode` is required.
    `clang-tidy` auto-finds `build/compile_commands.json` (and `build-san/`) and
    uses Anvil default checks when `.clang-tidy` is absent.
 3. **Test / run / debug**: `cc_test` (supports `sanitizers`, `env`),

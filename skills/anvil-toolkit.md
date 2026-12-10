@@ -18,7 +18,7 @@ Visual Studio Build Tools) with shims in `ANVIL_HOME\bin` and an MCP server
   `llvm-cxxfilt`, `llvm-cov`, `llvm-profdata`, `llvm-lib`, `llvm-dlltool`,
   `gendef`.
 - **Prefer MCP tools over shell commands** for building, testing, linting,
-  running and debugging (`rust_cargo`, `cc_build`, `cc_test`, `cc_lint_format`,
+  running and debugging (`rust_cargo`, `cc_build`, `cc_test`, `cc_lint`, `cc_format`,
   `run_program`, `debug_run`, `lsp_*`): they return compact `summary`,
   structured 1-based `diagnostics` (with `fixes`), crash/missing-DLL decoding
   and built executable paths (`output`/`executables`), omitting raw stdout/stderr

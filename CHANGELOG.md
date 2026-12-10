@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0
+MCP tool names and descriptions tuned for tool selection by AI agents, measured with a new eval (`eval/tool-selection`, 51 prompts x 3 runs on 6 models): 92.0% -> 97.6% correct tool + arguments, for about 7% more `tools/list` tokens.
+- **Breaking renames (`anvil-mcp`):** agents and configs must use the new names; the old ones are gone (no aliases).
+  | 0.5.x | 0.6.0 |
+  | :--- | :--- |
+  | `skill_list` | `guide_list` (payload key `skills` -> `guides`) |
+  | `skill_read` | `guide_read` |
+  | `cc_lint_format(tool: "clang-tidy")` | `cc_lint` |
+  | `cc_lint_format(tool: "clang-format")` | `cc_format` |
+- **`cc_lint` / `cc_format`:** `mode` (`check` or `fix`) is now required. Models asked to "reformat" or "fix" often omitted it and silently got a check.
+- **`guide_read`:** `name` is an enum of the embedded guide names and the description gives each guide's topic; models used to guess `c-modern` for C++.
+- **Descriptions:** `run_program`/`debug_run`, `lsp_hover`/`lsp_type_definition`, `lsp_diagnostics`/`lsp_code_actions` and `cc_lint` now say when to use the tool instead of its neighbour.
+- **Tests:** the `tools/list` size guard rises from 18,000 to 18,500 bytes; new checks for unique tool names, removed names, the `guide_read` enum, required `mode`, and a live `cc_format` check -> fix -> check round trip.
+- **Docs & skills:** README, `templates/AGENTS.md`, MCP `instructions` and the `anvil-toolkit`, `c-modern` and `cpp-modern` skills use the new names.
 ## 0.5.4
 
 MCP tool calls now fail fast with actionable errors on guessed parameter names and missing workspaces, instead of silently ignoring them or returning raw OS errors.

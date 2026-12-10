@@ -40,7 +40,7 @@ Otherwise report `errors[]` to the user.
   server `anvil mcp` + skills). Through MCP, build with `rust_cargo`
   (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt`/`cached_crates`) or
   `cc_build` (Clang/NASM, CMake+Ninja, or Makefile; returns `output`/`executables`),
-  lint/format C/C++ with `cc_lint_format`, test with `rust_cargo(test)` / `cc_test`,
+  lint C/C++ with `cc_lint` and format with `cc_format` (`mode`: `check`/`fix`), test with `rust_cargo(test)` / `cc_test`,
   run with `run_program`, and debug crashes with `debug_run` (breakpoints support
   `ignore N` / `if expr`); read `summary` first, then `diagnostics` (errors
   first, with `fixes`) or `tests.failures`. Use `grep`/`rg` for plain text
