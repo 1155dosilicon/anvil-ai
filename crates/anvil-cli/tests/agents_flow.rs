@@ -96,7 +96,10 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
         doc["configured_agents"],
         json!(["antigravity", "claude", "codex", "siliconflower"])
     );
-    assert_eq!(doc["skills"]["installed"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        doc["skills"]["installed"].as_array().unwrap().len(),
+        anvil_agents::skills::embedded().len()
+    );
     for name in [
         "anvil-toolkit",
         "rust-systems",

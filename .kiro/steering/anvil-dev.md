@@ -48,14 +48,14 @@ cargo doc --workspace --no-deps   # links do rustdoc
 ```
 
 - Rode `cargo fmt` depois de editar Rust. O CI começa por `fmt --check`.
-- Os testes `real_*` de `crates/anvil-mcp/tests/server.rs` usam os toolchains em `ANVIL_HOME` (ou `D:\anvil-home`) e **são pulados em silêncio** quando eles não existem. Para confirmar que rodaram: `cargo test -p anvil-mcp --test server real_ -- --nocapture` e verifique que não aparece `skipping`.
+- Os testes `real_*` de `crates/anvil-mcp/tests/server.rs` usam os toolchains em `ANVIL_HOME` (ou `D:\anvil-home`) e são pulados quando eles não existem (o mesmo vale para os `real_*` de `crates/anvil-lsp/tests/bridge.rs` e para `cc_build_supports_makefile_via_mingw32_make`). Para exigir que rodem, defina `ANVIL_REQUIRE_REAL=1`: aí o teste falha em vez de pular. Exemplo: `$env:ANVIL_REQUIRE_REAL='1'; cargo test -p anvil-mcp --test server real_; Remove-Item Env:ANVIL_REQUIRE_REAL`.
 - Não deixe `RUSTDOCFLAGS` nem `RUSTFLAGS` definidos no shell antes de `cargo test`. Os testes de `rust_cargo` herdam essas variáveis e falham (por exemplo, `RUSTDOCFLAGS=-D warnings` derruba o teste de `cargo doc`). Use `$env:RUSTDOCFLAGS='-D warnings'; cargo doc ...; Remove-Item Env:RUSTDOCFLAGS`.
 - Não exporte `CARGO_TARGET_DIR`: o rust-analyzer dos testes herda e fica esperando o lock do `cargo test`. Use `--target-dir`.
 
 ## Checklist: adicionar, renomear ou remover uma tool MCP
 
 1. `crates/anvil-mcp/src/tools.rs`: schema em `list_tools`, braço em `call_tool_with` e, se for só leitura, `is_concurrent_read_only`.
-2. Contagem de tools nos testes: `tools.len()` em `tools.rs`, `crates/anvil-mcp/tests/server.rs` e `crates/anvil-cli/tests/mcp_and_bundle.rs`. O limite de bytes do `tools/list` fica em `tools.rs` (procure `tools/list grew too large`).
+2. Contagem de tools: atualize `TOOL_COUNT` em `tools.rs`. Os testes de `tools.rs`, `crates/anvil-mcp/tests/server.rs` e `crates/anvil-cli/tests/mcp_and_bundle.rs` comparam com ela. O limite de bytes do `tools/list` fica em `tools.rs` (procure `tools/list grew too large`).
 3. `INSTRUCTIONS` em `crates/anvil-mcp/src/protocol.rs`.
 4. Docs: tabela de tools e a frase "expõe N tools" no `README.md`, `templates/AGENTS.md` e os skills que citam a tool. Antes de terminar, `git grep` o nome antigo.
 5. `CHANGELOG.md`. Nome removido é breaking: o projeto não mantém aliases.
@@ -64,7 +64,7 @@ cargo doc --workspace --no-deps   # links do rustdoc
 
 1. `skills/<nome>.md` e a entrada em `SOURCES` em `crates/anvil-agents/src/skills.rs`.
 2. `GUIDE_READ_DESC` em `crates/anvil-mcp/src/tools.rs`: um teste exige um tópico `<nome> (...)` por skill.
-3. Contagens fixas em 5: `crates/anvil-mcp/tests/server.rs` (guides, resources, prompts), `crates/anvil-cli/tests/mcp_and_bundle.rs`, `crates/anvil-cli/tests/agents_flow.rs`, `crates/anvil-bundle/src/usb.rs`, e o README ("5 skills canônicas", "Lista os 5 guias").
+3. Os testes contam skills com `anvil_agents::skills::embedded().len()`, então não há número para atualizar no código. Só o README tem a contagem escrita ("5 skills canônicas", "Lista os 5 guias").
 
 ## Release
 

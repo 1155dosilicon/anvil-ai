@@ -8,6 +8,15 @@ use std::time::Duration;
 use anvil_core::InstallLayout;
 use anvil_lsp::{DiagnosticsResult, LanguageKind, LspPool, ServerCommand};
 
+/// Skip a test whose Anvil toolchains are not installed. With `ANVIL_REQUIRE_REAL=1` the test
+/// fails instead, so a run meant to cover the real toolchains cannot pass without running them.
+fn skip_real(test: &str, reason: &str) {
+    if std::env::var_os("ANVIL_REQUIRE_REAL").is_some_and(|v| v == "1") {
+        panic!("{test}: {reason} (ANVIL_REQUIRE_REAL=1 forbids skipping)");
+    }
+    eprintln!("skipping {test}: {reason}");
+}
+
 /// Call `query` until `done` accepts its result (at most 4 times), like an agent
 /// that is told to call again while the language server is still loading.
 fn poll<T>(mut query: impl FnMut() -> T, done: impl Fn(&T) -> bool) -> T {
@@ -679,9 +688,9 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
         .join("bin")
         .join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX));
     if !ra_exe.is_file() {
-        eprintln!(
-            "skipping real_rust_analyzer_reports_unused_variable_diagnostic: {} not found",
-            ra_exe.display()
+        skip_real(
+            "real_rust_analyzer_reports_unused_variable_diagnostic",
+            &format!("{} not found", ra_exe.display()),
         );
         return;
     }
@@ -774,7 +783,10 @@ fn real_servers_rename_code_actions_and_readiness() {
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     };
     if !exe("rust", "rust-analyzer").is_file() || !exe("llvm", "clangd").is_file() {
-        eprintln!("skipping real_servers_rename_code_actions_and_readiness: Anvil toolchains not installed");
+        skip_real(
+            "real_servers_rename_code_actions_and_readiness",
+            "Anvil toolchains not installed",
+        );
         return;
     }
 
@@ -870,7 +882,10 @@ fn real_clangd_cold_rename_covers_every_file() {
         .join("bin")
         .join(format!("clangd{}", std::env::consts::EXE_SUFFIX));
     if !clangd.is_file() {
-        eprintln!("skipping real_clangd_cold_rename_covers_every_file: Anvil toolchains not installed");
+        skip_real(
+            "real_clangd_cold_rename_covers_every_file",
+            "Anvil toolchains not installed",
+        );
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -1138,7 +1153,10 @@ fn real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits() {
         .join("bin")
         .join(format!("clangd{}", std::env::consts::EXE_SUFFIX));
     if !clangd.is_file() {
-        eprintln!("skipping real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits: clangd missing");
+        skip_real(
+            "real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits",
+            "clangd missing",
+        );
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

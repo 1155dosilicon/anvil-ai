@@ -232,7 +232,7 @@ cargo build --release --bin anvil
 ```
 
 Os testes nunca alteram o Registry do Windows nem o `%USERPROFILE%` real — toda a suíte roda isolada via `ANVIL_ENV_SANDBOX`.
-Os testes `real_*` usam a instalação em `ANVIL_HOME` (ou `D:\anvil-home`) e são pulados quando ela não existe; para um diretório de build alternativo use `--target-dir` (um `CARGO_TARGET_DIR` exportado é herdado pelo rust-analyzer dos testes, que fica esperando o lock do `cargo test`).
+Os testes `real_*` usam a instalação em `ANVIL_HOME` (ou `D:\anvil-home`) e são pulados quando ela não existe (com `ANVIL_REQUIRE_REAL=1` eles falham em vez de pular); para um diretório de build alternativo use `--target-dir` (um `CARGO_TARGET_DIR` exportado é herdado pelo rust-analyzer dos testes, que fica esperando o lock do `cargo test`).
 O workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) compila, testa e anexa `anvil-windows-x86_64.exe` como artefato a cada push/PR. Uma tag `v*` igual à versão do `Cargo.toml` publica o [release](https://github.com/1155dosilicon/anvil-ai/releases) com o binário e o `SHA256SUMS`.
 
 ---

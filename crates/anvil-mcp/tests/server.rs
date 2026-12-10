@@ -5,8 +5,18 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anvil_core::{EnvMode, InstallLayout};
+use anvil_mcp::tools::TOOL_COUNT;
 use anvil_mcp::{serve_stdio, ToolRegistry};
 use serde_json::{json, Value};
+
+/// Skip a test whose Anvil toolchains are not installed. With `ANVIL_REQUIRE_REAL=1` the test
+/// fails instead, so a run meant to cover the real toolchains cannot pass without running them.
+fn skip_real(test: &str, reason: &str) {
+    if std::env::var_os("ANVIL_REQUIRE_REAL").is_some_and(|v| v == "1") {
+        panic!("{test}: {reason} (ANVIL_REQUIRE_REAL=1 forbids skipping)");
+    }
+    eprintln!("skipping {test}: {reason}");
+}
 
 fn run_session(registry: &ToolRegistry, requests: &[Value]) -> Vec<Value> {
     let mut input = String::new();
@@ -94,7 +104,7 @@ fn handshake_tools_list_skills_doctor_and_errors() {
     assert_eq!(responses[1]["id"], 2);
 
     let tools = by_id(3)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), TOOL_COUNT);
     for name in [
         "lsp_diagnostics",
         "lsp_implementation",
@@ -122,8 +132,9 @@ fn handshake_tools_list_skills_doctor_and_errors() {
 
     let (guide_list, err) = parse_tool_payload(by_id(4));
     assert!(!err);
-    assert_eq!(guide_list["count"], 5);
-    assert_eq!(guide_list["guides"].as_array().unwrap().len(), 5);
+    let skill_count = anvil_agents::skills::embedded().len();
+    assert_eq!(guide_list["count"], skill_count);
+    assert_eq!(guide_list["guides"].as_array().unwrap().len(), skill_count);
 
     let (skill_doc, err) = parse_tool_payload(by_id(5));
     assert!(!err);
@@ -728,10 +739,11 @@ fn skills_are_exposed_as_resources_and_prompts() {
     let caps = &r[0]["result"]["capabilities"];
     assert!(caps["resources"].is_object() && caps["prompts"].is_object(), "{caps}");
     assert!(r[0]["result"]["instructions"].as_str().unwrap().contains("debug_run"));
-    assert_eq!(r[1]["result"]["resources"].as_array().unwrap().len(), 5);
+    let skill_count = anvil_agents::skills::embedded().len();
+    assert_eq!(r[1]["result"]["resources"].as_array().unwrap().len(), skill_count);
     assert_eq!(r[2]["result"]["contents"][0]["mimeType"], "text/markdown");
     assert!(r[2]["result"]["contents"][0]["text"].as_str().unwrap().len() > 200);
-    assert_eq!(r[3]["result"]["prompts"].as_array().unwrap().len(), 5);
+    assert_eq!(r[3]["result"]["prompts"].as_array().unwrap().len(), skill_count);
     assert_eq!(r[4]["result"]["messages"][0]["role"], "user");
     assert_eq!(r[5]["error"]["code"], -32002);
 }
@@ -876,7 +888,10 @@ fn real_cc_build_test_run_and_debug_loop() {
     let clangxx = layout.toolchain_dir("llvm").join("bin").join("clang++.exe");
     let cmake = layout.toolchain_dir("build-tools").join("bin").join("cmake.exe");
     if !clangxx.is_file() || !cmake.is_file() {
-        eprintln!("skipping real_cc_build_test_run_and_debug_loop: Anvil toolchains not installed");
+        skip_real(
+            "real_cc_build_test_run_and_debug_loop",
+            "Anvil toolchains not installed",
+        );
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -1144,7 +1159,10 @@ fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
     let cmake = layout.toolchain_dir("build-tools").join("bin").join("cmake.exe");
     let nasm = layout.toolchain_dir("build-tools").join("bin").join("nasm.exe");
     if !clangxx.is_file() || !cmake.is_file() || !nasm.is_file() {
-        eprintln!("skipping real_nasm_sanitizers_env_debug_and_lsp_upgrades: Anvil toolchains not installed");
+        skip_real(
+            "real_nasm_sanitizers_env_debug_and_lsp_upgrades",
+            "Anvil toolchains not installed",
+        );
         return;
     }
 
@@ -1476,7 +1494,10 @@ fn cc_build_supports_makefile_via_mingw32_make() {
         .join("bin")
         .join(format!("mingw32-make{}", std::env::consts::EXE_SUFFIX));
     if !make.is_file() {
-        eprintln!("skipping cc_build_supports_makefile_via_mingw32_make: mingw32-make not installed");
+        skip_real(
+            "cc_build_supports_makefile_via_mingw32_make",
+            "mingw32-make not installed",
+        );
         return;
     }
 

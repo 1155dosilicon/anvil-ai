@@ -22,6 +22,10 @@ const MAX_WORKSPACE_SYMBOLS: usize = 50;
 /// Default byte cap on `rust-analyzer/expandMacro` output (full output with `verbose: true`).
 const MAX_MACRO_EXPANSION_BYTES: usize = 16_000;
 
+/// Number of tools [`ToolRegistry::list_tools`] returns. Tests in other crates compare against it,
+/// so adding or removing a tool changes only this number (a unit test below checks it).
+pub const TOOL_COUNT: usize = 20;
+
 struct RankedSymbols {
     symbols: Vec<anvil_lsp::SymbolItem>,
     /// Matches outside the workspace that were left out.
@@ -1856,7 +1860,11 @@ mod tests {
         // Schemas expose all new tools and parameters.
         let tools = registry.list_tools();
         let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
-        assert_eq!(tools.len(), 20, "expected 20 MCP tools");
+        assert_eq!(
+            tools.len(),
+            TOOL_COUNT,
+            "update TOOL_COUNT after adding or removing a tool"
+        );
         for old in ["cc_lint_format", "skill_list", "skill_read"] {
             assert!(!tools.iter().any(|t| t["name"] == old), "{old} was renamed in 0.6.0");
         }

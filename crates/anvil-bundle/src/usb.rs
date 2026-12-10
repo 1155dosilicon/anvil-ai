@@ -745,7 +745,7 @@ mod tests {
 
         let init = init_usb(&usb, Some(&fake_exe)).unwrap();
         assert_eq!(init.templates_written.len(), 3);
-        assert_eq!(init.skills_written.len(), 5);
+        assert_eq!(init.skills_written.len(), embedded_skills().len());
         assert_eq!(init.binaries_copied, vec!["anvil.exe"]);
         assert!(usb.join("AGENTS.md").is_file());
         assert!(usb.join("skills").join("rust-systems.md").is_file());
