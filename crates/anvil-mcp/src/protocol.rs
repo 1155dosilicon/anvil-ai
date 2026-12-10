@@ -4,7 +4,7 @@
 //! `notifications/cancelled` can stop a long build and `notifications/progress`
 //! can be streamed back (when the client sends a `progressToken`). Read-only
 //! calls (such as parallel `lsp_*` queries) execute concurrently up to
-//! [`MAX_CONCURRENT_READS`], while mutating/build/run tools act as strict FIFO
+//! `MAX_CONCURRENT_READS`, while mutating/build/run tools act as strict FIFO
 //! barriers (`ping` is answered at once).
 
 use std::collections::VecDeque;
@@ -235,7 +235,7 @@ fn notification_method(raw: &str) -> Option<String> {
 /// Run the MCP stdio loop reading line-delimited JSON-RPC from `reader` and writing responses to `writer`.
 ///
 /// Read-only `tools/call` requests (e.g. `lsp_hover`, `lsp_references`, `lsp_definition`) execute
-/// concurrently up to [`MAX_CONCURRENT_READS`]; mutating/build/run tools act as strict FIFO barriers.
+/// concurrently up to `MAX_CONCURRENT_READS`; mutating/build/run tools act as strict FIFO barriers.
 pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,

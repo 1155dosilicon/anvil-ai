@@ -27,7 +27,7 @@ pub fn dispatch_multicall() -> Option<Result<i32>> {
 /// Determine which managed tool the process was started as.
 ///
 /// On Windows shims are hard links/copies, so the executable's own file name
-/// is authoritative (argv[0] is whatever the parent process chose to pass).
+/// is authoritative (`argv[0]` is whatever the parent process chose to pass).
 fn invoked_tool(argv0: &OsStr) -> Option<&'static ManagedTool> {
     if let Some(name) = std::env::current_exe()
         .ok()
