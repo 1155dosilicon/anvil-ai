@@ -86,6 +86,43 @@ fn topmost_cmake_root(ancestor: &Path) -> PathBuf {
     best.to_path_buf()
 }
 
+/// Directory holding `compile_commands.json` for a C/C++ project rooted at `root`
+/// (the root itself or one of the usual CMake build folders).
+pub(crate) fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
+    for rel in [
+        "",
+        "build",
+        "build-san",
+        "out/build",
+        "build-debug",
+        "build-release",
+        "cmake-build-debug",
+        "cmake-build-release",
+    ] {
+        let dir = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        if dir.join("compile_commands.json").is_file() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Highest consecutive ancestor that still has a `Makefile` (recursive make projects).
+fn topmost_make_root(ancestor: &Path) -> PathBuf {
+    let mut best = ancestor;
+    for higher in ancestor.ancestors().skip(1) {
+        if !higher.join("Makefile").is_file() {
+            break;
+        }
+        best = higher;
+    }
+    best.to_path_buf()
+}
+
 /// Find the best workspace root for a source file (nearest Cargo.toml / CMakeLists.txt / compile_commands.json / .git).
 pub fn discover_workspace_root(file: &Path, fallback: Option<&Path>) -> PathBuf {
     let start = if file.is_dir() {
@@ -132,11 +169,11 @@ pub fn discover_workspace_root(file: &Path, fallback: Option<&Path>) -> PathBuf 
                 if ancestor.join("CMakeLists.txt").is_file() {
                     return topmost_cmake_root(ancestor);
                 }
-                if ancestor.join("compile_commands.json").is_file()
-                    || ancestor.join(".clangd").is_file()
-                    || ancestor.join("build").join("compile_commands.json").is_file()
-                {
+                if ancestor.join(".clangd").is_file() || find_compile_commands_dir(ancestor).is_some() {
                     return ancestor.to_path_buf();
+                }
+                if ancestor.join("Makefile").is_file() {
+                    return topmost_make_root(ancestor);
                 }
             }
             for ancestor in start.ancestors() {
@@ -578,6 +615,29 @@ mod tests {
         let cpp = sub_cpp.join("src").join("main.cpp");
         std::fs::write(&cpp, "int main() {}\n").unwrap();
         assert_eq!(discover_workspace_root(&cpp, None), sub_cpp);
+    }
+
+    #[test]
+    fn cpp_root_found_by_makefile_or_build_folder_compile_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().to_path_buf();
+        // Makefile project with its compile database in `build-san/` (no CMake, no .git).
+        let make_proj = dir.path().join("make_proj");
+        std::fs::create_dir_all(make_proj.join("src")).unwrap();
+        std::fs::create_dir_all(make_proj.join("build-san")).unwrap();
+        std::fs::write(make_proj.join("build-san").join("compile_commands.json"), "[]").unwrap();
+        let c = make_proj.join("src").join("a.c");
+        std::fs::write(&c, "int main(void) { return 0; }\n").unwrap();
+        assert_eq!(discover_workspace_root(&c, Some(&fallback)), make_proj);
+
+        // Recursive make: the topmost consecutive Makefile wins.
+        let rec = dir.path().join("rec");
+        std::fs::create_dir_all(rec.join("lib")).unwrap();
+        std::fs::write(rec.join("Makefile"), "all:\n").unwrap();
+        std::fs::write(rec.join("lib").join("Makefile"), "all:\n").unwrap();
+        let lib_c = rec.join("lib").join("x.c");
+        std::fs::write(&lib_c, "int x;\n").unwrap();
+        assert_eq!(discover_workspace_root(&lib_c, Some(&fallback)), rec);
     }
 
     #[test]

@@ -1171,7 +1171,12 @@ pub fn run_cc_build(
             cached_linker_flags.as_deref(),
             &mut warnings,
         ));
-        cfg_args.extend(cmake_flag_init_args(&req.extra_args, &sanitizers, had_cached_sanitizer));
+        cfg_args.extend(cmake_flag_init_args(
+            &req.extra_args,
+            &sanitizers,
+            had_cached_sanitizer,
+            &mut warnings,
+        ));
         cfg_args.extend(req.extra_args.iter().cloned());
 
         let mut cfg_cmd = Command::new(&cmake.path);
@@ -1903,20 +1908,38 @@ fn can_skip_cmake_configure(
 /// `compile_commands.json` and clangd all report the usual warnings. When `sanitizers`
 /// is non-empty, passes `-fsanitize=... -fno-omit-frame-pointer` explicitly on both
 /// compiler and linker flags; when switching off sanitizers in a cached sanitizer build
-/// dir (`had_cached_sanitizer`), actively clears those cached flags. Skipped when the
-/// caller sets any C/C++ flags variable itself.
-fn cmake_flag_init_args(extra_args: &[String], sanitizers: &[String], had_cached_sanitizer: bool) -> Vec<String> {
-    let user_flags = extra_args.iter().filter_map(|a| cmake_define(a)).any(|(name, _)| {
-        let n = name.to_ascii_uppercase();
-        n.starts_with("CMAKE_C_FLAGS") || n.starts_with("CMAKE_CXX_FLAGS")
-    });
+/// dir (`had_cached_sanitizer`), actively clears those cached flags. Seeding is skipped
+/// when the caller sets any C/C++ flags variable itself; the explicit sanitizer/clear
+/// flags only yield to the exact `CMAKE_<LANG>_FLAGS` the caller sets (a warning is
+/// added when that drops the sanitizer instrumentation).
+fn cmake_flag_init_args(
+    extra_args: &[String],
+    sanitizers: &[String],
+    had_cached_sanitizer: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let defines: Vec<(String, &str)> = extra_args
+        .iter()
+        .filter_map(|a| cmake_define(a))
+        .map(|(name, value)| (name.to_ascii_uppercase(), value))
+        .collect();
+    let user_flags = defines
+        .iter()
+        .any(|(n, _)| n.starts_with("CMAKE_C_FLAGS") || n.starts_with("CMAKE_CXX_FLAGS"));
+    // Last `-D` wins in CMake, and `extra_args` are appended after these arguments.
+    let user_lang_flags = |var: &str| defines.iter().rev().find(|(n, _)| n == var).map(|(_, v)| *v);
     if !sanitizers.is_empty() {
         let san = format!("-fsanitize={}", sanitizers.join(","));
+        let flags = format!("{} {san} -fno-omit-frame-pointer", DEFAULT_CC_FLAGS.join(" "));
         let mut out = Vec::new();
-        if !user_flags {
-            let flags = format!("{} {san} -fno-omit-frame-pointer", DEFAULT_CC_FLAGS.join(" "));
-            out.push(format!("-DCMAKE_C_FLAGS={flags}"));
-            out.push(format!("-DCMAKE_CXX_FLAGS={flags}"));
+        for var in ["CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS"] {
+            match user_lang_flags(var) {
+                None => out.push(format!("-D{var}={flags}")),
+                Some(v) if !v.contains("-fsanitize=") => warnings.push(format!(
+                    "extra_args sets {var} without `{san}`: that code is not instrumented; add `{san} -fno-omit-frame-pointer` to it"
+                )),
+                Some(_) => {}
+            }
         }
         if !extra_args.iter().any(|a| a.contains("CMAKE_EXE_LINKER_FLAGS")) {
             out.push(format!("-DCMAKE_EXE_LINKER_FLAGS={san}"));
@@ -1928,10 +1951,11 @@ fn cmake_flag_init_args(extra_args: &[String], sanitizers: &[String], had_cached
     }
     if had_cached_sanitizer {
         let mut out = Vec::new();
-        if !user_flags {
-            let flags = DEFAULT_CC_FLAGS.join(" ");
-            out.push(format!("-DCMAKE_C_FLAGS={flags}"));
-            out.push(format!("-DCMAKE_CXX_FLAGS={flags}"));
+        let flags = DEFAULT_CC_FLAGS.join(" ");
+        for var in ["CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS"] {
+            if user_lang_flags(var).is_none() {
+                out.push(format!("-D{var}={flags}"));
+            }
         }
         if !extra_args.iter().any(|a| a.contains("CMAKE_SHARED_LINKER_FLAGS")) {
             out.push("-DCMAKE_SHARED_LINKER_FLAGS=".into());
@@ -3068,27 +3092,49 @@ mod tests {
     #[test]
     fn cmake_seeds_warning_flags_unless_user_sets_flags() {
         let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
-        let seeded = cmake_flag_init_args(&[], &[], false);
+        let mut w = Vec::new();
+        let seeded = cmake_flag_init_args(&[], &[], false, &mut w);
         assert_eq!(seeded.len(), 2);
         assert!(
             seeded[1].starts_with("-DCMAKE_CXX_FLAGS_INIT=-Wall -Wextra"),
             "{seeded:?}"
         );
-        assert!(cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS=-O2"]), &[], false).is_empty());
-        assert!(cmake_flag_init_args(&s(&["-DCMAKE_C_FLAGS_DEBUG:STRING=-g3"]), &[], false).is_empty());
-        assert_eq!(cmake_flag_init_args(&s(&["-DBUILD_TESTING=ON"]), &[], false).len(), 2);
-        let san_flags = cmake_flag_init_args(&[], &s(&["address", "undefined"]), false);
+        assert!(cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS=-O2"]), &[], false, &mut w).is_empty());
+        assert!(cmake_flag_init_args(&s(&["-DCMAKE_C_FLAGS_DEBUG:STRING=-g3"]), &[], false, &mut w).is_empty());
+        assert_eq!(
+            cmake_flag_init_args(&s(&["-DBUILD_TESTING=ON"]), &[], false, &mut w).len(),
+            2
+        );
+        let san_flags = cmake_flag_init_args(&[], &s(&["address", "undefined"]), false, &mut w);
         assert!(san_flags.iter().any(|a| a.contains("-fsanitize=address,undefined")));
         assert!(san_flags
             .iter()
             .any(|a| a == "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"));
+        assert!(w.is_empty(), "{w:?}");
+        // Per-config flags (`CMAKE_CXX_FLAGS_DEBUG`) must not drop the sanitizer instrumentation.
+        let san_debug = cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS_DEBUG=-g3"]), &s(&["address"]), false, &mut w);
+        assert!(san_debug
+            .iter()
+            .any(|a| a.starts_with("-DCMAKE_C_FLAGS=") && a.contains("-fsanitize=address")));
+        assert!(san_debug
+            .iter()
+            .any(|a| a.starts_with("-DCMAKE_CXX_FLAGS=") && a.contains("-fsanitize=address")));
+        assert!(w.is_empty(), "{w:?}");
+        // An explicit `CMAKE_CXX_FLAGS` without `-fsanitize=` wins, but is reported.
+        let san_user = cmake_flag_init_args(&s(&["-DCMAKE_CXX_FLAGS=-O2"]), &s(&["address"]), false, &mut w);
+        assert!(san_user.iter().any(|a| a.starts_with("-DCMAKE_C_FLAGS=")));
+        assert!(!san_user.iter().any(|a| a.starts_with("-DCMAKE_CXX_FLAGS=")));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("CMAKE_CXX_FLAGS"), "{w:?}");
+        w.clear();
         // Clearing cached sanitizers resets C/CXX/SHARED flags explicitly (not just `_INIT`).
-        let cleared = cmake_flag_init_args(&[], &[], true);
+        let cleared = cmake_flag_init_args(&[], &[], true, &mut w);
         assert!(cleared.iter().any(|a| a.starts_with("-DCMAKE_C_FLAGS=-Wall")));
         assert!(cleared.iter().any(|a| a.starts_with("-DCMAKE_CXX_FLAGS=-Wall")));
         assert!(cleared.iter().any(|a| a == "-DCMAKE_SHARED_LINKER_FLAGS="));
+        let cleared_debug = cmake_flag_init_args(&s(&["-DCMAKE_C_FLAGS_DEBUG=-g3"]), &[], true, &mut w);
+        assert!(cleared_debug.iter().any(|a| a.starts_with("-DCMAKE_C_FLAGS=-Wall")));
         // And `cmake_static_args` replaces a cached `-fsanitize=` linker flag when switching off sanitizers.
-        let mut w = Vec::new();
         assert_eq!(
             cmake_static_args(None, false, &[], Some("-fsanitize=address"), &mut w),
             s(&["-DCMAKE_EXE_LINKER_FLAGS=-static"])

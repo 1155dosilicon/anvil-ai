@@ -20,8 +20,8 @@ use crate::edit::{
 };
 use crate::error::{LspError, Result};
 use crate::types::{
-    attach_location_snippets, discover_workspace_root, read_line_snippet, CallDirection, CallHierarchyEntry,
-    CallHierarchyResult, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+    attach_location_snippets, discover_workspace_root, find_compile_commands_dir, read_line_snippet, CallDirection,
+    CallHierarchyEntry, CallHierarchyResult, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
 };
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -930,29 +930,6 @@ fn detect_workspace_language(root: &Path) -> Option<LanguageKind> {
         || find_compile_commands_dir(root).is_some()
     {
         return Some(LanguageKind::Cpp);
-    }
-    None
-}
-
-fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
-    for rel in [
-        "",
-        "build",
-        "build-san",
-        "out/build",
-        "build-debug",
-        "build-release",
-        "cmake-build-debug",
-        "cmake-build-release",
-    ] {
-        let dir = if rel.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(rel)
-        };
-        if dir.join("compile_commands.json").is_file() {
-            return Some(dir);
-        }
     }
     None
 }

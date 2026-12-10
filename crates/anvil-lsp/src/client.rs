@@ -796,6 +796,13 @@ impl LspClient {
             SyncState::Reopened(v) => Some(v),
             _ => None,
         };
+        // Version the server currently has for this document. An earlier request (hover,
+        // references, ...) may already have sent `didChange` or `didClose` + `didOpen`, so a
+        // stored publish can predate it even when this sync reports `Unchanged`.
+        let current_version = {
+            let docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+            docs.get(&key).map(|d| d.version)
+        };
 
         let expected_flycheck = {
             let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
@@ -852,7 +859,17 @@ impl LspClient {
                     // When we did `didClose` + `didOpen(version=v)`, ignore the intermediate
                     // unversioned/empty `publishDiagnostics` emitted by `didClose` itself.
                     Some(v) => *seq > prev_seq && (*pub_ver == Some(v) || (!self.is_clangd && pub_ver.is_none())),
-                    None => !needs_fresh || *seq > prev_seq,
+                    None => {
+                        // A versioned publish for an older version is stale. clangd always
+                        // versions its publishes; its unversioned one is the empty list it sends
+                        // on `didClose`, so it is never fresh.
+                        let version_ok = match (*pub_ver, current_version) {
+                            (Some(p), Some(cur)) => p >= cur,
+                            (None, Some(_)) => !self.is_clangd,
+                            (_, None) => true,
+                        };
+                        version_ok && (!needs_fresh || *seq > prev_seq)
+                    }
                 };
                 if fresh {
                     return Ok(DiagnosticsResult {
@@ -1411,8 +1428,12 @@ impl LspClient {
             }
             let now = Instant::now();
             if now >= deadline {
-                let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-                pending.remove(&id);
+                {
+                    let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.remove(&id);
+                }
+                // Stop the server from computing an answer nobody will read.
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
                 return Err(LspError::Timeout {
                     method: method.to_string(),
                     timeout_ms: total_timeout.as_millis() as u64,
@@ -1677,12 +1698,17 @@ fn is_cpp_header(path: &Path) -> bool {
 fn scan_cpp_headers(root: &Path) -> HashMap<String, (Option<std::time::SystemTime>, u64)> {
     const MAX_DEPTH: usize = 6;
     const MAX_HEADERS: usize = 2000;
+    // Runs on every synced request: bound the walk when the root is a large folder
+    // (e.g. the fallback workspace is the user's home directory).
+    const MAX_DIRS: usize = 4000;
     let mut out = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut dirs_visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
-        if out.len() >= MAX_HEADERS || depth > MAX_DEPTH {
+        if out.len() >= MAX_HEADERS || depth > MAX_DEPTH || dirs_visited >= MAX_DIRS {
             continue;
         }
+        dirs_visited += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -1696,7 +1722,8 @@ fn scan_cpp_headers(root: &Path) -> HashMap<String, (Option<std::time::SystemTim
                 let name = entry.file_name();
                 let name_lossy = name.to_string_lossy();
                 if depth < MAX_DEPTH
-                    && name != ".git"
+                    && !name_lossy.starts_with('.')
+                    && !name_lossy.eq_ignore_ascii_case("AppData")
                     && name != "target"
                     && name != "node_modules"
                     && name != "CMakeFiles"

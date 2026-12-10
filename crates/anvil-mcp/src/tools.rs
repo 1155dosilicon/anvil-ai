@@ -732,7 +732,8 @@ impl ToolRegistry {
             tool: tool.to_string(),
             mode: str_arg(args, "mode").unwrap_or("check").to_string(),
             files,
-            build_dir: str_arg(args, "build_dir").map(str::to_string),
+            // Resolve here: the working directory may be the file's folder, not the project root.
+            build_dir: str_arg(args, "build_dir").map(|bd| self.absolute_if(bd, args).display().to_string()),
             timeout: timeout_arg(args, 120),
         };
         match run_cc_lint_format(&self.layout, &req, ctx) {

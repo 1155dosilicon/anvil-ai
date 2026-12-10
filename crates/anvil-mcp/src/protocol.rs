@@ -331,6 +331,9 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
 
         let finish_one =
             |fin: FinishedCall, in_flight: &mut Vec<InFlightCall>, writer: &Shared<'_, W>| -> io::Result<()> {
+                // The worker sends all of its progress before `fin`, so flushing here guarantees no
+                // `notifications/progress` for this call is written after its response (MCP spec).
+                flush_progress(&progress_rx, in_flight, writer)?;
                 if let Some(pos) = in_flight.iter().position(|c| c.id == fin.id) {
                     in_flight.remove(pos);
                 }

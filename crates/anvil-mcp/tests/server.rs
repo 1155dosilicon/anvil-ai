@@ -772,6 +772,35 @@ fn tool_calls_can_be_cancelled_and_report_progress() {
 }
 
 #[test]
+fn no_progress_notification_follows_its_call_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let calls: Vec<Value> = (1..=3)
+        .map(|id| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_program","_meta":{"progressToken":format!("tok{id}")},"arguments":{"program": system32("PING.EXE"), "args":["-n","2","127.0.0.1"]}}})
+        })
+        .collect();
+    let r = run_session(&registry, &calls);
+    for id in 1..=3 {
+        let token = format!("tok{id}");
+        let response = r
+            .iter()
+            .position(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("no response for {id}: {r:?}"));
+        assert!(
+            r[response + 1..]
+                .iter()
+                .all(|m| m["params"]["progressToken"] != token.as_str()),
+            "progress for {token} written after its response: {r:?}"
+        );
+    }
+}
+
+#[test]
 fn queued_tool_call_cancelled_before_start_is_skipped() {
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("should_not_exist.txt");

@@ -322,6 +322,126 @@ fn main() {
     );
 }
 
+#[test]
+fn clangd_diagnostics_after_header_reopen_by_another_request_wait_for_new_version() {
+    // Mock clangd: publishes versioned diagnostics 600 ms after each `didOpen`, and an
+    // unversioned empty list right after `didClose` (like the real server).
+    const MOCK_CLANGD_SRC: &str = r##"
+use std::io::{self, BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex};
+
+fn read_msg<R: BufRead>(r: &mut R) -> Option<String> {
+    let mut len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line).ok()? == 0 { return None; }
+        let t = line.trim_end();
+        if t.is_empty() { if len.is_some() { break; } continue; }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Content-Length") { len = v.trim().parse().ok(); }
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn write_msg(out: &Arc<Mutex<io::Stdout>>, json: &str) {
+    let mut o = out.lock().unwrap();
+    let _ = write!(o, "Content-Length: {}\r\n\r\n{}", json.len(), json);
+    let _ = o.flush();
+}
+
+fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    if let Some(r) = rest.strip_prefix('"') {
+        let end = r.find('"')?;
+        Some(&r[..end])
+    } else {
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+}
+
+fn main() {
+    let out = Arc::new(Mutex::new(io::stdout()));
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    while let Some(msg) = read_msg(&mut reader) {
+        let method = field(&msg, "method").unwrap_or("").to_string();
+        let id = if msg.contains("\"id\":") { field(&msg, "id").map(str::to_string) } else { None };
+        match method.as_str() {
+            "initialize" => write_msg(&out, &format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"serverInfo\":{{\"name\":\"clangd\"}},\"capabilities\":{{\"hoverProvider\":true}}}}}}",
+                id.unwrap()
+            )),
+            "textDocument/didOpen" => {
+                let uri = field(&msg, "uri").unwrap().to_string();
+                let version = field(&msg, "version").unwrap().to_string();
+                let out = Arc::clone(&out);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    write_msg(&out, &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"version\":{version},\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":1}}}},\"severity\":1,\"message\":\"err v{version}\"}}]}}}}"
+                    ));
+                });
+            }
+            "textDocument/didClose" => {
+                let uri = field(&msg, "uri").unwrap().to_string();
+                write_msg(&out, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[]}}}}"
+                ));
+            }
+            "textDocument/hover" => write_msg(&out, &format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"contents\":\"ok\"}}}}",
+                id.unwrap()
+            )),
+            "exit" => break,
+            _ => {
+                if let Some(id) = id {
+                    write_msg(&out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+                }
+            }
+        }
+    }
+}
+"##;
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = compile_rust_bin(tmp.path(), "mock_clangd_reopen", MOCK_CLANGD_SRC);
+    let ws = tmp.path().join("proj");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("CMakeLists.txt"), "project(x)\n").unwrap();
+    let header = ws.join("a.hpp");
+    let main_cpp = ws.join("main.cpp");
+    std::fs::write(&header, "int foo();\n").unwrap();
+    std::fs::write(&main_cpp, "#include \"a.hpp\"\nint main() { return foo(); }\n").unwrap();
+
+    let pool = LspPool::new(InstallLayout::new(tmp.path().join("anvil")), Some(ws.clone())).with_server_override(
+        LanguageKind::Cpp,
+        ServerCommand {
+            program: mock,
+            args: Vec::new(),
+            env: Vec::new(),
+        },
+    );
+    let first = pool.diagnostics(&main_cpp, Some(Duration::from_secs(10))).unwrap();
+    assert!(first.complete, "{first:?}");
+    assert_eq!(first.items.len(), 1, "{first:?}");
+    assert_eq!(first.items[0].message, "err v1");
+
+    // Header edit + an unrelated request reopens main.cpp (didClose + didOpen v2).
+    std::fs::write(&header, "int foo(int x);\n").unwrap();
+    pool.hover(&main_cpp, 2, 20).unwrap();
+    let after = pool.diagnostics(&main_cpp, Some(Duration::from_secs(10))).unwrap();
+    assert!(after.complete, "{after:?}");
+    assert_eq!(after.items.len(), 1, "stale empty didClose publish returned: {after:?}");
+    assert_eq!(after.items[0].message, "err v2");
+    pool.shutdown_all();
+}
+
 const MOCK_RA_FLYCHECK_SRC: &str = r#"
 use std::io::{self, BufRead, BufReader, Write};
 use std::thread;

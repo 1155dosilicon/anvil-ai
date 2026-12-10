@@ -1205,6 +1205,9 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     let mut frames: Vec<Frame> = Vec::new();
     let mut in_vars = false;
     let mut last_bp_spec: Option<String> = None;
+    // Breakpoints LLDB reported as pending (`Breakpoint N: no locations`) and ones that later resolved.
+    let mut pending_ids: Vec<(u32, String)> = Vec::new();
+    let mut resolved_ids: Vec<u32> = Vec::new();
     for line in &lines {
         let t = line.trim();
         if t.starts_with("(lldb) ") {
@@ -1221,10 +1224,21 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
         }
         if t.contains("no locations (pending)") || t.contains("Unable to resolve breakpoint to any actual locations") {
             let label = last_bp_spec.clone().unwrap_or_else(|| t.to_string());
+            if let Some(id) = lldb_bp_number(t.strip_prefix("Breakpoint ").unwrap_or("")) {
+                pending_ids.push((id, label.clone()));
+            }
             if !out.unresolved_breakpoints.contains(&label) {
                 out.unresolved_breakpoints.push(label);
             }
             continue;
+        }
+        // A pending breakpoint resolves later, e.g. when the DLL holding its code loads.
+        if let Some(id) = t
+            .split_once("location added to breakpoint ")
+            .or_else(|| t.split_once("locations added to breakpoint "))
+            .and_then(|(_, rest)| lldb_bp_number(rest))
+        {
+            resolved_ids.push(id);
         }
         if t.starts_with("Process ") && (t.contains(" launched") || t.contains(" stopped")) {
             out.launched = true;
@@ -1236,6 +1250,9 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             continue;
         }
         if let Some((_, reason)) = t.split_once("stop reason = ") {
+            if let Some(id) = reason.trim().strip_prefix("breakpoint ").and_then(lldb_bp_number) {
+                resolved_ids.push(id);
+            }
             out.stop_reason = Some(reason.trim().to_string());
             continue;
         }
@@ -1252,7 +1269,19 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
         }
     }
     out.backtrace = frames;
+    let resolved_labels: Vec<&String> = pending_ids
+        .iter()
+        .filter(|(id, _)| resolved_ids.contains(id))
+        .map(|(_, label)| label)
+        .collect();
+    out.unresolved_breakpoints.retain(|l| !resolved_labels.contains(&l));
     out
+}
+
+/// Leading breakpoint number of `"3: ..."`, `"3.1 ..."` or `"3"`.
+fn lldb_bp_number(s: &str) -> Option<u32> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
 }
 
 #[cfg(test)]
@@ -1596,6 +1625,24 @@ mod tests {
             unresolved.unresolved_breakpoints,
             vec!["missing_fn".to_string(), r"C:\my dir\foo.cpp:42".to_string()]
         );
+
+        // Pending breakpoints in a DLL resolve once it loads and must not be reported.
+        let late = parse_lldb(concat!(
+            "(lldb) breakpoint set --file \"mylib.cpp\" --line 10\n",
+            "Breakpoint 1: no locations (pending).\n",
+            "WARNING:  Unable to resolve breakpoint to any actual locations.\n",
+            "(lldb) breakpoint set --name \"later_fn\"\n",
+            "Breakpoint 2: no locations (pending).\n",
+            "(lldb) breakpoint set --name \"never_fn\"\n",
+            "Breakpoint 3: no locations (pending).\n",
+            "(lldb) run\n",
+            "1 location added to breakpoint 2\n",
+            "Process 7 launched: 'x'\n",
+            "Process 7 stopped\n",
+            "* thread #1, stop reason = breakpoint 1.1\n",
+        ));
+        assert_eq!(late.unresolved_breakpoints, vec!["never_fn".to_string()]);
+        assert_eq!(late.stop_reason.as_deref(), Some("breakpoint 1.1"));
     }
 
     #[test]
