@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.3
+
+Five new AI agent adapters (including Gemini CLI), MCP roots, parallel read-only tool calls, first-class sanitizers and NASM win64 builds, richer LSP navigation, and fixes for stale clangd diagnostics and progress ordering.
+
+- **New agent adapters (`anvil-agents`, `anvil-cli`, `anvil-env`):**
+  - Added Cursor (`~/.cursor`), VS Code / GitHub Copilot (`%APPDATA%\Code\User\mcp.json` with `servers` + `type: "stdio"`, `~/.copilot`), Gemini CLI (`~/.gemini/settings.json`, `~/.gemini/skills`), Windsurf (`~/.codeium/windsurf`) and OpenCode (`~/.config/opencode/opencode.json` with `mcp` + `type: "local"`) to `anvil agents detect|setup|remove`, `install` and `doctor`.
+  - Gemini CLI is detected by `settings.json`/`skills` only, so a bare `~/.gemini` shared with Antigravity never triggers it; `$COPILOT_HOME` and `$XDG_CONFIG_HOME` are honoured.
+  - `anvil agents print-config --format vscode|opencode` prints snippets in those layouts.
+- **MCP protocol (`anvil-mcp`):**
+  - Read-only `tools/call` requests run concurrently (up to 8) behind a FIFO barrier for mutating calls; negotiates the latest supported protocol (`2025-06-18`).
+  - Supports `roots/list` and `notifications/roots/list_changed`; client roots drive workspace resolution and the LSP pool.
+  - Stricter argument validation (`string_vec_checked`, `env_map_checked`) and `null` `arguments` handling.
+  - Pending `notifications/progress` are flushed before a call's response, so no progress arrives after its result (MCP spec).
+- **Build, test & debug tools (`anvil-mcp`):**
+  - `cc_build`: direct NASM win64 assembly (standalone, mixed with C/C++, and `-c`), Makefile projects via `mingw32-make`, and `sanitizers` (`address`, `undefined`) routed to `build-san/` with a clean cache reset.
+  - `env` maps on `rust_cargo`, `cc_build`, `cc_test`, `run_program` and `debug_run`; `rust_cargo` gains `clippy_fix` and `cached_crates`.
+  - `debug_run`: `stdin`, breakpoint `ignore N` / `if expr` modifiers, LLDB argument quoting fix, and `unresolved_breakpoints` (pending breakpoints that later resolve, e.g. in a DLL, are no longer reported).
+  - `cc_lint_format`: `timeout_secs`, workspace near the file, and a relative `build_dir` is now resolved against the project instead of the file's folder.
+  - CMake sanitizer builds: per-config `CMAKE_<LANG>_FLAGS_*` in `extra_args` no longer drop the `-fsanitize=` compile flags; an explicit `CMAKE_<LANG>_FLAGS` without them adds a warning.
+- **LSP bridge (`anvil-lsp`):**
+  - New `lsp_implementation`, `lsp_type_definition` and `lsp_call_hierarchy` (external stdlib/deps filtered); symbol/occurrence lookup on a line, source snippets on locations, batch `lsp_diagnostics(files)`.
+  - Resyncs other open documents, closes deleted files, reloads `Cargo.toml` manifests, rescans C/C++ headers, refreshes clangd when `compile_commands.json` changes, and sets `CARGO_NET_OFFLINE` for rust-analyzer.
+  - clangd diagnostics only accept a publish for the document's current version: a hover/references/rename that reopened the file no longer makes `lsp_diagnostics` return the empty `didClose` list as complete.
+  - `$/cancelRequest` is sent on cancellation and on timeout; `Disconnected` errors include the server's stderr tail.
+  - C/C++ root discovery recognises `Makefile` projects and compile databases in `build-san/`, `out/build/`, `build-debug/` and similar; the per-request header scan is bounded and skips hidden folders and `AppData`.
+- **Docs & skills:** README, `templates/AGENTS.md` and the built-in skills cover the new agents and tools; rustdoc intra-doc links fixed.
+
 ## 0.5.2
 
 Leaner MCP payloads and skills for AI agents, faster incremental CMake builds, `cargo doc` diagnostics, and Windows metadata/registration polish.
