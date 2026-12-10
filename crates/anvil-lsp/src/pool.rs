@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
+use anvil_env::net::cargo_offline_env;
 use anvil_env::tools::{find_real_tool, managed_tool};
 
 use serde::Serialize;
@@ -107,7 +108,9 @@ fn describe_action(index: usize, a: &Value) -> CodeActionItem {
 /// Manages live `rust-analyzer` and `clangd` instances across workspaces.
 pub struct LspPool {
     layout: InstallLayout,
-    default_workspace: Option<PathBuf>,
+    default_workspace: RwLock<Option<PathBuf>>,
+    /// Additional client workspace roots (e.g. from MCP `roots/list`) allowed by edit policy.
+    extra_roots: RwLock<Vec<PathBuf>>,
     overrides: HashMap<LanguageKind, ServerCommand>,
     clients: Mutex<HashMap<(LanguageKind, String), PoolEntry>>,
     idle_timeout: Duration,
@@ -120,7 +123,8 @@ impl LspPool {
     pub fn new(layout: InstallLayout, default_workspace: Option<PathBuf>) -> Self {
         Self {
             layout,
-            default_workspace,
+            default_workspace: RwLock::new(default_workspace),
+            extra_roots: RwLock::new(Vec::new()),
             overrides: HashMap::new(),
             clients: Mutex::new(HashMap::new()),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -128,6 +132,22 @@ impl LspPool {
             req_timeout: DEFAULT_REQ_TIMEOUT,
             ready_wait: DEFAULT_READY_WAIT,
         }
+    }
+
+    /// Update the active workspace roots (e.g. from MCP `roots/list`).
+    /// The first root becomes the default workspace when non-empty.
+    pub fn set_roots(&self, roots: Vec<PathBuf>, fallback_workspace: Option<PathBuf>) {
+        let primary = roots.first().cloned().or(fallback_workspace);
+        if let Ok(mut guard) = self.default_workspace.write() {
+            *guard = primary;
+        }
+        if let Ok(mut guard) = self.extra_roots.write() {
+            *guard = roots;
+        }
+    }
+
+    fn current_default_workspace(&self) -> Option<PathBuf> {
+        self.default_workspace.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Override the server command for a language (used in tests or custom setups).
@@ -212,7 +232,8 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<DiagnosticsResult> {
         check_cancel(cancel)?;
-        let abs = resolve_file(file, self.default_workspace.as_deref())?;
+        let default_ws = self.current_default_workspace();
+        let abs = resolve_file(file, default_ws.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         let client = self.client_for(kind, &root)?;
         let default_wait = match kind {
@@ -225,7 +246,8 @@ impl LspPool {
     /// Why the language server for `file` cannot answer completely yet (`None` = ready
     /// or not started). Never starts a server.
     pub fn busy(&self, file: &Path) -> Option<String> {
-        let abs = resolve_file(file, self.default_workspace.as_deref()).ok()?;
+        let default_ws = self.current_default_workspace();
+        let abs = resolve_file(file, default_ws.as_deref()).ok()?;
         let (kind, root) = self.classify_file(&abs).ok()?;
         self.existing_client(kind, &root)?.busy()
     }
@@ -286,7 +308,14 @@ impl LspPool {
     /// agent is working on (a loose file outside any project has no other root).
     fn edit_policy(&self, client: &LspClient, file: &Path) -> EditPolicy {
         let mut roots = client.edit_roots();
-        roots.extend(self.default_workspace.iter().cloned());
+        roots.extend(self.current_default_workspace());
+        roots.extend(
+            self.extra_roots
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
         roots.extend(file.parent().map(Path::to_path_buf));
         let mut unique: Vec<PathBuf> = Vec::new();
         for r in roots {
@@ -298,7 +327,8 @@ impl LspPool {
     }
 
     fn file_client(&self, file: &Path) -> Result<(PathBuf, Arc<LspClient>)> {
-        let abs = resolve_file(file, self.default_workspace.as_deref())?;
+        let default_ws = self.current_default_workspace();
+        let abs = resolve_file(file, default_ws.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         let client = self.client_for(kind, &root)?;
         Ok((abs, client))
@@ -334,7 +364,8 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<ExpandedMacro>> {
         check_cancel(cancel)?;
-        let abs = resolve_file(file, self.default_workspace.as_deref())?;
+        let default_ws = self.current_default_workspace();
+        let abs = resolve_file(file, default_ws.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         if kind != LanguageKind::Rust {
             return Err(LspError::Invalid(
@@ -732,7 +763,8 @@ impl LspPool {
         let kind = LanguageKind::from_path(abs_file).ok_or_else(|| LspError::UnsupportedFile {
             path: abs_file.to_path_buf(),
         })?;
-        let root = discover_workspace_root(abs_file, self.default_workspace.as_deref());
+        let default_ws = self.current_default_workspace();
+        let root = discover_workspace_root(abs_file, default_ws.as_deref());
         Ok((kind, root))
     }
 
@@ -743,7 +775,7 @@ impl LspPool {
     ) -> Result<(LanguageKind, PathBuf)> {
         let root = workspace
             .map(Path::to_path_buf)
-            .or_else(|| self.default_workspace.clone())
+            .or_else(|| self.current_default_workspace())
             .or_else(|| std::env::current_dir().ok())
             .ok_or_else(|| LspError::InvalidPath("cannot determine workspace directory".into()))?;
         let root = std::path::absolute(&root).unwrap_or(root);
@@ -814,12 +846,15 @@ impl LspPool {
             return Ok(over.clone());
         }
         let tool_name = kind.server_tool();
-        let program = managed_tool(tool_name)
-            .and_then(|t| find_real_tool(&self.layout, t))
-            .or_else(|| find_on_path(tool_name))
-            .ok_or_else(|| LspError::ServerNotFound {
+        let mut from_anvil = false;
+        let program = if let Some(p) = managed_tool(tool_name).and_then(|t| find_real_tool(&self.layout, t)) {
+            from_anvil = true;
+            p
+        } else {
+            find_on_path(tool_name).ok_or_else(|| LspError::ServerNotFound {
                 server: tool_name.to_string(),
-            })?;
+            })?
+        };
 
         let mut args = Vec::new();
         if kind == LanguageKind::Cpp {
@@ -829,7 +864,12 @@ impl LspPool {
             }
         }
 
-        let env = ToolEnv::for_layout(&self.layout).vars;
+        let mut env = ToolEnv::for_layout(&self.layout).vars;
+        if kind == LanguageKind::Rust && from_anvil {
+            if let Some((k, v)) = cargo_offline_env(&self.layout, &[std::ffi::OsString::from("metadata")]) {
+                env.push((k, v));
+            }
+        }
         Ok(ServerCommand { program, args, env })
     }
 }
@@ -991,5 +1031,60 @@ mod tests {
         std::fs::write(san.join("build-san").join("compile_commands.json"), "[]").unwrap();
         assert_eq!(find_compile_commands_dir(&san), Some(san.join("build-san")));
         assert_eq!(detect_workspace_language(&san), Some(LanguageKind::Cpp));
+    }
+
+    #[test]
+    fn rust_analyzer_gets_cargo_net_offline_when_offline_cache_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(tmp.path().join("anvil"));
+        let ra = layout
+            .toolchain_dir("rust")
+            .join("bin")
+            .join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(ra.parent().unwrap()).unwrap();
+        std::fs::write(&ra, b"").unwrap();
+        let cache_dir = layout.root().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status_file = cache_dir.join("net-status");
+        std::fs::write(&status_file, format!("offline {now}")).unwrap();
+
+        let pool = LspPool::new(layout.clone(), None);
+        if std::env::var_os("CARGO_NET_OFFLINE").is_none() && std::env::var_os("ANVIL_OFFLINE").is_none() {
+            let cmd = pool
+                .resolve_server_command(LanguageKind::Rust, tmp.path(), None)
+                .unwrap();
+            assert!(
+                cmd.env.iter().any(|(k, v)| k == "CARGO_NET_OFFLINE" && v == "true"),
+                "expected CARGO_NET_OFFLINE=true for offline rust-analyzer: {:?}",
+                cmd.env
+            );
+            std::fs::write(&status_file, format!("online {now}")).unwrap();
+            let cmd = pool
+                .resolve_server_command(LanguageKind::Rust, tmp.path(), None)
+                .unwrap();
+            assert!(
+                !cmd.env.iter().any(|(k, _)| k == "CARGO_NET_OFFLINE"),
+                "online rust-analyzer must not force CARGO_NET_OFFLINE: {:?}",
+                cmd.env
+            );
+        }
+    }
+
+    #[test]
+    fn set_roots_updates_default_workspace_and_falls_back_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let init = tmp.path().join("init");
+        let r1 = tmp.path().join("r1");
+        let r2 = tmp.path().join("r2");
+        let pool = LspPool::new(InstallLayout::new(tmp.path().join("anvil")), Some(init.clone()));
+        assert_eq!(pool.current_default_workspace(), Some(init.clone()));
+        pool.set_roots(vec![r1.clone(), r2.clone()], Some(init.clone()));
+        assert_eq!(pool.current_default_workspace(), Some(r1));
+        pool.set_roots(Vec::new(), Some(init.clone()));
+        assert_eq!(pool.current_default_workspace(), Some(init));
     }
 }

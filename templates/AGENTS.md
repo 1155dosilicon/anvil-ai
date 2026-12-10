@@ -35,12 +35,14 @@ Otherwise report `errors[]` to the user.
   crates that are already cached (serde, tokio, clap, anyhow, windows-sys,
   regex, rusqlite, egui/eframe, ...) - an uncached crate fails to resolve.
 - Guides: `anvil skills list` then `anvil skills read <name>`.
-- Agents (Claude, Codex, Antigravity, SiliconFlower) are configured by
-  step 1 automatically (MCP server `anvil mcp` + skills). Through MCP, build
-  with `rust_cargo` (`check`/`build`/`test`/`clippy`/`doc`/`fmt`) or `cc_build`
-  (returns `output`/`executables`), lint/format C/C++ with `cc_lint_format`,
-  test with `rust_cargo(test)` / `cc_test`, run with `run_program`, and debug
-  crashes with `debug_run`; read `summary` first, then `diagnostics` (errors
+- Agents (Claude, Codex, Antigravity, SiliconFlower, Cursor, VS Code/Copilot,
+  Gemini CLI, Windsurf, OpenCode) are configured by step 1 automatically (MCP
+  server `anvil mcp` + skills). Through MCP, build with `rust_cargo`
+  (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt`/`cached_crates`) or
+  `cc_build` (Clang/NASM, CMake+Ninja, or Makefile; returns `output`/`executables`),
+  lint/format C/C++ with `cc_lint_format`, test with `rust_cargo(test)` / `cc_test`,
+  run with `run_program`, and debug crashes with `debug_run` (breakpoints support
+  `ignore N` / `if expr`); read `summary` first, then `diagnostics` (errors
   first, with `fixes`) or `tests.failures`. Use `grep`/`rg` for plain text
   search and `lsp_*` for types, `expand_macro`, references and rename. Check
   with `anvil agents detect --json`.

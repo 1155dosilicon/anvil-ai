@@ -24,9 +24,11 @@ Visual Studio Build Tools) with shims in `ANVIL_HOME\bin` and an MCP server
   and built executable paths (`output`/`executables`), omitting raw stdout/stderr
   unless needed (`verbose: true` restores raw output, `command` and full
   transcripts). All build/test/run/debug tools accept `env`; `cc_build`/`cc_test`
-  support first-class `sanitizers` (`address`, `undefined`) and direct NASM
-  (`win64`) assembly; `debug_run` accepts `stdin` and reports `unresolved_breakpoints`.
-  Check `tools/list` for exact parameters.
+  support first-class `sanitizers` (`address`, `undefined`), `Makefile`
+  (`mingw32-make`) and direct NASM (`win64`) assembly; `rust_cargo` supports
+  `clippy_fix` and `cached_crates` (inspect offline cache); `debug_run` accepts
+  `stdin`, conditional/ignore-count breakpoints (`file:line ignore N if expr`)
+  and reports `unresolved_breakpoints`. Check `tools/list` for exact parameters.
 - **LSP vs text search**: use fast local grep/`rg` for plain text lookups; use
   `lsp_*` for types, `expand_macro`, semantic definitions/implementations/type
   definitions/references/call hierarchy (with source snippets), code actions and
@@ -62,9 +64,9 @@ anvil doctor --smoke-test --json          # ok:true; "failed" in smoke_tests is 
 .\anvil.exe install --yes --json          # idempotent install/repair/update from USB; verifies SHA-256
 .\anvil.exe install --refresh --yes --json # update binary, shims, skills, registry and state.json in place (no USB)
 anvil env | Invoke-Expression             # load ANVIL_HOME\bin in current PowerShell (or open a new terminal)
-anvil agents detect --json                # detected/configured agents (siliconflower, claude, codex, antigravity)
+anvil agents detect --json                # detected/configured agents (siliconflower, claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode)
 anvil agents setup --yes --json           # configure MCP + skills (backs up modified files to ANVIL_HOME\backups\)
-anvil agents print-config --format json   # MCP snippet for other clients
+anvil agents print-config --format json   # MCP snippet for other clients (`json`, `toml`, `vscode`, `opencode`)
 anvil agents remove --yes --json          # remove only Anvil entries/skills
 anvil skills sync --json                  # refresh managed skills across detected agents
 anvil uninstall --yes --json              # remove Anvil (add --keep-agents to keep agent configs)

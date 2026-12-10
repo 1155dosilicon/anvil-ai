@@ -21,6 +21,10 @@ pub struct AgentPaths {
     pub siliconflower_data_dir: Option<PathBuf>,
     /// `$CODEX_HOME` override.
     pub codex_home: Option<PathBuf>,
+    /// `$COPILOT_HOME` override.
+    pub copilot_home: Option<PathBuf>,
+    /// `$XDG_CONFIG_HOME` override (OpenCode).
+    pub xdg_config_home: Option<PathBuf>,
 }
 
 fn env_dir(key: &str) -> Option<PathBuf> {
@@ -45,6 +49,8 @@ impl AgentPaths {
             appdata: home.join("AppData").join("Roaming"),
             siliconflower_data_dir: None,
             codex_home: None,
+            copilot_home: None,
+            xdg_config_home: None,
             home,
         }
     }
@@ -58,6 +64,8 @@ impl AgentPaths {
             appdata,
             siliconflower_data_dir: env_dir("SILICONFLOWER_DATA_DIR"),
             codex_home: env_dir("CODEX_HOME"),
+            copilot_home: env_dir("COPILOT_HOME"),
+            xdg_config_home: env_dir("XDG_CONFIG_HOME"),
             home,
         })
     }
@@ -98,6 +106,39 @@ impl AgentPaths {
     pub fn gemini_config_dir(&self) -> PathBuf {
         self.home.join(".gemini").join("config")
     }
+
+    /// `~/.gemini` (Gemini CLI global config/skills root).
+    pub fn gemini_cli_dir(&self) -> PathBuf {
+        self.home.join(".gemini")
+    }
+
+    /// `~/.cursor` (Cursor global MCP and skills root).
+    pub fn cursor_dir(&self) -> PathBuf {
+        self.home.join(".cursor")
+    }
+
+    /// `%APPDATA%\Code\User` (VS Code user configuration directory).
+    pub fn vscode_user_dir(&self) -> PathBuf {
+        self.appdata.join("Code").join("User")
+    }
+
+    /// `~/.copilot` (GitHub Copilot CLI config and global skills root; `$COPILOT_HOME` overrides).
+    pub fn copilot_dir(&self) -> PathBuf {
+        self.copilot_home.clone().unwrap_or_else(|| self.home.join(".copilot"))
+    }
+
+    /// `~/.codeium/windsurf` (Windsurf global MCP and skills root).
+    pub fn windsurf_dir(&self) -> PathBuf {
+        self.home.join(".codeium").join("windsurf")
+    }
+
+    /// `~/.config/opencode` (OpenCode global config and skills root; `$XDG_CONFIG_HOME` overrides).
+    pub fn opencode_dir(&self) -> PathBuf {
+        self.xdg_config_home
+            .clone()
+            .unwrap_or_else(|| self.home.join(".config"))
+            .join("opencode")
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +156,12 @@ mod tests {
             p.codex_dir(),
             p.antigravity_dir(),
             p.shared_agents_dir(),
+            p.gemini_cli_dir(),
+            p.cursor_dir(),
+            p.vscode_user_dir(),
+            p.copilot_dir(),
+            p.windsurf_dir(),
+            p.opencode_dir(),
         ] {
             assert!(path.starts_with(root), "{}", path.display());
         }

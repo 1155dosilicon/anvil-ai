@@ -6,8 +6,9 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
 
 ## MCP workflow (prefer over shell)
 
-1. `rust_cargo`: `check` -> `clippy` -> `test` -> `fmt_check`/`fmt` -> `doc` -> `build`
-   (pass `env: {"RUST_BACKTRACE": "1", ...}` when needed).
+1. `rust_cargo`: `check` -> `clippy` / `clippy_fix` -> `test` -> `fmt_check`/`fmt`
+   -> `doc` -> `build` (pass `env: {"RUST_BACKTRACE": "1", ...}` when needed;
+   use `cached_crates` with optional `package` filter to inspect offline crates).
    Read `summary`, then `diagnostics` (`label`, `notes`, `fixes`) or `tests.failures`.
    Fix the first compiler error first; errors are prioritized ahead of warnings.
 2. `build` returns built binary paths in `output` (or `executables`); pass them
@@ -28,9 +29,11 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
 - Anvil bundles an offline crates cache (common crates like `serde`, `tokio`,
   `clap`, `windows-sys`, `egui`/`eframe`, `reqwest`, `rusqlite`, plus locked
   deps of registered projects). When crates.io is unreachable, Cargo and
-  `rust_cargo` switch to offline mode automatically (`ANVIL_OFFLINE=1` forces
-  it). A missing crate fails with "no matching package" -> pick a cached crate
-  or version already in `Cargo.lock`.
+  `rust_cargo` (and `rust-analyzer`) switch to offline mode automatically
+  (`ANVIL_OFFLINE=1` forces it). Query available cached crates/versions upfront
+  with `rust_cargo(action: "cached_crates", package: "serde")`. A missing crate
+  fails with "no matching package" -> pick a cached crate or version already in
+  `Cargo.lock`.
 - If `rustup` is installed, CLI `cargo +toolchain` and projects with
   `rust-toolchain(.toml)` delegate to `rustup` (`ANVIL_IGNORE_RUST_TOOLCHAIN=1`
   keeps Anvil). MCP `rust_cargo` always uses Anvil's toolchain and warns.

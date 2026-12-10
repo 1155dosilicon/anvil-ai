@@ -795,7 +795,10 @@ mod tests {
             report.warnings
         );
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["agents"]["agents"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            json["agents"]["agents"].as_array().unwrap().len(),
+            anvil_agents::AgentId::ALL.len()
+        );
     }
 
     #[test]

@@ -805,3 +805,293 @@ fn real_clangd_cold_rename_covers_every_file() {
     }
     pool.shutdown_all();
 }
+
+const SYNC_MOCK_LSP_SRC: &str = r#"
+use std::io::{self, BufRead, BufReader, Write};
+use std::fs::OpenOptions;
+
+fn read_msg<R: BufRead>(r: &mut R) -> Option<String> {
+    let mut len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = r.read_line(&mut line).ok()?;
+        if n == 0 { return None; }
+        let t = line.trim_end_matches(&['\r', '\n'][..]);
+        if t.is_empty() {
+            if len.is_some() { break; }
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                len = v.trim().parse().ok();
+            }
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn write_msg<W: Write>(w: &mut W, json: &str) {
+    let _ = write!(w, "Content-Length: {}\r\n\r\n{}", json.len(), json);
+    let _ = w.flush();
+}
+
+fn extract_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_id(json: &str) -> Option<String> {
+    let needle = "\"id\":";
+    let start = json.find(needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 { None } else { Some(rest[..end].to_string()) }
+}
+
+fn log_event(log_path: &str, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn main() {
+    let log_path = std::env::args().nth(1).unwrap();
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut seq = 0u64;
+
+    while let Some(msg) = read_msg(&mut reader) {
+        let method = extract_str(&msg, "method").unwrap_or_default();
+        let id = extract_id(&msg);
+        match method.as_str() {
+            "initialize" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"serverInfo\":{{\"name\":\"rust-analyzer\"}},\"capabilities\":{{\"hoverProvider\":true,\"workspaceSymbolProvider\":true}}}}}}"
+                    ));
+                    write_msg(&mut out, "{\"jsonrpc\":\"2.0\",\"method\":\"experimental/serverStatus\",\"params\":{\"quiescent\":true}}");
+                    write_msg(&mut out, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"rust-analyzer/flycheck/0\",\"value\":{\"kind\":\"begin\",\"title\":\"flycheck\"}}}");
+                    write_msg(&mut out, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"rust-analyzer/flycheck/0\",\"value\":{\"kind\":\"end\"}}}");
+                }
+            }
+            "textDocument/didOpen" => {
+                let uri = extract_str(&msg, "uri").unwrap_or_default();
+                log_event(&log_path, &format!("didOpen {uri}"));
+            }
+            "textDocument/didChange" => {
+                let uri = extract_str(&msg, "uri").unwrap_or_default();
+                log_event(&log_path, &format!("didChange {uri}"));
+            }
+            "textDocument/didClose" => {
+                let uri = extract_str(&msg, "uri").unwrap_or_default();
+                log_event(&log_path, &format!("didClose {uri}"));
+            }
+            "textDocument/didSave" => {
+                let uri = extract_str(&msg, "uri").unwrap_or_default();
+                seq += 1;
+                log_event(&log_path, &format!("didSave {uri}"));
+                write_msg(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{{\"token\":\"rust-analyzer/flycheck/{seq}\",\"value\":{{\"kind\":\"begin\",\"title\":\"flycheck\"}}}}}}"));
+                write_msg(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[]}}}}"));
+                write_msg(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{{\"token\":\"rust-analyzer/flycheck/{seq}\",\"value\":{{\"kind\":\"end\"}}}}}}"));
+            }
+            "workspace/didChangeWatchedFiles" => {
+                log_event(&log_path, &format!("watched {msg}"));
+            }
+            "rust-analyzer/reloadWorkspace" => {
+                log_event(&log_path, "reloadWorkspace");
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":\"ok\"}}}}"
+                    ));
+                }
+            }
+            "shutdown" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+                }
+            }
+            "exit" => break,
+            _ => {}
+        }
+    }
+}
+"#;
+
+#[test]
+fn resyncs_other_open_docs_closes_deleted_files_and_reloads_cargo_toml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_bin = compile_rust_bin(tmp.path(), "sync_mock_lsp", SYNC_MOCK_LSP_SRC);
+    let log_file = tmp.path().join("events.log");
+
+    let ws = tmp.path().join("crate_sync");
+    let member = ws.join("crates").join("sub");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(member.join("src")).unwrap();
+    let cargo_toml = ws.join("Cargo.toml");
+    std::fs::write(
+        &cargo_toml,
+        "[workspace]\nmembers = [\"crates/sub\"]\n[package]\nname = \"crate_sync\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let member_toml = member.join("Cargo.toml");
+    std::fs::write(&member_toml, "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n").unwrap();
+    let member_lib = member.join("src").join("lib.rs");
+    std::fs::write(&member_lib, "pub fn sub_fn() -> i32 { 1 }\n").unwrap();
+    let lib_rs = ws.join("src").join("lib.rs");
+    let main_rs = ws.join("src").join("main.rs");
+    let extra_rs = ws.join("src").join("extra.rs");
+    std::fs::write(&lib_rs, "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+    std::fs::write(&extra_rs, "pub fn e() {}\n").unwrap();
+
+    let pool = LspPool::new(InstallLayout::new(tmp.path().join("anvil")), Some(ws.clone())).with_server_override(
+        LanguageKind::Rust,
+        ServerCommand {
+            program: mock_bin,
+            args: vec![log_file.display().to_string()],
+            env: Vec::new(),
+        },
+    );
+
+    // Open lib.rs and extra.rs via hover.
+    assert!(pool.hover(&lib_rs, 1, 1).unwrap().is_some());
+    assert!(pool.hover(&extra_rs, 1, 1).unwrap().is_some());
+
+    // Externally edit lib.rs, delete extra.rs, and edit root + never-opened member Cargo.toml.
+    std::fs::write(&lib_rs, "pub fn a() -> i32 { 2 }\n").unwrap();
+    std::fs::remove_file(&extra_rs).unwrap();
+    std::fs::write(
+        &cargo_toml,
+        "[workspace]\nmembers = [\"crates/sub\"]\n[package]\nname = \"crate_sync\"\nversion = \"0.2.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(&member_toml, "[package]\nname = \"sub\"\nversion = \"0.2.0\"\n").unwrap();
+
+    // Querying a *different* file (main.rs) must resync lib.rs, close extra.rs, and reload both manifests.
+    let diags = pool.diagnostics(&main_rs, Some(Duration::from_secs(5))).unwrap();
+    assert!(diags.complete);
+    // Also verify first query into member crate doesn't spuriously re-open/duplicate.
+    assert!(pool.hover(&member_lib, 1, 1).unwrap().is_some());
+    pool.shutdown_all();
+
+    let events = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        events.contains("didChange ") && events.contains("lib.rs"),
+        "expected didChange for modified lib.rs:\n{events}"
+    );
+    assert!(
+        events.contains("didClose ") && events.contains("extra.rs"),
+        "expected didClose for deleted extra.rs:\n{events}"
+    );
+    assert!(
+        events.contains("watched ") && events.contains("Cargo.toml") && events.contains("crates/sub/Cargo.toml"),
+        "expected didChangeWatchedFiles for root and member Cargo.toml:\n{events}"
+    );
+    assert!(
+        events.contains("reloadWorkspace"),
+        "expected rust-analyzer/reloadWorkspace after Cargo.toml edit:\n{events}"
+    );
+}
+
+#[test]
+fn real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits() {
+    let anvil_home = std::env::var_os("ANVIL_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("anvil")))
+        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
+    let layout = InstallLayout::new(&anvil_home);
+    let clangd = layout
+        .toolchain_dir("llvm")
+        .join("bin")
+        .join(format!("clangd{}", std::env::consts::EXE_SUFFIX));
+    if !clangd.is_file() {
+        eprintln!("skipping real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits: clangd missing");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("hdr_refresh");
+    std::fs::create_dir_all(&ws).unwrap();
+    let open_hdr = ws.join("open_hdr.hpp");
+    let unopened_hdr = ws.join("unopened_hdr.hpp");
+    let main_cpp = ws.join("main.cpp");
+    let other_cpp = ws.join("other.cpp");
+    std::fs::write(&open_hdr, "inline int foo(int x) { return x + 1; }\n").unwrap();
+    std::fs::write(&unopened_hdr, "inline int bar(int x) { return x + 2; }\n").unwrap();
+    std::fs::write(
+        &main_cpp,
+        "#include \"open_hdr.hpp\"\n#include \"unopened_hdr.hpp\"\nint main() { return foo(1) + bar(2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &other_cpp,
+        "#include \"unopened_hdr.hpp\"\nint helper() { return bar(3); }\n",
+    )
+    .unwrap();
+    let dir = ws.display().to_string().replace('\\', "/");
+    std::fs::write(
+        ws.join("compile_commands.json"),
+        format!(
+            "[{{\"directory\": \"{dir}\", \"file\": \"main.cpp\", \"arguments\": [\"clang++\", \"-c\", \"main.cpp\"]}},\n \
+              {{\"directory\": \"{dir}\", \"file\": \"other.cpp\", \"arguments\": [\"clang++\", \"-c\", \"other.cpp\"]}}]\n"
+        ),
+    )
+    .unwrap();
+
+    let pool = LspPool::new(layout, Some(ws));
+    // Open `open_hdr.hpp`, `main.cpp`, and `other.cpp` (keep `unopened_hdr.hpp` unopened).
+    let d0 = pool.diagnostics(&open_hdr, Some(Duration::from_secs(8))).unwrap();
+    assert!(d0.complete && d0.items.is_empty(), "{d0:?}");
+    let d1 = pool.diagnostics(&main_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(d1.complete && d1.items.is_empty(), "{d1:?}");
+    let d1_other = pool.diagnostics(&other_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(d1_other.complete && d1_other.items.is_empty(), "{d1_other:?}");
+    // Repeated diagnostics on unchanged main.cpp must also complete promptly.
+    let d1b = pool.diagnostics(&main_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(d1b.complete && d1b.items.is_empty(), "{d1b:?}");
+
+    // 1. Edit the open header externally to break foo()'s arity -> main.cpp diagnostics must immediately report an error.
+    std::fs::write(&open_hdr, "inline int foo(int x, int y) { return x + y; }\n").unwrap();
+    let d2 = pool.diagnostics(&main_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(d2.complete, "{d2:?}");
+    assert!(
+        d2.items.iter().any(|d| d.severity == "error"),
+        "expected clangd error after open header edit: {d2:?}"
+    );
+    // Restore open header -> error must clear.
+    std::fs::write(&open_hdr, "inline int foo(int x) { return x + 1; }\n").unwrap();
+    let d3 = pool.diagnostics(&main_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(
+        d3.complete && d3.items.is_empty(),
+        "expected clean after restore: {d3:?}"
+    );
+
+    // 2. Edit the UNOPENED header externally -> BOTH main.cpp and other.cpp must detect the broken call.
+    std::fs::write(&unopened_hdr, "inline int bar(int x, int y) { return x + y; }\n").unwrap();
+    let d4 = pool.diagnostics(&main_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(d4.complete, "{d4:?}");
+    assert!(
+        d4.items.iter().any(|d| d.severity == "error"),
+        "expected clangd error on main.cpp after unopened header edit: {d4:?}"
+    );
+    let d5 = pool.diagnostics(&other_cpp, Some(Duration::from_secs(8))).unwrap();
+    assert!(d5.complete, "{d5:?}");
+    assert!(
+        d5.items.iter().any(|d| d.severity == "error"),
+        "expected clangd error on other.cpp after unopened header edit: {d5:?}"
+    );
+
+    pool.shutdown_all();
+}

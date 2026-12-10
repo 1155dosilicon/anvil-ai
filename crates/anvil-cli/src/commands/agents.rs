@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anvil_agents::{
-    detect_all, generic_snippet, parse_agent_list, remove_agent, setup_agent, Action, AgentContext, AgentId,
-    AgentReport, ConfigFormat, RemoveOptions, Selection, SetupOptions,
+    detect_all, generic_snippet_with_layout, parse_agent_list, remove_agent, setup_agent, Action, AgentContext,
+    AgentId, AgentReport, ConfigFormat, JsonLayout, RemoveOptions, Selection, SetupOptions,
 };
 use anvil_core::paths::resolve_existing_install_dir;
 use anvil_core::{EnvMode, InstallLayout, InstallState};
@@ -32,7 +32,7 @@ pub fn context(dest: Option<&Path>) -> Result<AgentContext> {
     Ok(AgentContext::new(&EnvMode::from_process_env(), layout)?)
 }
 
-pub const NONE_DETECTED: &str = "no supported AI agent detected (SiliconFlower, Claude, Codex, Antigravity); \
+pub const NONE_DETECTED: &str = "no supported AI agent detected (SiliconFlower, Claude, Codex, Antigravity, Cursor, VS Code, Gemini CLI, Windsurf, OpenCode); \
      use `anvil agents setup --all` to configure all of them anyway, or `anvil agents print-config` \
      for a snippet to paste into any MCP client";
 
@@ -264,13 +264,15 @@ fn remove(args: &AgentsRemoveArgs) -> Result<Outcome> {
 
 fn print_config(args: &PrintConfigArgs) -> Result<Outcome> {
     let ctx = context(args.dest.as_deref())?;
-    let format = match args.format {
-        ConfigFormatArg::Json => ConfigFormat::Json,
-        ConfigFormatArg::Toml => ConfigFormat::Toml,
+    let (format, layout) = match args.format {
+        ConfigFormatArg::Json => (ConfigFormat::Json, JsonLayout::McpServers),
+        ConfigFormatArg::Toml => (ConfigFormat::Toml, JsonLayout::McpServers),
+        ConfigFormatArg::Vscode => (ConfigFormat::Json, JsonLayout::Servers),
+        ConfigFormatArg::Opencode => (ConfigFormat::Json, JsonLayout::OpenCode),
     };
     Ok(Outcome {
         json: None,
-        human: generic_snippet(format, &ctx.entry()?),
+        human: generic_snippet_with_layout(format, layout, &ctx.entry()?),
         exit_code: 0,
     })
 }

@@ -10,11 +10,13 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anvil_lsp::uri_to_path;
 use serde_json::{json, Value};
 
 use crate::toolchain::CallContext;
@@ -28,14 +30,18 @@ const SKILL_URI_PREFIX: &str = "anvil://skills/";
 const MAX_LINE_BYTES: usize = 64 << 20;
 /// Maximum concurrent read-only `tools/call` executions allowed in flight.
 const MAX_CONCURRENT_READS: usize = 8;
+/// Prefix used for server-initiated `roots/list` JSON-RPC request IDs.
+const ROOTS_REQ_ID_PREFIX: &str = "anvil-roots-";
+/// Brief grace period to let a client answer `roots/list` before dispatching queued tool calls.
+const ROOTS_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 /// Sent in `initialize`: how an agent should drive this server.
-pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, NASM, LLDB, clangd, rust-analyzer). \
-All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against the workspace. \
-Loop: build with rust_cargo (check/build/test/clippy/doc/fmt + `env`) or cc_build (direct Clang/NASM or CMake+Ninja; supports `sanitizers`, `env`, returns output/executables, auto-refreshes clangd), lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program (`env`), debug crashes with debug_run (supports `stdin`, `env`, `unresolved_breakpoints`). \
+pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, Make, NASM, LLDB, clangd, rust-analyzer). \
+All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against active MCP roots or the workspace. \
+Loop: build with rust_cargo (check/build/test/clippy/clippy_fix/doc/fmt/cached_crates + `env`) or cc_build (direct Clang/NASM, CMake+Ninja, or Makefile; supports `sanitizers`, `env`, returns output/executables, auto-refreshes clangd), lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program (`env`), debug crashes with debug_run (supports `stdin`, `env`, `breakpoints` with `ignore N`/`if expr`, `unresolved_breakpoints`). \
 Read `summary` first, then `diagnostics` (errors prioritized; `label`, `notes`, exact `fixes`) or `tests.failures`. \
 Verbose fields (`command`, raw stdout/stderr, redundant debug transcripts, applied rename edits) are omitted by default (`output_omitted`/`truncated`/`warnings_omitted` flag cuts); pass `verbose: true` to include them. \
-For plain text search use grep/rg; use lsp_* for types, expand_macro, semantic definition/implementation/type_definition/references/call_hierarchy and rename — pass `symbol` on `line` instead of counting `col` (if `indexing` or `complete: false`, call again). Read-only LSP calls run in parallel. Guides: skill_list / skill_read.";
+For plain text search use grep/rg; use lsp_* (`lsp_diagnostics` accepts `file` or `files`) for types, expand_macro, semantic definition/implementation/type_definition/references/call_hierarchy and rename — pass `symbol` on `line` instead of counting `col` (if `indexing` or `complete: false`, call again). Read-only LSP calls run in parallel. Guides: skill_list / skill_read.";
 
 type Shared<'a, W> = Arc<Mutex<&'a mut W>>;
 
@@ -117,6 +123,115 @@ fn cancel_all(in_flight: &[InFlightCall]) {
     }
 }
 
+struct RootsState {
+    client_supports_roots: bool,
+    next_req_seq: u64,
+    last_applied_seq: u64,
+    pending: Option<(Value, Instant)>,
+}
+
+impl RootsState {
+    fn new() -> Self {
+        Self {
+            client_supports_roots: false,
+            next_req_seq: 1,
+            last_applied_seq: 0,
+            pending: None,
+        }
+    }
+
+    fn request_roots<W: Write>(&mut self, writer: &Shared<'_, W>, in_flight: &[InFlightCall]) -> io::Result<()> {
+        let id = Value::String(format!("{ROOTS_REQ_ID_PREFIX}{}", self.next_req_seq));
+        self.next_req_seq += 1;
+        if let Err(e) = write_msg(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "roots/list",
+                "params": {}
+            }),
+        ) {
+            cancel_all(in_flight);
+            return Err(e);
+        }
+        self.pending = Some((id, Instant::now()));
+        Ok(())
+    }
+
+    fn waiting_for_roots(&self, stdin_open: bool) -> bool {
+        stdin_open
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < ROOTS_WAIT_BUDGET)
+    }
+}
+
+/// If `raw` is a JSON-RPC response to one of our server-initiated `roots/list` requests,
+/// apply the returned roots to `registry` and return `true`.
+fn try_handle_roots_response(raw: &str, registry: &ToolRegistry, roots: &mut RootsState) -> bool {
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if msg.get("method").is_some() {
+        return false;
+    }
+    let Some(id) = msg.get("id") else {
+        return false;
+    };
+    let Some(seq) = id
+        .as_str()
+        .and_then(|s| s.strip_prefix(ROOTS_REQ_ID_PREFIX))
+        .and_then(|n| n.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    if roots.pending.as_ref().is_some_and(|(pid, _)| pid == id) {
+        roots.pending = None;
+    }
+    if seq < roots.last_applied_seq {
+        return true;
+    }
+    if let Some(arr) = msg.pointer("/result/roots").and_then(Value::as_array) {
+        roots.last_applied_seq = seq;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for item in arr {
+            if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                if let Some(path) = uri_to_path(uri).filter(|p| p.is_dir()) {
+                    let key = path
+                        .to_string_lossy()
+                        .replace('/', "\\")
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase();
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        registry.set_roots(paths);
+    }
+    true
+}
+
+fn initialize_supports_roots(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw).ok().is_some_and(|m| {
+        m.get("method").and_then(Value::as_str) == Some("initialize")
+            && m.pointer("/params/capabilities/roots").is_some_and(Value::is_object)
+    })
+}
+
+fn notification_method(raw: &str) -> Option<String> {
+    let msg: Value = serde_json::from_str(raw).ok()?;
+    if msg.get("id").is_some() {
+        return None;
+    }
+    msg.get("method").and_then(Value::as_str).map(str::to_string)
+}
+
 /// Run the MCP stdio loop reading line-delimited JSON-RPC from `reader` and writing responses to `writer`.
 ///
 /// Read-only `tools/call` requests (e.g. `lsp_hover`, `lsp_references`, `lsp_definition`) execute
@@ -158,13 +273,18 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
         let mut queue: VecDeque<Incoming> = VecDeque::new();
         let mut in_flight: Vec<InFlightCall> = Vec::new();
         let mut stdin_open = true;
+        let mut roots = RootsState::new();
 
         let handle_incoming_fast = |item: Incoming,
                                     in_flight: &[InFlightCall],
                                     queue: &mut VecDeque<Incoming>,
+                                    roots: &mut RootsState,
                                     writer: &Shared<'_, W>|
          -> io::Result<()> {
             if let Incoming::Line(ref l) = item {
+                if try_handle_roots_response(l, registry, roots) {
+                    return Ok(());
+                }
                 if !in_flight.is_empty() && is_ping(l) {
                     if let Some(resp) = handle_line(l, registry) {
                         if let Err(e) = write_msg(writer, &resp) {
@@ -231,7 +351,7 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
             }
             while stdin_open {
                 match line_rx.try_recv() {
-                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
+                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &mut roots, &writer)?,
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => stdin_open = false,
                 }
@@ -256,6 +376,9 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
                     }
                     Incoming::Line(l) => {
                         if let Some(call) = parse_tool_call(l) {
+                            if roots.waiting_for_roots(stdin_open) {
+                                break;
+                            }
                             let read_only = registry.is_concurrent_read_only(&call.name, &call.args);
                             let can_start = if read_only {
                                 in_flight.len() < MAX_CONCURRENT_READS && in_flight.iter().all(|c| c.is_read_only)
@@ -279,10 +402,23 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
                             let Some(Incoming::Line(line)) = queue.pop_front() else {
                                 unreachable!();
                             };
+                            if initialize_supports_roots(&line) {
+                                roots.client_supports_roots = true;
+                            }
                             if let Some(response) = handle_line(&line, registry) {
                                 if let Err(e) = write_msg(&writer, &response) {
                                     cancel_all(&in_flight);
                                     return Err(e);
+                                }
+                            } else if roots.client_supports_roots {
+                                match notification_method(&line).as_deref() {
+                                    Some("notifications/initialized") if roots.pending.is_none() => {
+                                        roots.request_roots(&writer, &in_flight)?;
+                                    }
+                                    Some("notifications/roots/list_changed") => {
+                                        roots.request_roots(&writer, &in_flight)?;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -294,14 +430,14 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
                 break;
             }
 
-            if in_flight.is_empty() && stdin_open {
+            if in_flight.is_empty() && stdin_open && !(roots.waiting_for_roots(stdin_open) && !queue.is_empty()) {
                 match line_rx.recv() {
-                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
+                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &mut roots, &writer)?,
                     Err(_) => stdin_open = false,
                 }
             } else if stdin_open {
                 match line_rx.recv_timeout(Duration::from_millis(15)) {
-                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
+                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &mut roots, &writer)?,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
                 }
@@ -371,7 +507,11 @@ fn parse_tool_call(raw: &str) -> Option<ToolCall> {
     Some(ToolCall {
         id,
         name: params.get("name")?.as_str()?.to_string(),
-        args: params.get("arguments").cloned().unwrap_or_else(|| json!({})),
+        args: params
+            .get("arguments")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
         progress_token: params.pointer("/_meta/progressToken").filter(|v| !v.is_null()).cloned(),
     })
 }
@@ -425,7 +565,11 @@ pub fn handle_line(raw: &str, registry: &ToolRegistry) -> Option<Value> {
     let method = match obj.get("method").and_then(Value::as_str) {
         Some(m) => m,
         None => {
-            // Responses or malformed messages without method: ignore notifications, error if id present.
+            // JSON-RPC responses (contain `result` or `error` without `method`) never get a reply.
+            if obj.contains_key("result") || obj.contains_key("error") {
+                return None;
+            }
+            // Malformed messages without method: ignore notifications, error if id present.
             return id.map(|id| json_error(id, -32600, "Invalid Request: missing method"));
         }
     };
@@ -468,7 +612,11 @@ pub fn handle_line(raw: &str, registry: &ToolRegistry) -> Option<Value> {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(json_error(id, -32602, "Invalid params: missing tool `name`"));
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let outcome = registry.call_tool(name, &args);
             Some(tool_result(id, &outcome))
         }
@@ -622,5 +770,113 @@ mod tests {
             "barrier id 5 must wait for all 4 preceding read-only calls: {ids:?}"
         );
         assert_eq!(pos6, 5, "post-barrier call id 6 must run after id 5: {ids:?}");
+    }
+
+    #[test]
+    fn serve_stdio_requests_roots_and_updates_default_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial_ws = tmp.path().join("initial");
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        std::fs::create_dir_all(&initial_ws).unwrap();
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let reg = ToolRegistry::new(
+            InstallLayout::new(tmp.path().join("anvil")),
+            initial_ws.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+
+        let root_a_uri = anvil_lsp::path_to_uri(&root_a).unwrap();
+        let root_b_uri = anvil_lsp::path_to_uri(&root_b).unwrap();
+        let input = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "roots": { "listChanged": true } }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "anvil-roots-1",
+                "result": { "roots": [{ "uri": root_a_uri, "name": "root_a" }] }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "anvil-roots-2",
+                "result": { "roots": [{ "uri": root_b_uri, "name": "root_b" }] }
+            }),
+        );
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        serve_stdio(&mut reader, &mut out, &reg).unwrap();
+        let msgs: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let roots_reqs: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m.get("method").and_then(Value::as_str) == Some("roots/list"))
+            .collect();
+        assert_eq!(roots_reqs.len(), 2, "expected 2 roots/list requests: {msgs:?}");
+        assert_eq!(reg.default_workspace(), root_b);
+    }
+
+    #[test]
+    fn json_rpc_response_without_method_gets_no_error_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+        assert!(handle_line(r#"{"jsonrpc":"2.0","id":"anvil-roots-9","result":{"roots":[]}}"#, &reg).is_none());
+        assert!(handle_line(
+            r#"{"jsonrpc":"2.0","id":"anvil-roots-9","error":{"code":-32601,"message":"no"}}"#,
+            &reg
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn stale_roots_response_does_not_overwrite_newer_roots_and_null_arguments_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial_ws = tmp.path().join("initial");
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        std::fs::create_dir_all(&initial_ws).unwrap();
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let reg = ToolRegistry::new(
+            InstallLayout::new(tmp.path().join("anvil")),
+            initial_ws,
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+        let mut state = RootsState::new();
+        let a_uri = anvil_lsp::path_to_uri(&root_a).unwrap();
+        let b_uri = anvil_lsp::path_to_uri(&root_b).unwrap();
+        assert!(try_handle_roots_response(
+            &json!({"jsonrpc":"2.0","id":"anvil-roots-2","result":{"roots":[{"uri": b_uri}]}}).to_string(),
+            &reg,
+            &mut state
+        ));
+        assert_eq!(reg.default_workspace(), root_b);
+        // Out-of-order older response (seq 1 < 2) must be ignored.
+        assert!(try_handle_roots_response(
+            &json!({"jsonrpc":"2.0","id":"anvil-roots-1","result":{"roots":[{"uri": a_uri}]}}).to_string(),
+            &reg,
+            &mut state
+        ));
+        assert_eq!(reg.default_workspace(), root_b);
+
+        // Null `arguments` normalizes to `{}`.
+        let call = parse_tool_call(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"skill_list","arguments":null}}"#,
+        )
+        .unwrap();
+        assert!(call.args.is_object());
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use anvil_agents::skills as agent_skills;
@@ -11,8 +12,8 @@ use anvil_lsp::{attach_location_snippets, resolve_symbol_column, CallDirection, 
 use serde_json::{json, Value};
 
 use crate::toolchain::{
-    run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext, CargoRequest,
-    CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
+    list_cached_crates, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext,
+    CargoRequest, CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
 };
 
 const MAX_REFS: usize = 100;
@@ -105,10 +106,11 @@ impl ToolCallOutcome {
     }
 }
 
-/// Holds Anvil layout, workspace default, and the live LSP pool shared across MCP calls.
+/// Holds Anvil layout, workspace default, active MCP client roots, and the live LSP pool shared across MCP calls.
 pub struct ToolRegistry {
     layout: InstallLayout,
-    default_workspace: PathBuf,
+    initial_workspace: PathBuf,
+    roots: RwLock<Vec<PathBuf>>,
     env_mode: EnvMode,
     lsp: LspPool,
 }
@@ -158,10 +160,32 @@ impl ToolRegistry {
         let lsp = LspPool::new(layout.clone(), Some(default_workspace.clone()));
         Self {
             layout,
-            default_workspace,
+            initial_workspace: default_workspace,
+            roots: RwLock::new(Vec::new()),
             env_mode,
             lsp,
         }
+    }
+
+    /// Update active client workspace roots (from MCP `roots/list`).
+    /// The first root becomes the default workspace when non-empty.
+    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+        let cleaned: Vec<PathBuf> = roots.into_iter().map(|p| clean_path(&p)).collect();
+        self.lsp
+            .set_roots(cleaned.clone(), Some(self.initial_workspace.clone()));
+        if let Ok(mut guard) = self.roots.write() {
+            *guard = cleaned;
+        }
+    }
+
+    /// Current default workspace: first MCP client root if any, else the initial startup workspace.
+    pub fn default_workspace(&self) -> PathBuf {
+        self.roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.initial_workspace.clone())
     }
 
     pub fn shutdown(&self) {
@@ -183,6 +207,7 @@ impl ToolRegistry {
             | "lsp_call_hierarchy"
             | "skill_list"
             | "skill_read" => true,
+            "rust_cargo" => str_arg(args, "action") == Some("cached_crates"),
             "lsp_rename" => bool_arg(args, "apply") == Some(false),
             "lsp_code_actions" => args.get("apply").is_none_or(Value::is_null) && str_arg(args, "title").is_none(),
             _ => false,
@@ -213,8 +238,8 @@ impl ToolRegistry {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["check", "build", "test", "clippy", "doc", "fmt_check", "fmt"],
-                            "description": "Action (`doc` uses --no-deps; `fmt` writes)."
+                            "enum": ["check", "build", "test", "clippy", "clippy_fix", "doc", "fmt_check", "fmt", "cached_crates"],
+                            "description": "Action (`doc` uses --no-deps; `fmt`/`clippy_fix` write; `cached_crates` lists offline cache, `package` filters)."
                         },
                         "workspace": { "type": "string", "description": "Dir with Cargo.toml." },
                         "release": { "type": "boolean", "description": "Pass --release." },
@@ -230,7 +255,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_build",
-                "description": "Build C/C++/NASM: `files`/`file` for direct Clang/NASM (`win64`) build (output alongside the source file), or omit for CMake+Ninja (emits compile_commands.json, skips configure when unchanged, auto-refreshes clangd). Standalone .exe + -g; warns on DLL/CRT-mix/locks/MSVC .lib.",
+                "description": "Build C/C++/NASM: `files`/`file` for direct Clang/NASM (`win64`, output alongside the source file), or omit for CMake+Ninja (emits compile_commands.json, auto-refreshes clangd) or `Makefile` (`mingw32-make`). Standalone .exe + -g; warns on DLL/CRT-mix/locks/MSVC .lib.",
                 "annotations": annotations("Build C/C++/NASM", false, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -242,7 +267,7 @@ impl ToolRegistry {
                         "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined); defaults CMake to build-san/ and disables -static." },
                         "build_dir": { "type": "string", "description": "CMake build dir ('build', or 'build-san' with sanitizers)." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
-                        "target": { "type": "string", "description": "CMake target." },
+                        "target": { "type": "string", "description": "CMake/Make target." },
                         "static_link": { "type": "boolean", "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = dynamic libc++)." },
                         "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
@@ -324,7 +349,7 @@ impl ToolRegistry {
                         "workspace": { "type": "string", "description": "Working dir." },
                         "stdin": { "type": "string", "description": "Stdin text redirected to target." },
                         "env": env_prop(),
-                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` (paths ok) or function names." },
+                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or func, optional `ignore N` and/or `if expr`." },
                         "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra LLDB commands at stop." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
                         "verbose": { "type": "boolean", "description": "Full transcript (omitted when parsed and no commands)." }
@@ -334,15 +359,15 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_diagnostics",
-                "description": "1-based LSP diagnostics for a Rust/C/C++ file. Call again if `complete: false`.",
+                "description": "1-based LSP diagnostics for Rust/C/C++ (`file` or batch `files`). Call again if `complete: false`.",
                 "annotations": annotations("LSP diagnostics", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "file": { "type": "string", "description": "Source/header path." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Multiple files (batch)." },
                         "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." }
-                    },
-                    "required": ["file"]
+                    }
                 }
             }),
             json!({
@@ -500,12 +525,35 @@ impl ToolRegistry {
         }
     }
 
+    /// Find the first active MCP root where `rel` (or `rel` + `.exe` when `allow_exe_suffix`) exists.
+    fn root_containing(&self, rel: &Path, allow_exe_suffix: bool) -> PathBuf {
+        let roots = self.roots.read().unwrap_or_else(|e| e.into_inner());
+        let matches = |r: &PathBuf| {
+            let cand = r.join(rel);
+            if cand.exists() {
+                return true;
+            }
+            if allow_exe_suffix && rel.extension().is_none() {
+                let mut with_exe = cand.into_os_string();
+                with_exe.push(std::env::consts::EXE_SUFFIX);
+                return Path::new(&with_exe).exists();
+            }
+            false
+        };
+        roots
+            .iter()
+            .find(|r| matches(r))
+            .or_else(|| roots.first())
+            .cloned()
+            .unwrap_or_else(|| self.initial_workspace.clone())
+    }
+
     fn absolute(&self, p: &str) -> PathBuf {
         let p = PathBuf::from(p);
         let raw = if p.is_absolute() {
             p
         } else {
-            self.default_workspace.join(p)
+            self.root_containing(&p, false).join(&p)
         };
         clean_path(&raw)
     }
@@ -513,7 +561,7 @@ impl ToolRegistry {
     fn resolve_workspace(&self, args: &Value) -> PathBuf {
         match str_arg(args, "workspace") {
             Some(w) => self.absolute(w),
-            None => self.default_workspace.clone(),
+            None => self.default_workspace(),
         }
     }
 
@@ -527,7 +575,7 @@ impl ToolRegistry {
             .and_then(Path::parent)
             .filter(|p| p.is_dir())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.default_workspace.clone())
+            .unwrap_or_else(|| self.default_workspace())
     }
 
     fn call_doctor(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
@@ -542,6 +590,10 @@ impl ToolRegistry {
         let Some(action) = str_arg(args, "action") else {
             return ToolCallOutcome::err("missing required parameter `action`");
         };
+        if action == "cached_crates" {
+            let report = list_cached_crates(&self.layout, str_arg(args, "package"), ctx.verbose);
+            return ToolCallOutcome::report(report.ok, &report);
+        }
         let extra_args = match string_vec_checked(args, "extra_args") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
@@ -612,15 +664,17 @@ impl ToolRegistry {
         }
     }
 
-    /// Relative source paths are relative to `workspace` when given, else to the server workspace.
+    /// Relative source paths are relative to `workspace` when given, else resolved across active MCP roots.
     fn absolute_if(&self, f: &str, args: &Value) -> PathBuf {
         let p = PathBuf::from(f);
-        let raw = if p.is_absolute() {
-            p
+        if p.is_absolute() {
+            return clean_path(&p);
+        }
+        if str_arg(args, "workspace").is_some() {
+            clean_path(&self.resolve_workspace(args).join(p))
         } else {
-            self.resolve_workspace(args).join(p)
-        };
-        clean_path(&raw)
+            self.absolute(f)
+        }
     }
 
     fn call_cc_test(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
@@ -649,22 +703,32 @@ impl ToolRegistry {
         let Some(tool) = str_arg(args, "tool") else {
             return ToolCallOutcome::err("missing required parameter `tool`");
         };
-        let mut files = match string_vec_checked(args, "files") {
+        let raw_files = match string_vec_checked(args, "files") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let mut raw_list = raw_files;
         if let Some(f) = str_arg(args, "file") {
             let f = f.to_string();
-            if !files.contains(&f) {
-                files.insert(0, f);
+            if !raw_list.contains(&f) {
+                raw_list.insert(0, f);
             }
         }
-        if files.is_empty() {
+        if raw_list.is_empty() {
             return ToolCallOutcome::err("missing required parameter `files` (or `file`)");
         }
-        let anchor = files.first().map(PathBuf::from);
+        let first_raw = PathBuf::from(&raw_list[0]);
+        let workspace = if str_arg(args, "workspace").is_some() || first_raw.is_absolute() {
+            self.workspace_near(args, Some(&first_raw))
+        } else {
+            self.root_containing(&first_raw, false)
+        };
+        let files: Vec<String> = raw_list
+            .iter()
+            .map(|f| self.absolute_if(f, args).display().to_string())
+            .collect();
         let req = CcLintFormatRequest {
-            workspace: self.workspace_near(args, anchor.as_deref()),
+            workspace,
             tool: tool.to_string(),
             mode: str_arg(args, "mode").unwrap_or("check").to_string(),
             files,
@@ -680,7 +744,11 @@ impl ToolRegistry {
     fn program_and_cwd(&self, args: &Value) -> Result<(PathBuf, PathBuf), String> {
         let program = str_arg(args, "program").ok_or("missing required parameter `program`")?;
         let program = PathBuf::from(program);
-        let cwd = self.workspace_near(args, Some(&program));
+        let cwd = if str_arg(args, "workspace").is_some() || program.is_absolute() {
+            self.workspace_near(args, Some(&program))
+        } else {
+            self.root_containing(&program, true)
+        };
         Ok((program, cwd))
     }
 
@@ -799,14 +867,97 @@ impl ToolRegistry {
     }
 
     fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
-        let Some(file) = str_arg(args, "file") else {
-            return ToolCallOutcome::err("missing required parameter `file`");
-        };
-        let path = self.absolute(file);
         let wait = args
             .get("wait_ms")
             .and_then(Value::as_u64)
             .map(|ms| Duration::from_millis(ms.clamp(50, 120_000)));
+        let raw_files = match string_vec_checked(args, "files") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        if !raw_files.is_empty() {
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let mut seen_keys: Vec<String> = Vec::new();
+            let mut push_unique = |p: PathBuf| {
+                let key = path_key(&p);
+                if !seen_keys.contains(&key) {
+                    seen_keys.push(key);
+                    paths.push(p);
+                }
+            };
+            if let Some(f) = str_arg(args, "file") {
+                push_unique(self.absolute(f));
+            }
+            for f in raw_files {
+                push_unique(self.absolute(&f));
+            }
+            let multi = paths.len() > 1;
+            let mut per_file = Vec::with_capacity(paths.len());
+            let mut total_count = 0usize;
+            let mut total_errors = 0usize;
+            let mut total_warnings = 0usize;
+            let mut all_complete = true;
+            let mut all_ok = true;
+            let mut any_busy: Option<String> = None;
+            for path in paths {
+                // Once a file already timed out on a cold server, don't multiply full wait budgets across the batch.
+                let eff_wait = if all_complete {
+                    wait
+                } else {
+                    Some(wait.map_or(Duration::from_millis(250), |w| w.min(Duration::from_millis(250))))
+                };
+                match self.lsp.diagnostics_with_cancel(&path, eff_wait, Some(&ctx.cancel)) {
+                    Ok(res) => {
+                        let errors = res.items.iter().filter(|d| d.severity == "error").count();
+                        let warnings = res.items.iter().filter(|d| d.severity == "warning").count();
+                        total_count += res.items.len();
+                        total_errors += errors;
+                        total_warnings += warnings;
+                        all_complete &= res.complete;
+                        if any_busy.is_none() {
+                            any_busy = self.lsp.busy(&path);
+                        }
+                        per_file.push(json!({
+                            "file": path,
+                            "complete": res.complete,
+                            "count": res.items.len(),
+                            "error_count": errors,
+                            "warning_count": warnings,
+                            "diagnostics": res.items
+                        }));
+                    }
+                    Err(anvil_lsp::LspError::Cancelled) => return ToolCallOutcome::err("request cancelled"),
+                    Err(e) if !multi => return ToolCallOutcome::err(e.to_string()),
+                    Err(e) => {
+                        all_ok = false;
+                        per_file.push(json!({
+                            "file": path,
+                            "ok": false,
+                            "error": e.to_string()
+                        }));
+                    }
+                }
+            }
+            let mut payload = json!({
+                "ok": all_ok,
+                "complete": all_complete,
+                "count": total_count,
+                "error_count": total_errors,
+                "warning_count": total_warnings,
+                "files": per_file
+            });
+            if !all_complete {
+                payload["note"] = json!("the language server was still analysing when the wait ended; one or more files may be incomplete, call again (or pass a larger wait_ms)");
+            }
+            return ToolCallOutcome {
+                payload: self.annotate_busy(payload, any_busy, false),
+                is_error: !all_ok,
+            };
+        }
+        let Some(file) = str_arg(args, "file") else {
+            return ToolCallOutcome::err("missing required parameter `file` (or `files`)");
+        };
+        let path = self.absolute(file);
         match self.lsp.diagnostics_with_cancel(&path, wait, Some(&ctx.cancel)) {
             Ok(res) => {
                 let errors = res.items.iter().filter(|d| d.severity == "error").count();
@@ -1556,6 +1707,17 @@ mod tests {
                 .any(|v| v == "doc"),
             "rust_cargo must declare `doc` action"
         );
+        for action in ["clippy_fix", "cached_crates"] {
+            assert!(
+                tool("rust_cargo")["inputSchema"]["properties"]["action"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == action),
+                "rust_cargo must declare `{action}` action"
+            );
+        }
+        assert!(tool("lsp_diagnostics")["inputSchema"]["properties"]["files"].is_object());
         for name in ["cc_build", "cc_test"] {
             assert!(
                 tool(name)["inputSchema"]["properties"]["reconfigure"].is_object(),
@@ -1563,10 +1725,17 @@ mod tests {
             );
         }
 
+        // lsp_diagnostics({}) without `file` or `files` returns a clear usage error.
+        let diag_err = registry.call_tool("lsp_diagnostics", &json!({}));
+        assert!(diag_err.is_error);
+        assert!(diag_err.payload["error"].as_str().unwrap().contains("file"));
+
         // Concurrency classification separates read-only tools from mutating tools.
         assert!(registry.is_concurrent_read_only("lsp_hover", &json!({})));
         assert!(registry.is_concurrent_read_only("lsp_implementation", &json!({})));
         assert!(registry.is_concurrent_read_only("lsp_call_hierarchy", &json!({})));
+        assert!(registry.is_concurrent_read_only("rust_cargo", &json!({ "action": "cached_crates" })));
+        assert!(!registry.is_concurrent_read_only("rust_cargo", &json!({ "action": "check" })));
         assert!(registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": false })));
         assert!(!registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": true })));
         assert!(registry.is_concurrent_read_only("lsp_code_actions", &json!({})));
@@ -1579,6 +1748,39 @@ mod tests {
             list_json.len() < 18_000,
             "tools/list grew too large: {} bytes",
             list_json.len()
+        );
+    }
+
+    #[test]
+    fn multi_root_resolution_covers_build_lint_and_program_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        std::fs::create_dir_all(root_a.join("src")).unwrap();
+        std::fs::create_dir_all(root_b.join("src")).unwrap();
+        std::fs::write(root_b.join("src").join("only_b.c"), "int main(void){return 0;}\n").unwrap();
+        std::fs::write(root_b.join("app.exe"), b"").unwrap();
+
+        let registry = ToolRegistry::new(
+            InstallLayout::new(tmp.path().join("anvil")),
+            root_a.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+        registry.set_roots(vec![root_a.clone(), root_b.clone()]);
+
+        // Without explicit `workspace`, relative paths in secondary root resolve to `root_b`.
+        assert_eq!(
+            registry.absolute_if("src/only_b.c", &json!({})),
+            root_b.join("src").join("only_b.c")
+        );
+        let (_, cwd) = registry.program_and_cwd(&json!({ "program": "app" })).unwrap();
+        assert_eq!(cwd, root_b);
+        assert_eq!(registry.root_containing(Path::new("src/only_b.c"), false), root_b);
+
+        // Explicit `workspace` overrides multi-root discovery.
+        assert_eq!(
+            registry.absolute_if("src/only_b.c", &json!({ "workspace": root_a.display().to_string() })),
+            root_a.join("src").join("only_b.c")
         );
     }
 }

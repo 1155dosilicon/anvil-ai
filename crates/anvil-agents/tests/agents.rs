@@ -481,3 +481,148 @@ fn nothing_is_detected_in_an_empty_sandbox_and_detection_creates_nothing() {
     }
     assert!(!env.home().exists(), "detection must be read-only");
 }
+
+#[test]
+fn cursor_vscode_gemini_cli_windsurf_and_opencode_adapters() {
+    let env = Env::new();
+    // Seed all five newly supported agents.
+    let cursor_mcp = env.home().join(".cursor/mcp.json");
+    write(&cursor_mcp, r#"{"mcpServers":{"other":{"command":"x"}}}"#);
+    let vscode_mcp = env.ctx.paths.vscode_user_dir().join("mcp.json");
+    write(&vscode_mcp, r#"{"servers":{"gh":{"type":"stdio","command":"gh"}}}"#);
+    let copilot_mcp = env.home().join(".copilot/mcp-config.json");
+    write(&copilot_mcp, r#"{"mcpServers":{}}"#);
+    let gemini_settings = env.home().join(".gemini/settings.json");
+    write(&gemini_settings, r#"{"selectedAuthType":"oauth"}"#);
+    let windsurf_mcp = env.home().join(".codeium/windsurf/mcp_config.json");
+    write(&windsurf_mcp, r#"{"mcpServers":{}}"#);
+    let opencode_cfg = env.home().join(".config/opencode/opencode.json");
+    write(
+        &opencode_cfg,
+        r#"{"$schema":"https://opencode.ai/config.json","mcp":{"other":{"type":"local","command":["x"]}}}"#,
+    );
+
+    // Antigravity must NOT be falsely detected by Gemini CLI's settings.json.
+    assert!(!env.ctx.is_detected(AgentId::Antigravity));
+    for id in [
+        AgentId::Cursor,
+        AgentId::VsCode,
+        AgentId::GeminiCli,
+        AgentId::Windsurf,
+        AgentId::OpenCode,
+    ] {
+        assert!(env.ctx.is_detected(id), "{id} should be detected");
+        let rep = setup_agent(&env.ctx, id, DEFAULT);
+        assert!(rep.ok, "{id}: {:?}", rep.errors);
+        assert!(detect_agent(&env.ctx, id).configured, "{id} should be configured");
+        assert!(
+            !setup_agent(&env.ctx, id, DEFAULT).changed(),
+            "{id} should be idempotent"
+        );
+    }
+
+    // Verify VS Code `servers` + Copilot `mcpServers` + OpenCode `mcp` formats.
+    let vs = read_json(&vscode_mcp);
+    assert_eq!(vs["servers"]["gh"]["command"], "gh");
+    assert_eq!(vs["servers"]["anvil"]["type"], "stdio");
+    assert_eq!(vs["servers"]["anvil"]["command"], env.exe());
+    assert_eq!(read_json(&copilot_mcp)["mcpServers"]["anvil"]["command"], env.exe());
+    assert!(env.home().join(".copilot/skills/rust-systems/SKILL.md").is_file());
+    assert!(env.home().join(".cursor/skills/rust-systems/SKILL.md").is_file());
+    assert!(env.home().join(".gemini/skills/rust-systems/SKILL.md").is_file());
+    assert!(env
+        .home()
+        .join(".codeium/windsurf/skills/rust-systems/SKILL.md")
+        .is_file());
+    assert!(env
+        .home()
+        .join(".config/opencode/skills/rust-systems/SKILL.md")
+        .is_file());
+
+    let oc = read_json(&opencode_cfg);
+    assert_eq!(oc["$schema"], "https://opencode.ai/config.json");
+    assert_eq!(oc["mcp"]["anvil"]["type"], "local");
+    assert_eq!(oc["mcp"]["anvil"]["command"], json!([env.exe(), "mcp"]));
+    assert_eq!(oc["mcp"]["anvil"]["environment"]["ANVIL_HOME"], env.install_dir());
+
+    // Surgical removal leaves other servers & settings untouched.
+    for id in [
+        AgentId::Cursor,
+        AgentId::VsCode,
+        AgentId::GeminiCli,
+        AgentId::Windsurf,
+        AgentId::OpenCode,
+    ] {
+        let rem = remove_agent(
+            &env.ctx,
+            id,
+            RemoveOptions {
+                only_this_install: true,
+            },
+        );
+        assert!(rem.ok, "{id}: {:?}", rem.errors);
+    }
+    assert!(read_json(&cursor_mcp)["mcpServers"].get("anvil").is_none());
+    assert_eq!(read_json(&cursor_mcp)["mcpServers"]["other"]["command"], "x");
+    assert!(read_json(&vscode_mcp)["servers"].get("anvil").is_none());
+    assert_eq!(read_json(&vscode_mcp)["servers"]["gh"]["command"], "gh");
+    assert_eq!(read_json(&gemini_settings)["selectedAuthType"], "oauth");
+    assert!(read_json(&opencode_cfg)["mcp"].get("anvil").is_none());
+    assert_eq!(read_json(&opencode_cfg)["mcp"]["other"]["command"], json!(["x"]));
+}
+
+#[test]
+fn antigravity_dir_alone_does_not_detect_gemini_cli() {
+    let env = Env::new();
+    fs::create_dir_all(env.home().join(".gemini/antigravity")).unwrap();
+    fs::create_dir_all(env.home().join(".gemini/config")).unwrap();
+    assert!(env.ctx.is_detected(AgentId::Antigravity));
+    assert!(!env.ctx.is_detected(AgentId::GeminiCli));
+}
+
+#[test]
+fn copilot_cli_only_does_not_create_phantom_vscode_user_dir() {
+    let env = Env::new();
+    let copilot_dir = env.home().join(".copilot");
+    fs::create_dir_all(&copilot_dir).unwrap();
+    assert!(env.ctx.is_detected(AgentId::VsCode));
+    let rep = setup_agent(&env.ctx, AgentId::VsCode, DEFAULT);
+    assert!(rep.ok, "{:?}", rep.errors);
+    assert_eq!(actions(&rep), vec![Action::Skipped, Action::Created]);
+    assert!(!env.ctx.paths.vscode_user_dir().exists());
+    assert!(copilot_dir.join("mcp-config.json").is_file());
+    assert!(detect_agent(&env.ctx, AgentId::VsCode).configured);
+}
+
+#[test]
+fn vscode_only_setup_is_configured_and_idempotent_without_phantom_copilot_mcp() {
+    let env = Env::new();
+    let user_dir = env.ctx.paths.vscode_user_dir();
+    fs::create_dir_all(&user_dir).unwrap();
+    assert!(env.ctx.is_detected(AgentId::VsCode));
+
+    let rep1 = setup_agent(&env.ctx, AgentId::VsCode, DEFAULT);
+    assert!(rep1.ok, "{:?}", rep1.errors);
+    assert_eq!(actions(&rep1), vec![Action::Created, Action::Skipped]);
+    assert!(user_dir.join("mcp.json").is_file());
+    assert!(env.home().join(".copilot/skills/rust-systems/SKILL.md").is_file());
+    assert!(!env.home().join(".copilot/mcp-config.json").exists());
+
+    // Writing ~/.copilot/skills must not make detect_agent think Copilot CLI MCP is unconfigured.
+    assert!(detect_agent(&env.ctx, AgentId::VsCode).configured);
+
+    // Re-running setup must remain strictly idempotent (no phantom mcp-config.json on run 2).
+    let rep2 = setup_agent(&env.ctx, AgentId::VsCode, DEFAULT);
+    assert!(rep2.ok, "{:?}", rep2.errors);
+    assert!(!rep2.changed(), "second VS Code setup should be idempotent: {rep2:?}");
+    assert_eq!(actions(&rep2), vec![Action::Unchanged, Action::Skipped]);
+    assert!(!env.home().join(".copilot/mcp-config.json").exists());
+
+    // Once Copilot CLI itself creates state under ~/.copilot, setup configures it too.
+    write(&env.home().join(".copilot/config.json"), "{}");
+    let rep3 = setup_agent(&env.ctx, AgentId::VsCode, DEFAULT);
+    assert!(rep3.ok, "{:?}", rep3.errors);
+    assert_eq!(actions(&rep3), vec![Action::Unchanged, Action::Created]);
+    assert!(env.home().join(".copilot/mcp-config.json").is_file());
+    assert!(detect_agent(&env.ctx, AgentId::VsCode).configured);
+}

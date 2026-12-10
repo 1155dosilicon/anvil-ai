@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -34,8 +34,22 @@ pub struct ServerCommand {
 }
 
 struct OpenDoc {
+    uri: String,
+    path: PathBuf,
     version: i64,
     content: String,
+    header_gen: u64,
+}
+
+struct WatchedManifest {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WorkspaceSyncOutcome {
+    any_changed: bool,
+    triggered_flycheck: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +57,8 @@ enum SyncState {
     Unchanged,
     Opened,
     Changed,
+    /// Document was closed and re-opened at `version` (e.g. `clangd` preamble refresh after header edit).
+    Reopened(i64),
 }
 
 /// Result of [`LspClient::diagnostics`].
@@ -56,7 +72,7 @@ pub struct DiagnosticsResult {
 
 #[derive(Default)]
 struct DiagStore {
-    by_uri: HashMap<String, (u64, Vec<DiagnosticItem>)>,
+    by_uri: HashMap<String, (u64, Option<i64>, Vec<DiagnosticItem>)>,
     /// Raw LSP diagnostics per URI (sent back as `codeAction` context).
     raw_by_uri: HashMap<String, Vec<Value>>,
     seq: u64,
@@ -75,6 +91,9 @@ struct DiagStore {
     flycheck_active: usize,
     /// Incremented each time a `rust-analyzer/flycheck/*` progress run finishes.
     flycheck_completed: u64,
+    /// Highest flycheck generation triggered by a `didSave` across any thread,
+    /// so concurrent `diagnostics` calls wait for an in-flight save even before `$/progress begin`.
+    flycheck_expected: u64,
     /// `seq` at the time the latest flycheck began, used to detect whether a
     /// `publishDiagnostics` for that run has already arrived or is still flushing.
     flycheck_begin_seq: u64,
@@ -125,7 +144,17 @@ pub struct LspClient {
     next_id: AtomicI64,
     shared: Arc<SharedState>,
     open_docs: Mutex<HashMap<String, OpenDoc>>,
+    /// Tracked workspace manifest files (`Cargo.toml`) keyed by normalized path.
+    watched_manifests: Mutex<HashMap<String, WatchedManifest>>,
+    /// Tracked C/C++ header metadata (`(modified, len)`) keyed by normalized path for `clangd` preamble invalidation.
+    watched_headers: Mutex<HashMap<String, (Option<std::time::SystemTime>, u64)>>,
+    /// Monotonic generation incremented whenever a C/C++ header or sibling doc changes on disk.
+    cpp_header_gen: AtomicU64,
+    /// Serializes `Cargo.toml` change notifications + `rust-analyzer/reloadWorkspace` across concurrent calls.
+    manifest_sync_lock: Mutex<()>,
     uses_flycheck: bool,
+    /// True when the server is real `clangd` (needs a `didChange` nudge to revalidate preambles after header edits).
+    is_clangd: bool,
     /// rust-analyzer: readiness comes from `experimental/serverStatus`.
     expects_status: Arc<AtomicBool>,
     started: Instant,
@@ -199,6 +228,14 @@ impl LspClient {
             })
         });
 
+        let mut watched_manifests: HashMap<String, WatchedManifest> = HashMap::new();
+        let mut watched_headers: HashMap<String, (Option<std::time::SystemTime>, u64)> = HashMap::new();
+        if kind == LanguageKind::Rust {
+            seed_cargo_manifests(&workspace_root, &mut watched_manifests);
+        } else if kind == LanguageKind::Cpp {
+            watched_headers = scan_cpp_headers(&workspace_root);
+        }
+
         let mut client = Self {
             kind,
             workspace_root: workspace_root.clone(),
@@ -207,7 +244,12 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             shared,
             open_docs: Mutex::new(HashMap::new()),
+            watched_manifests: Mutex::new(watched_manifests),
+            watched_headers: Mutex::new(watched_headers),
+            cpp_header_gen: AtomicU64::new(0),
+            manifest_sync_lock: Mutex::new(()),
             uses_flycheck: false,
+            is_clangd: false,
             expects_status,
             started: Instant::now(),
             last_used: Mutex::new(Instant::now()),
@@ -279,6 +321,7 @@ impl LspClient {
             .and_then(Value::as_str)
             .unwrap_or("");
         client.uses_flycheck = kind == LanguageKind::Rust && server_name.eq_ignore_ascii_case("rust-analyzer");
+        client.is_clangd = kind == LanguageKind::Cpp && server_name.to_ascii_lowercase().contains("clangd");
         client.expects_status.store(client.uses_flycheck, Ordering::Relaxed);
 
         client.notify("initialized", json!({}))?;
@@ -419,15 +462,214 @@ impl LspClient {
         self.open_docs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Ensure `file` is open and up to date with its on-disk content. Returns `(uri, changed)`.
+    /// Ensure `file` is open and up to date with its on-disk content (and resync any
+    /// previously opened documents or tracked manifests edited outside LSP). Returns `(uri, changed)`.
     pub fn sync_document(&self, file: &Path) -> Result<(String, bool)> {
-        let (uri, state) = self.sync_document_state(file)?;
-        Ok((uri, state != SyncState::Unchanged))
+        self.sync_document_with_cancel(file, None)
     }
 
-    fn sync_document_state(&self, file: &Path) -> Result<(String, SyncState)> {
+    pub fn sync_document_with_cancel(&self, file: &Path, cancel: Option<&AtomicBool>) -> Result<(String, bool)> {
+        let (uri, state, ws) = self.sync_document_state_with_cancel(file, cancel)?;
+        Ok((uri, state != SyncState::Unchanged || ws.any_changed))
+    }
+
+    /// Re-sync all previously opened documents (closing any deleted on disk) and tracked
+    /// workspace manifests (`Cargo.toml`) without opening a new file.
+    pub fn sync_open_documents_with_cancel(&self, cancel: Option<&AtomicBool>) -> Result<bool> {
         self.touch();
+        let manifests = self.sync_workspace_manifests(None, cancel)?;
+        let others = self.sync_other_open_docs(None)?;
+        Ok(manifests.any_changed || others.any_changed)
+    }
+
+    fn note_flycheck_triggered(&self) {
+        if self.uses_flycheck {
+            let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            // If a flycheck is already in flight, rust-analyzer cancels it (`end`, +1) before
+            // running the new one (`end`, +1), so wait past all active runs plus the new one.
+            let next = store.flycheck_completed + (store.flycheck_active as u64) + 1;
+            if store.flycheck_expected < next {
+                store.flycheck_expected = next;
+            }
+        }
+    }
+
+    fn sync_workspace_manifests(
+        &self,
+        focus_file: Option<&Path>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<WorkspaceSyncOutcome> {
+        if self.kind != LanguageKind::Rust {
+            return Ok(WorkspaceSyncOutcome::default());
+        }
+        // Hold `manifest_sync_lock` across `reloadWorkspace` so concurrent read-only LSP calls
+        // wait for a triggered reload instead of racing against a half-reloaded workspace.
+        let _sync_guard = self.manifest_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events: Vec<Value> = Vec::new();
+        let mut cargo_toml_changed = false;
+        let ws_key = norm_path_key(&self.workspace_root);
+        {
+            let mut manifests = self.watched_manifests.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = focus_file {
+                for anc in f.ancestors().skip(1) {
+                    let candidate = anc.join("Cargo.toml");
+                    let cand_key = norm_path_key(&candidate);
+                    if candidate.is_file() && !manifests.contains_key(&cand_key) {
+                        manifests.insert(
+                            cand_key,
+                            WatchedManifest {
+                                path: candidate.clone(),
+                                bytes: std::fs::read(&candidate).ok(),
+                            },
+                        );
+                    }
+                    if norm_path_key(anc) == ws_key {
+                        break;
+                    }
+                }
+            }
+            for entry in manifests.values_mut() {
+                let current = std::fs::read(&entry.path).ok();
+                if current != entry.bytes {
+                    let change_type = match (entry.bytes.is_some(), current.is_some()) {
+                        (false, true) => 1,
+                        (true, true) => 2,
+                        (true, false) => 3,
+                        (false, false) => continue,
+                    };
+                    entry.bytes = current;
+                    if entry
+                        .path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Cargo.toml"))
+                    {
+                        cargo_toml_changed = true;
+                    }
+                    if let Ok(uri) = path_to_uri(&entry.path) {
+                        events.push(json!({ "uri": uri, "type": change_type }));
+                    }
+                }
+            }
+        }
+        if events.is_empty() {
+            return Ok(WorkspaceSyncOutcome::default());
+        }
+        self.notify("workspace/didChangeWatchedFiles", json!({ "changes": events }))?;
+        if cargo_toml_changed && self.uses_flycheck {
+            match self.request_with_cancel(
+                "rust-analyzer/reloadWorkspace",
+                Value::Null,
+                Duration::from_secs(10),
+                cancel,
+            ) {
+                Ok(_) => {}
+                Err(LspError::Cancelled) => return Err(LspError::Cancelled),
+                Err(_) => {}
+            }
+        }
+        Ok(WorkspaceSyncOutcome {
+            any_changed: true,
+            triggered_flycheck: false,
+        })
+    }
+
+    fn sync_other_open_docs(&self, skip_key: Option<&str>) -> Result<WorkspaceSyncOutcome> {
+        let mut closed_keys: Vec<String> = Vec::new();
+        let mut watched_events: Vec<Value> = Vec::new();
+        let mut outcome = WorkspaceSyncOutcome::default();
+        {
+            let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, doc) in docs.iter_mut() {
+                if skip_key == Some(key.as_str()) {
+                    continue;
+                }
+                if !doc.path.is_file() {
+                    self.notify("textDocument/didClose", json!({ "textDocument": { "uri": doc.uri } }))?;
+                    watched_events.push(json!({ "uri": doc.uri, "type": 3 }));
+                    closed_keys.push(key.clone());
+                    outcome.any_changed = true;
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&doc.path) else {
+                    continue;
+                };
+                let raw_text =
+                    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                let content = without_bom(raw_text);
+                if doc.content != content {
+                    doc.version += 1;
+                    doc.content = content.clone();
+                    let version = doc.version;
+                    self.notify(
+                        "textDocument/didChange",
+                        json!({
+                            "textDocument": { "uri": doc.uri, "version": version },
+                            "contentChanges": [{ "text": content }],
+                        }),
+                    )?;
+                    if self.uses_flycheck {
+                        self.notify("textDocument/didSave", json!({ "textDocument": { "uri": doc.uri } }))?;
+                        outcome.triggered_flycheck = true;
+                    } else {
+                        watched_events.push(json!({ "uri": doc.uri, "type": 2 }));
+                    }
+                    outcome.any_changed = true;
+                }
+            }
+            for key in &closed_keys {
+                docs.remove(key);
+            }
+        }
+        if outcome.triggered_flycheck {
+            self.note_flycheck_triggered();
+        }
+        if !closed_keys.is_empty() {
+            let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &closed_keys {
+                store.by_uri.remove(key);
+                store.raw_by_uri.remove(key);
+            }
+        }
+        if !watched_events.is_empty() {
+            self.notify("workspace/didChangeWatchedFiles", json!({ "changes": watched_events }))?;
+        }
+        if self.is_clangd && outcome.any_changed {
+            self.cpp_header_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(outcome)
+    }
+
+    fn sync_cpp_headers(&self) -> bool {
+        if !self.is_clangd {
+            return false;
+        }
+        let current = scan_cpp_headers(&self.workspace_root);
+        let mut prev = self.watched_headers.lock().unwrap_or_else(|e| e.into_inner());
+        if *prev != current {
+            *prev = current;
+            self.cpp_header_gen.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_document_state_with_cancel(
+        &self,
+        file: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(String, SyncState, WorkspaceSyncOutcome)> {
+        self.touch();
+        let manifests = self.sync_workspace_manifests(Some(file), cancel)?;
+        let headers_changed = self.sync_cpp_headers();
         let uri = path_to_uri(file)?;
+        let doc_key = normalize_uri(&uri);
+        let others = self.sync_other_open_docs(Some(&doc_key))?;
+        let current_header_gen = self.cpp_header_gen.load(Ordering::Relaxed);
+        let ws = WorkspaceSyncOutcome {
+            any_changed: manifests.any_changed || others.any_changed || headers_changed,
+            triggered_flycheck: manifests.triggered_flycheck || others.triggered_flycheck,
+        };
         // Tolerate legacy non-UTF-8 bytes (e.g. Latin-1 comments in C/C++ files).
         let bytes = std::fs::read(file)?;
         let raw_text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
@@ -435,24 +677,47 @@ impl LspClient {
         // Hold `open_docs` across `notify` so concurrent calls never send `didChange` before `didOpen`.
         // `reader_loop` never touches `open_docs`, so lock order is strictly `open_docs -> stdin`.
         let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(doc) = docs.get_mut(&uri) {
+        if let Some(doc) = docs.get_mut(&doc_key) {
+            let doc_uri = doc.uri.clone();
             if doc.content == content {
-                return Ok((uri, SyncState::Unchanged));
+                if self.is_clangd && doc.header_gen < current_header_gen {
+                    doc.version += 1;
+                    doc.header_gen = current_header_gen;
+                    let version = doc.version;
+                    let language_id = self.kind.lsp_language_id(&doc.path);
+                    self.notify("textDocument/didClose", json!({ "textDocument": { "uri": doc_uri } }))?;
+                    self.notify(
+                        "textDocument/didOpen",
+                        json!({
+                            "textDocument": {
+                                "uri": doc_uri,
+                                "languageId": language_id,
+                                "version": version,
+                                "text": content,
+                            }
+                        }),
+                    )?;
+                    return Ok((doc_uri, SyncState::Reopened(version), ws));
+                }
+                return Ok((doc_uri, SyncState::Unchanged, ws));
             }
             doc.version += 1;
             doc.content = content.clone();
+            doc.header_gen = current_header_gen;
             let version = doc.version;
             self.notify(
                 "textDocument/didChange",
                 json!({
-                    "textDocument": { "uri": uri, "version": version },
+                    "textDocument": { "uri": doc_uri, "version": version },
                     "contentChanges": [{ "text": content }],
                 }),
             )?;
             if self.uses_flycheck {
-                self.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }))?;
+                self.notify("textDocument/didSave", json!({ "textDocument": { "uri": doc_uri } }))?;
+                drop(docs);
+                self.note_flycheck_triggered();
             }
-            return Ok((uri, SyncState::Changed));
+            return Ok((doc_uri, SyncState::Changed, ws));
         }
 
         let language_id = self.kind.lsp_language_id(file);
@@ -461,10 +726,13 @@ impl LspClient {
             first.get_or_insert_with(Instant::now);
         }
         docs.insert(
-            uri.clone(),
+            doc_key,
             OpenDoc {
+                uri: uri.clone(),
+                path: file.to_path_buf(),
                 version: 1,
                 content: content.clone(),
+                header_gen: current_header_gen,
             },
         );
         self.notify(
@@ -478,7 +746,7 @@ impl LspClient {
                 }
             }),
         )?;
-        Ok((uri, SyncState::Opened))
+        Ok((uri, SyncState::Opened, ws))
     }
 
     /// Fetch diagnostics for `file`, waiting for `publishDiagnostics` (and `rust-analyzer` flycheck when active).
@@ -500,30 +768,45 @@ impl LspClient {
             store
                 .by_uri
                 .get(key)
-                .map(|(_, items)| items.clone())
+                .map(|(_, _, items)| items.clone())
                 .unwrap_or_default()
         };
         let key = normalize_uri(&path_to_uri(file)?);
         let (prev_seq, prev_flycheck) = {
             let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
             (
-                store.by_uri.get(&key).map(|(s, _)| *s).unwrap_or(0),
+                store.by_uri.get(&key).map(|(s, _, _)| *s).unwrap_or(0),
                 store.flycheck_completed,
             )
         };
-        let (uri, state) = self.sync_document_state(file)?;
+        let (uri, state, ws) = self.sync_document_state_with_cancel(file, cancel)?;
 
         // When rust-analyzer has already finished its initial workspace flycheck and we open
-        // a newly-touched file, emit `didSave` so checkOnSave triggers a fresh cargo check.
-        if self.uses_flycheck && state == SyncState::Opened && prev_flycheck > 0 {
+        // a newly-touched file (or another open doc/manifest changed without firing didSave),
+        // emit `didSave` so checkOnSave triggers a fresh cargo check.
+        if self.uses_flycheck
+            && ((state == SyncState::Opened && prev_flycheck > 0)
+                || (state == SyncState::Unchanged && ws.any_changed && !ws.triggered_flycheck))
+        {
             self.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }))?;
+            self.note_flycheck_triggered();
         }
 
-        let target_flycheck = if state != SyncState::Unchanged {
+        let reopened_version = match state {
+            SyncState::Reopened(v) => Some(v),
+            _ => None,
+        };
+
+        let expected_flycheck = {
+            let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            store.flycheck_expected
+        };
+        let needs_fresh = state != SyncState::Unchanged || ws.any_changed || expected_flycheck > prev_flycheck;
+        let target_flycheck = expected_flycheck.max(if needs_fresh {
             prev_flycheck + 1
         } else {
             prev_flycheck.max(1)
-        };
+        });
 
         // Wait up to `wait` for fresh diagnostics (and flycheck completion on rust-analyzer).
         let deadline = Instant::now() + wait;
@@ -539,12 +822,12 @@ impl LspClient {
             }
             if self.uses_flycheck {
                 if store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
-                    let cur_seq = store.by_uri.get(&key).map(|(s, _)| *s).unwrap_or(0);
+                    let cur_seq = store.by_uri.get(&key).map(|(s, _, _)| *s).unwrap_or(0);
                     // rust-analyzer may flush the final `publishDiagnostics` (especially when
                     // clearing diagnostics to `[]`) right after sending `$/progress` `end`.
                     // If a publish for this flycheck run has already arrived (or the doc was
                     // unchanged), return immediately; otherwise give it a brief settle window.
-                    let already_flushed = state == SyncState::Unchanged || cur_seq > store.flycheck_begin_seq;
+                    let already_flushed = !needs_fresh || cur_seq > store.flycheck_begin_seq;
                     let settle_until = *flycheck_settle_deadline
                         .get_or_insert_with(|| (Instant::now() + Duration::from_millis(250)).min(deadline));
                     if already_flushed || Instant::now() >= settle_until {
@@ -564,8 +847,14 @@ impl LspClient {
                     store = guard;
                     continue;
                 }
-            } else if let Some((seq, items)) = store.by_uri.get(&key) {
-                if state == SyncState::Unchanged || *seq > prev_seq {
+            } else if let Some((seq, pub_ver, items)) = store.by_uri.get(&key) {
+                let fresh = match reopened_version {
+                    // When we did `didClose` + `didOpen(version=v)`, ignore the intermediate
+                    // unversioned/empty `publishDiagnostics` emitted by `didClose` itself.
+                    Some(v) => *seq > prev_seq && (*pub_ver == Some(v) || (!self.is_clangd && pub_ver.is_none())),
+                    None => !needs_fresh || *seq > prev_seq,
+                };
+                if fresh {
                     return Ok(DiagnosticsResult {
                         items: items.clone(),
                         complete: true,
@@ -603,7 +892,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<HoverInfo>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/hover",
             json!({
@@ -654,7 +943,7 @@ impl LspClient {
                 "macro expansion (`rust-analyzer/expandMacro`) is only supported for Rust files".into(),
             ));
         }
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "rust-analyzer/expandMacro",
             json!({
@@ -688,7 +977,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/definition",
             json!({
@@ -714,7 +1003,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/implementation",
             json!({
@@ -740,7 +1029,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/typeDefinition",
             json!({
@@ -762,7 +1051,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Value>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/prepareCallHierarchy",
             json!({
@@ -829,7 +1118,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/references",
             json!({
@@ -854,7 +1143,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<SymbolItem>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let val = self.request_with_cancel(
             "textDocument/documentSymbol",
             json!({ "textDocument": { "uri": uri } }),
@@ -881,7 +1170,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<SymbolItem>> {
-        self.touch();
+        let _ = self.sync_open_documents_with_cancel(cancel)?;
         let val = self.request_with_cancel("workspace/symbol", json!({ "query": query }), timeout, cancel)?;
         let mut out = Vec::new();
         if let Some(arr) = val.as_array() {
@@ -908,7 +1197,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         self.request_with_cancel(
             "textDocument/rename",
             json!({
@@ -941,7 +1230,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Value>> {
-        let (uri, _) = self.sync_document(file)?;
+        let (uri, _) = self.sync_document_with_cancel(file, cancel)?;
         let (l0, l1) = (line.saturating_sub(1), end_line.saturating_sub(1));
         let context_diags: Vec<Value> = {
             let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
@@ -1055,6 +1344,40 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        let can_retry_modified = method != "workspace/executeCommand" && method != "initialize" && method != "shutdown";
+        let max_attempts = if can_retry_modified { 5 } else { 1 };
+        for attempt in 0..max_attempts {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LspError::Timeout {
+                    method: method.to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            match self.request_once_with_cancel(method, &params, remaining, timeout, cancel) {
+                Err(LspError::Rpc { code: -32801, .. }) if attempt + 1 < max_attempts => {
+                    // LSP `ContentModified`: server snapshot advanced due to a recent edit/reload; retry cleanly.
+                    if is_cancelled(cancel) {
+                        return Err(LspError::Cancelled);
+                    }
+                    thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        unreachable!()
+    }
+
+    fn request_once_with_cancel(
+        &self,
+        method: &str,
+        params: &Value,
+        remaining: Duration,
+        total_timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value> {
         if is_cancelled(cancel) {
             return Err(LspError::Cancelled);
         }
@@ -1076,7 +1399,7 @@ impl LspClient {
             return Err(err);
         }
 
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + remaining;
         loop {
             if is_cancelled(cancel) {
                 {
@@ -1092,7 +1415,7 @@ impl LspClient {
                 pending.remove(&id);
                 return Err(LspError::Timeout {
                     method: method.to_string(),
-                    timeout_ms: timeout.as_millis() as u64,
+                    timeout_ms: total_timeout.as_millis() as u64,
                 });
             }
             let slice = (deadline - now).min(Duration::from_millis(50));
@@ -1236,6 +1559,7 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
             (false, Some("textDocument/publishDiagnostics")) => {
                 if let Some(params) = msg.get("params") {
                     if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                        let pub_ver = params.get("version").and_then(Value::as_i64);
                         let raw: Vec<Value> = params
                             .get("diagnostics")
                             .and_then(Value::as_array)
@@ -1246,7 +1570,7 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
                         let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
                         store.seq += 1;
                         let seq = store.seq;
-                        store.by_uri.insert(key.clone(), (seq, items));
+                        store.by_uri.insert(key.clone(), (seq, pub_ver, items));
                         store.raw_by_uri.insert(key, raw);
                         shared.diag_cv.notify_all();
                     }
@@ -1330,6 +1654,109 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn norm_path_key(p: &Path) -> String {
+    let s = p.display().to_string().replace('/', "\\").to_ascii_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_string()
+}
+
+fn is_cpp_header(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("h" | "hh" | "hpp" | "hxx" | "inl" | "inc" | "tpp" | "ipp")
+    )
+}
+
+/// Snapshot metadata (`(modified, len)`) of C/C++ header files in `root` so `clangd`
+/// knows when an edited header (even an unopened one) invalidated open TU preambles.
+fn scan_cpp_headers(root: &Path) -> HashMap<String, (Option<std::time::SystemTime>, u64)> {
+    const MAX_DEPTH: usize = 6;
+    const MAX_HEADERS: usize = 2000;
+    let mut out = HashMap::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= MAX_HEADERS || depth > MAX_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_HEADERS {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name_lossy = name.to_string_lossy();
+                if depth < MAX_DEPTH
+                    && name != ".git"
+                    && name != "target"
+                    && name != "node_modules"
+                    && name != "CMakeFiles"
+                    && !name_lossy.starts_with("build")
+                    && !name_lossy.starts_with("cmake-build")
+                {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() && is_cpp_header(&path) {
+                if let Ok(meta) = entry.metadata() {
+                    out.insert(norm_path_key(&path), (meta.modified().ok(), meta.len()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Seed `watched_manifests` with the root and member `Cargo.toml` files so edits made before
+/// first opening a file inside a workspace member still trigger `reloadWorkspace`.
+fn seed_cargo_manifests(root: &Path, manifests: &mut HashMap<String, WatchedManifest>) {
+    const MAX_DEPTH: usize = 4;
+    const MAX_MANIFESTS: usize = 128;
+    let root_cargo = root.join("Cargo.toml");
+    manifests.insert(
+        norm_path_key(&root_cargo),
+        WatchedManifest {
+            bytes: std::fs::read(&root_cargo).ok(),
+            path: root_cargo,
+        },
+    );
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if manifests.len() >= MAX_MANIFESTS || depth >= MAX_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == "target" || name == ".git" || name == "node_modules" {
+                continue;
+            }
+            let sub = entry.path();
+            let cargo = sub.join("Cargo.toml");
+            if cargo.is_file() {
+                let key = norm_path_key(&cargo);
+                manifests.entry(key).or_insert_with(|| WatchedManifest {
+                    bytes: std::fs::read(&cargo).ok(),
+                    path: cargo,
+                });
+            }
+            stack.push((sub, depth + 1));
+        }
+    }
 }
 
 /// Convert a 0-based LSP coordinate to 1-based `u32`, saturating instead of overflowing

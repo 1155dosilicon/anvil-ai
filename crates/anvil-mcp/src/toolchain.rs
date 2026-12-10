@@ -37,6 +37,8 @@ const PROGRAM_OUTPUT_CHARS: usize = 8_000;
 const DEBUG_TRANSCRIPT_CHARS: usize = 4_000;
 /// Maximum warnings kept alongside errors when `!verbose` (errors always come first).
 const MAX_WARNINGS_ON_ERROR: usize = 5;
+/// Maximum cached crates returned by default (`verbose: true` returns all).
+const MAX_CACHED_CRATES: usize = 100;
 
 /// Flags seeded into fresh builds (single-file and new CMake build directories):
 /// the warnings every reviewer expects, and machine-readable fix-its.
@@ -534,6 +536,25 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         .iter()
         .any(|a| a == "--message-format" || a.starts_with("--message-format="));
 
+    let has_target_selector = req.extra_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--all-targets"
+                | "--lib"
+                | "--bins"
+                | "--bin"
+                | "--tests"
+                | "--test"
+                | "--examples"
+                | "--example"
+                | "--benches"
+                | "--bench"
+        ) || a.starts_with("--bin=")
+            || a.starts_with("--test=")
+            || a.starts_with("--example=")
+            || a.starts_with("--bench=")
+    });
+
     let mut args: Vec<String> = Vec::new();
     let json_diags = match req.action.as_str() {
         "check" | "build" | "test" => {
@@ -541,7 +562,22 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
             true
         }
         "clippy" => {
-            args.extend(["clippy".into(), "--all-targets".into()]);
+            args.push("clippy".into());
+            if !has_target_selector {
+                args.push("--all-targets".into());
+            }
+            true
+        }
+        "clippy_fix" => {
+            args.push("clippy".into());
+            if !has_target_selector {
+                args.push("--all-targets".into());
+            }
+            for flag in ["--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs"] {
+                if !req.extra_args.iter().any(|a| a == flag) {
+                    args.push(flag.into());
+                }
+            }
             true
         }
         "doc" => {
@@ -561,7 +597,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         }
         other => {
             return Err(format!(
-                "unsupported cargo action '{other}' (expected: check, build, test, clippy, doc, fmt_check, fmt)"
+                "unsupported cargo action '{other}' (expected: check, build, test, clippy, clippy_fix, doc, fmt_check, fmt, cached_crates)"
             ));
         }
     };
@@ -569,7 +605,13 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         args.push("--message-format=json".into());
     }
 
-    if req.release && matches!(req.action.as_str(), "check" | "build" | "test" | "clippy" | "doc") {
+    if req.release
+        && matches!(
+            req.action.as_str(),
+            "check" | "build" | "test" | "clippy" | "clippy_fix" | "doc"
+        )
+        && !req.extra_args.iter().any(|a| a == "--release" || a == "-r")
+    {
         args.push("--release".into());
     }
     if let Some(pkg) = &req.package {
@@ -619,11 +661,10 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         warnings.push("crates.io is unreachable: ran cargo offline with Anvil's offline crates cache".into());
     }
 
-    let label = format!("cargo {}", args[0]);
-    let label = if req.action == "fmt_check" {
-        "cargo fmt --check".to_string()
-    } else {
-        label
+    let label = match req.action.as_str() {
+        "fmt_check" => "cargo fmt --check".to_string(),
+        "clippy_fix" => "cargo clippy --fix".to_string(),
+        _ => format!("cargo {}", args[0]),
     };
     let mut out = ctx
         .run(&mut make_cmd(offline), req.timeout, &label, None)
@@ -780,6 +821,100 @@ fn normalize_sanitizers(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn has_makefile(workspace: &Path) -> bool {
+    ["GNUmakefile", "makefile", "Makefile"]
+        .iter()
+        .any(|name| workspace.join(name).is_file())
+}
+
+fn run_make_build(
+    layout: &InstallLayout,
+    req: &CcBuildRequest,
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    let make = resolve_tool(layout, "mingw32-make")
+        .or_else(|| resolve_tool(layout, "make"))
+        .ok_or_else(|| "required tool `mingw32-make` not found in Anvil installation or PATH".to_string())?;
+    let mut warnings: Vec<String> = path_fallback_warning(layout, "mingw32-make", &make)
+        .into_iter()
+        .collect();
+    if !req.sanitizers.is_empty() {
+        warnings.push(
+            "`sanitizers` is not auto-injected for Makefile builds; pass sanitizer flags via `extra_args` (e.g. CFLAGS=...)"
+                .into(),
+        );
+    }
+    if req.static_link.is_some() {
+        warnings
+            .push("`static_link` is not auto-injected for Makefile builds; pass linker flags via `extra_args`".into());
+    }
+    let mut args = Vec::new();
+    if let Some(target) = &req.target {
+        if !target.trim().is_empty() {
+            args.push(target.clone());
+        }
+    }
+    args.extend(req.extra_args.iter().cloned());
+
+    let env = ToolEnv::for_layout(layout);
+    let make_cmd = || {
+        let mut cmd = Command::new(&make.path);
+        cmd.args(&args).current_dir(&req.workspace);
+        if make.source == ToolchainSource::Anvil {
+            env.apply(&mut cmd);
+        }
+        apply_extra_env(&mut cmd, &req.env);
+        cmd
+    };
+    let mut out = ctx
+        .run(&mut make_cmd(), req.timeout, "mingw32-make", None)
+        .map_err(|e| format!("failed to run mingw32-make: {e}"))?;
+    let lock_notes = if !out.success() {
+        retry_or_diagnose_output_lock(
+            &mut out,
+            &[&req.workspace],
+            None,
+            &req.workspace,
+            &mut warnings,
+            ctx,
+            || {
+                ctx.run(&mut make_cmd(), req.timeout, "mingw32-make (retry)", None)
+                    .map_err(|e| format!("failed to run mingw32-make: {e}"))
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    let mut diagnostics = parse_clang_diagnostics(&combined);
+    absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+    let built_exes = if out.success() {
+        let exes = built_executables(&req.workspace);
+        warnings.extend(standalone_warning(layout, &exes));
+        warnings.extend(crt_mix_warnings(&exes));
+        exes
+    } else {
+        attach_link_notes(
+            layout,
+            &mut diagnostics,
+            &mut warnings,
+            &lock_notes,
+            &req.extra_args,
+            &combined,
+            &[&req.workspace],
+        );
+        Vec::new()
+    };
+    let mut parts =
+        RunParts::new("mingw32-make", "mingw32-make", make.source, &req.workspace).captured(&out, req.timeout);
+    parts.warnings = warnings;
+    parts.command = full_command(&make.path, &args);
+    parts.diagnostics = diagnostics;
+    parts.set_executables(built_exes);
+    Ok(finish_report(ctx, parts))
+}
+
 fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -> PathBuf {
     let dir_name = if !req.build_dir_explicit && !sanitizers.is_empty() && req.build_dir == "build" {
         "build-san"
@@ -794,7 +929,167 @@ fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -> PathBuf {
     }
 }
 
-/// Build a C/C++/NASM project via CMake + Ninja (generating `compile_commands.json`) or compile source files directly.
+#[derive(Debug, Clone, Serialize)]
+pub struct CachedCrate {
+    pub name: String,
+    pub versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CachedCratesReport {
+    pub ok: bool,
+    pub summary: String,
+    pub cache_dir: PathBuf,
+    pub total: usize,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    pub crates: Vec<CachedCrate>,
+}
+
+/// Split a Cargo cache stem such as `windows-sys-0.60.2` or `clap-4.5.32-rc.1`
+/// into `(crate_name, semver_version)`.
+fn split_crate_name_version(stem: &str) -> Option<(&str, &str)> {
+    let bytes = stem.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'-' || idx == 0 {
+            continue;
+        }
+        let ver = &stem[idx + 1..];
+        if looks_like_semver(ver) {
+            return Some((&stem[..idx], ver));
+        }
+    }
+    None
+}
+
+fn semver_sort_key(v: &str) -> (u64, u64, u64, bool, &str) {
+    let (core, rest) = match v.find(['-', '+']) {
+        Some(i) => (&v[..i], &v[i..]),
+        None => (v, ""),
+    };
+    let mut parts = core.split('.');
+    let maj = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let pat = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // Stable releases sort after pre-releases of the same major.minor.patch.
+    let is_stable = !rest.starts_with('-');
+    (maj, min, pat, is_stable, rest)
+}
+
+fn looks_like_semver(s: &str) -> bool {
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(maj) = parts.next() else { return false };
+    let Some(min) = parts.next() else { return false };
+    let Some(pat) = parts.next() else { return false };
+    parts.next().is_none()
+        && !maj.is_empty()
+        && !min.is_empty()
+        && !pat.is_empty()
+        && maj.bytes().all(|b| b.is_ascii_digit())
+        && min.bytes().all(|b| b.is_ascii_digit())
+        && pat.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// List crates available in Anvil's offline Cargo cache (`ANVIL_HOME\cargo-home\registry`),
+/// optionally filtered by case-insensitive crate name substring.
+pub fn list_cached_crates(layout: &InstallLayout, filter: Option<&str>, verbose: bool) -> CachedCratesReport {
+    let registry_dir = layout.cargo_home().join("registry");
+    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (subdir, expect_crate_file) in [("cache", true), ("src", false)] {
+        let base = registry_dir.join(subdir);
+        let Ok(index_dirs) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for idx_entry in index_dirs.flatten() {
+            if !idx_entry.path().is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(idx_entry.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let fname = entry.file_name();
+                let Some(fname) = fname.to_str() else { continue };
+                let stem = if expect_crate_file {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(s) = fname.strip_suffix(".crate") else {
+                        continue;
+                    };
+                    s
+                } else {
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    fname
+                };
+                if let Some((name, ver)) = split_crate_name_version(stem) {
+                    let versions = by_name.entry(name.to_string()).or_default();
+                    let ver = ver.to_string();
+                    if !versions.contains(&ver) {
+                        versions.push(ver);
+                    }
+                }
+            }
+        }
+    }
+
+    let query = filter.map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty());
+    let mut matched: Vec<(u8, CachedCrate)> = by_name
+        .into_iter()
+        .filter_map(|(name, mut versions)| {
+            versions.sort_by(|a, b| semver_sort_key(a).cmp(&semver_sort_key(b)).then_with(|| a.cmp(b)));
+            let rank = match &query {
+                None => 0,
+                Some(q) => {
+                    let low = name.to_ascii_lowercase();
+                    if low == *q {
+                        0
+                    } else if low.starts_with(q) {
+                        1
+                    } else if low.contains(q) {
+                        2
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            Some((rank, CachedCrate { name, versions }))
+        })
+        .collect();
+    matched.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.name.cmp(&b.name)));
+
+    let total = matched.len();
+    let truncated = !verbose && total > MAX_CACHED_CRATES;
+    let crates: Vec<CachedCrate> = matched
+        .into_iter()
+        .take(if verbose { usize::MAX } else { MAX_CACHED_CRATES })
+        .map(|(_, c)| c)
+        .collect();
+
+    let summary = match (&query, total) {
+        (Some(q), 0) => format!("no cached crates matching '{q}' in {}", registry_dir.display()),
+        (Some(q), n) => format!("{n} cached crate(s) matching '{q}'"),
+        (None, 0) => format!("offline crate cache is empty ({})", registry_dir.display()),
+        (None, n) => format!("{n} cached crate(s) in Anvil offline cache"),
+    };
+
+    CachedCratesReport {
+        ok: true,
+        summary,
+        cache_dir: registry_dir,
+        total,
+        truncated,
+        crates,
+    }
+}
+
+/// Build a C/C++/NASM project via CMake + Ninja (generating `compile_commands.json`),
+/// `mingw32-make` (when a `Makefile` is present), or compile source files directly.
 pub fn run_cc_build(
     layout: &InstallLayout,
     req: &CcBuildRequest,
@@ -806,8 +1101,11 @@ pub fn run_cc_build(
 
     let cmake_lists = req.workspace.join("CMakeLists.txt");
     if !cmake_lists.is_file() {
+        if has_makefile(&req.workspace) {
+            return run_make_build(layout, req, ctx);
+        }
         return Err(format!(
-            "no CMakeLists.txt in {} (pass `files` to compile C/C++/NASM source files directly)",
+            "no CMakeLists.txt or Makefile in {} (pass `files` to compile C/C++/NASM source files directly)",
             req.workspace.display()
         ));
     }
@@ -2001,7 +2299,8 @@ fn built_executables(build_dir: &Path) -> Vec<PathBuf> {
                 continue;
             };
             if ft.is_dir() {
-                if depth < 4 && entry.file_name() != "CMakeFiles" {
+                let name = entry.file_name();
+                if depth < 4 && name != "CMakeFiles" && name != ".git" && name != "target" && name != "node_modules" {
                     stack.push((path, depth + 1));
                 }
             } else if path
@@ -2274,19 +2573,136 @@ fn escape_lldb_arg(s: &str) -> String {
     out
 }
 
-/// `file:line` → `breakpoint set --file F --line L`; anything else → `--name`.
-/// Keeps relative/full paths intact so duplicate basenames (`a/mod.rs` vs `b/mod.rs`) disambiguate.
+/// Parse a breakpoint specification into an LLDB `breakpoint set` command.
+///
+/// Supported forms:
+/// * `file:line` (paths preserved so `a/mod.rs:10` disambiguates from `b/mod.rs:10`)
+/// * `function_name`
+/// * Optional trailing modifiers: `ignore <N>` and/or `if <condition>`
+///   (e.g. `src/main.cpp:42 ignore 10 if i == 50`, `process if ptr == 0`).
 fn breakpoint_command(spec: &str) -> String {
     let spec = spec.trim();
-    if let Some((file, line)) = spec.rsplit_once(':') {
-        if let Ok(line) = line.trim().parse::<u32>() {
-            let file = file.trim();
-            if !file.is_empty() {
-                return format!("breakpoint set --file \"{}\" --line {line}", escape_lldb_arg(file));
+
+    // First try matching `<file>:<line>[ <modifiers>]` by finding `:<digits>` followed by
+    // end-of-string or whitespace. This keeps spaces/keywords inside file paths intact.
+    let (base_cmd, modifiers) = if let Some((file, line, rest)) = split_file_line_and_rest(spec) {
+        (
+            format!("breakpoint set --file \"{}\" --line {line}", escape_lldb_arg(file)),
+            rest,
+        )
+    } else {
+        let (loc, rest) = split_name_and_modifiers(spec);
+        (format!("breakpoint set --name \"{}\"", escape_lldb_arg(loc)), rest)
+    };
+
+    let (ignore_count, condition) = parse_breakpoint_modifiers(modifiers);
+    let mut cmd = base_cmd;
+    if let Some(n) = ignore_count {
+        cmd.push_str(&format!(" --ignore-count {n}"));
+    }
+    if let Some(cond) = condition {
+        cmd.push_str(&format!(" --condition \"{}\"", escape_lldb_arg(cond)));
+    }
+    cmd
+}
+
+/// Split `<file>:<line>[ <rest>]` where `<line>` is a positive integer followed by end or whitespace.
+fn split_file_line_and_rest(spec: &str) -> Option<(&str, u32, &str)> {
+    // Search colons left-to-right so `:<digits>` inside a trailing `if` ternary expression
+    // (e.g. `main.cpp:42 if ok ? 1 :2`) never hijacks the real `:line`.
+    for (colon, _) in spec.match_indices(':') {
+        let raw_file = &spec[..colon];
+        let file = raw_file.trim();
+        if file.is_empty() || raw_file.ends_with(char::is_whitespace) || raw_file.ends_with(':') {
+            continue;
+        }
+        // Ignore a Windows drive letter like `C:\...`.
+        if colon == 1 && file.as_bytes()[0].is_ascii_alphabetic() {
+            continue;
+        }
+        // Reject colons that appear inside an `if` condition expression (e.g. ternary `? ... :`,
+        // string literal `"a/b:2"`, or bare function name `fn if a?1:2`), while still allowing
+        // paths whose directory name contains `if` (e.g. `C:\foo if bar\main.cpp:17`).
+        if let Some((_, after_if)) = file.split_once(" if ") {
+            if after_if.contains(['?', '"', '<', '>', '*', '|', '=']) || !after_if.contains(['/', '\\']) {
+                continue;
+            }
+        }
+        let after = &spec[colon + 1..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            continue;
+        }
+        let rest = &after[digits_len..];
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest_trimmed = rest.trim();
+        let valid_rest = rest_trimmed.is_empty()
+            || rest_trimmed.starts_with("if ")
+            || rest_trimmed.strip_prefix("ignore ").is_some_and(|s| {
+                s.split_whitespace()
+                    .next()
+                    .is_some_and(|tok| tok.parse::<u32>().is_ok())
+            });
+        if !valid_rest {
+            continue;
+        }
+        if let Ok(line) = after[..digits_len].parse::<u32>() {
+            if line >= 1 {
+                return Some((file, line, rest_trimmed));
             }
         }
     }
-    format!("breakpoint set --name \"{}\"", escape_lldb_arg(spec))
+    None
+}
+
+fn split_name_and_modifiers(spec: &str) -> (&str, &str) {
+    let if_pos = spec.find(" if ");
+    let ign_pos = spec.find(" ignore ").filter(|&pos| {
+        let after = spec[pos + " ignore ".len()..].trim_start();
+        after
+            .split_whitespace()
+            .next()
+            .is_some_and(|tok| tok.parse::<u32>().is_ok())
+    });
+    let split_at = match (if_pos, ign_pos) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match split_at {
+        Some(pos) if !spec[..pos].trim().is_empty() => (spec[..pos].trim(), spec[pos..].trim()),
+        _ => (spec, ""),
+    }
+}
+
+fn parse_breakpoint_modifiers(raw: &str) -> (Option<u32>, Option<&str>) {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return (None, None);
+    }
+    let mut ignore_count: Option<u32> = None;
+    let mut condition: Option<&str> = None;
+    if let Some(after) = s.strip_prefix("ignore ") {
+        let after = after.trim_start();
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            if let Ok(n) = after[..digits_len].parse::<u32>() {
+                let tail = after[digits_len..].trim_start();
+                if tail.is_empty() || tail.starts_with("if ") {
+                    ignore_count = Some(n);
+                    s = tail;
+                }
+            }
+        }
+    }
+    if let Some(cond) = s.strip_prefix("if ") {
+        let cond = cond.trim();
+        if !cond.is_empty() {
+            condition = Some(cond);
+        }
+    }
+    (ignore_count, condition)
 }
 
 /// Strip line breaks and NULs for raw LLDB settings arguments (`target.input-path`).
@@ -3262,5 +3678,97 @@ mod tests {
         assert!(nasm_defines_entry(&f1, "_start"));
         assert!(nasm_defines_entry(&f1, "foo"));
         assert!(!nasm_defines_entry(&f1, "main"));
+    }
+
+    #[test]
+    fn breakpoint_command_supports_conditions_ignore_counts_and_paths_with_spaces() {
+        assert_eq!(
+            breakpoint_command("src/main.cpp:42"),
+            r#"breakpoint set --file "src/main.cpp" --line 42"#
+        );
+        assert_eq!(
+            breakpoint_command("src/main.cpp:42 if i == 50"),
+            r#"breakpoint set --file "src/main.cpp" --line 42 --condition "i == 50""#
+        );
+        assert_eq!(
+            breakpoint_command("src/main.cpp:42 ignore 10"),
+            r#"breakpoint set --file "src/main.cpp" --line 42 --ignore-count 10"#
+        );
+        assert_eq!(
+            breakpoint_command("src/main.cpp:42 ignore 10 if ptr == 0"),
+            r#"breakpoint set --file "src/main.cpp" --line 42 --ignore-count 10 --condition "ptr == 0""#
+        );
+        // Folder containing `if` / `ignore` words must not split before `:line`.
+        assert_eq!(
+            breakpoint_command(r"C:\what if\ignore 2\main.cpp:17 if n > 3"),
+            r#"breakpoint set --file "C:\\what if\\ignore 2\\main.cpp" --line 17 --condition "n > 3""#
+        );
+        assert_eq!(
+            breakpoint_command("process_item ignore 5 if count > 0"),
+            r#"breakpoint set --name "process_item" --ignore-count 5 --condition "count > 0""#
+        );
+        assert_eq!(
+            breakpoint_command("my_ns::run if x == \"hi\"\nquit"),
+            r#"breakpoint set --name "my_ns::run" --condition "x == \"hi\"quit""#
+        );
+        // Ternary colons inside `if` conditions must not be misparsed as `file:line`.
+        assert_eq!(
+            breakpoint_command("src/main.cpp:42 if ok ? 1 :2"),
+            r#"breakpoint set --file "src/main.cpp" --line 42 --condition "ok ? 1 :2""#
+        );
+        assert_eq!(
+            breakpoint_command("process_item if x == (ok?1:2)"),
+            r#"breakpoint set --name "process_item" --condition "x == (ok?1:2)""#
+        );
+        assert_eq!(
+            breakpoint_command("process_item if s.flag?1:2"),
+            r#"breakpoint set --name "process_item" --condition "s.flag?1:2""#
+        );
+        assert_eq!(
+            breakpoint_command(r#"process_item if s.path == "a/b:2""#),
+            r#"breakpoint set --name "process_item" --condition "s.path == \"a/b:2\"""#
+        );
+    }
+
+    #[test]
+    fn list_cached_crates_parses_semver_ranks_matches_and_dedups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(tmp.path().join("anvil"));
+        let cache = layout
+            .cargo_home()
+            .join("registry")
+            .join("cache")
+            .join("index.crates.io-abc");
+        let src = layout
+            .cargo_home()
+            .join("registry")
+            .join("src")
+            .join("index.crates.io-abc");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        for f in [
+            "serde-1.0.219.crate",
+            "serde_json-1.0.140.crate",
+            "my-serde-helper-0.2.0-rc.1.crate",
+            "windows-sys-0.59.0.crate",
+            "windows-sys-0.60.2.crate",
+            "windows-sys-0.9.0.crate",
+        ] {
+            std::fs::write(cache.join(f), b"").unwrap();
+        }
+        // Duplicate version in src/ must be deduplicated.
+        std::fs::create_dir_all(src.join("serde-1.0.219")).unwrap();
+        std::fs::create_dir_all(src.join("tokio-1.44.0")).unwrap();
+
+        let all = list_cached_crates(&layout, None, false);
+        assert!(all.ok);
+        assert_eq!(all.total, 5, "{all:?}");
+        let win = all.crates.iter().find(|c| c.name == "windows-sys").unwrap();
+        assert_eq!(win.versions, vec!["0.9.0", "0.59.0", "0.60.2"]);
+
+        let filtered = list_cached_crates(&layout, Some("serde"), false);
+        let names: Vec<&str> = filtered.crates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["serde", "serde_json", "my-serde-helper"]);
+        assert_eq!(filtered.crates[2].versions, vec!["0.2.0-rc.1"]);
     }
 }

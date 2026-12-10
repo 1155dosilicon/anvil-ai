@@ -10,13 +10,14 @@ description: CMakeLists.txt setup for Windows x86_64 with Anvil (Ninja, standalo
    `CMAKE_EXPORT_COMPILE_COMMANDS=ON` + `-Wall -Wextra` + fix-its +
    `-DCMAKE_EXE_LINKER_FLAGS_INIT=-static` (skipped for sanitizers/shared libs),
    builds, auto-refreshes `clangd` when `compile_commands.json` updates, and
-   returns `compile_commands` + built `output`/`executables`. Pass
-   `sanitizers: ["address", "undefined"]` to isolate a sanitizer build in
+   returns `compile_commands` + built `output`/`executables` (projects with a
+   `Makefile` and no `CMakeLists.txt` build via `mingw32-make` automatically).
+   Pass `sanitizers: ["address", "undefined"]` to isolate a sanitizer build in
    `build-san/` automatically. Already-configured build dirs skip `cmake configure`
    automatically unless flags changed or `reconfigure: true` is passed.
 2. **Test**: `cc_test(workspace: ".")` builds then runs `ctest --output-on-failure`
    (supports `sanitizers`, `env`).
-3. **Debug**: `debug_run(program: "...", stdin: "...", env: {"K": "V"}, breakpoints: ["file.cpp:42"], commands: ["frame select 1", "p expr"])`
+3. **Debug**: `debug_run(program: "...", stdin: "...", env: {"K": "V"}, breakpoints: ["file.cpp:42 ignore 5 if i == 50"], commands: ["frame select 1", "p expr"])`
    returns structured `stop_reason`, `backtrace`, frame `variables`, and
    `unresolved_breakpoints`.
 

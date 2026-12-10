@@ -1208,7 +1208,7 @@ fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
             "program": dbg_exe,
             "stdin": "hello_dbg\n",
             "env": { "A_VAR": "one two", "B_VAR": "three" },
-            "breakpoints": ["nonexistent_symbol_xyz"],
+            "breakpoints": ["nonexistent_symbol_xyz if x == 1", "src/missing.c:99 ignore 2 if i > 0"],
             "verbose": true
         }),
     );
@@ -1217,10 +1217,10 @@ fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
     assert!(tr.contains("IN=hello_dbg"), "{p}");
     assert!(tr.contains("A=one two B=three"), "{p}");
     assert!(
-        p["unresolved_breakpoints"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v == "nonexistent_symbol_xyz")),
-        "expected unresolved_breakpoints: {p}"
+        p["unresolved_breakpoints"].as_array().is_some_and(
+            |a| a.iter().any(|v| v == "nonexistent_symbol_xyz") && a.iter().any(|v| v == "src/missing.c:99")
+        ),
+        "expected clean unresolved_breakpoints without leaked flags: {p}"
     );
     assert!(p["summary"].as_str().unwrap().contains("unresolved breakpoint"), "{p}");
 
@@ -1315,5 +1315,152 @@ fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
         "{ch}"
     );
 
+    // Batch `lsp_diagnostics(files: [...])` returns aggregated and per-file counts.
+    let (batch, err) = call(
+        16,
+        "lsp_diagnostics",
+        json!({ "files": ["src/main.cpp", "inc/greeter.hpp", "SRC\\main.cpp"] }),
+    );
+    assert!(!err, "{batch}");
+    assert_eq!(batch["files"].as_array().unwrap().len(), 2, "{batch}");
+    assert_eq!(batch["error_count"], 0, "{batch}");
+
+    // Partial batch error preserves valid files while reporting the failing entry.
+    let (partial, err) = call(
+        17,
+        "lsp_diagnostics",
+        json!({ "files": ["src/main.cpp", "missing.cpp"] }),
+    );
+    assert!(err, "{partial}");
+    assert_eq!(partial["ok"], false, "{partial}");
+    assert_eq!(partial["files"].as_array().unwrap().len(), 2, "{partial}");
+    assert_eq!(partial["files"][0]["error_count"], 0, "{partial}");
+    assert!(partial["files"][1]["error"].is_string(), "{partial}");
+
     registry.shutdown();
+}
+
+#[test]
+fn rust_cargo_cached_crates_and_clippy_fix_via_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let anvil_home = tmp.path().join("anvil");
+    let cache = anvil_home
+        .join("cargo-home")
+        .join("registry")
+        .join("cache")
+        .join("index.crates.io-test");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("serde-1.0.219.crate"), b"").unwrap();
+    std::fs::write(cache.join("tokio-1.44.0.crate"), b"").unwrap();
+
+    let proj = tmp.path().join("fixme");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"fixme\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src").join("lib.rs"),
+        "pub fn double(x: i32) -> i32 {\n    return x * 2;\n}\n",
+    )
+    .unwrap();
+
+    let registry = ToolRegistry::new(
+        InstallLayout::new(&anvil_home),
+        proj.clone(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+
+    let res = run_session(
+        &registry,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "rust_cargo", "arguments": { "action": "cached_crates", "package": "serde" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "rust_cargo", "arguments": { "action": "clippy_fix" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "rust_cargo", "arguments": { "action": "clippy", "extra_args": ["--all-targets"] } }
+            }),
+        ],
+    );
+    let (cached, err) = parse_tool_payload(&res[0]);
+    assert!(!err, "{cached}");
+    assert_eq!(cached["total"], 1, "{cached}");
+    assert_eq!(cached["crates"][0]["name"], "serde", "{cached}");
+
+    let (fixed, err) = parse_tool_payload(&res[1]);
+    assert!(!err, "{fixed}");
+    let after = std::fs::read_to_string(proj.join("src").join("lib.rs")).unwrap();
+    assert!(
+        !after.contains("return "),
+        "clippy_fix should simplify needless_return: {after}"
+    );
+
+    let (clippy_dup, err) = parse_tool_payload(&res[2]);
+    assert!(
+        !err,
+        "clippy with extra --all-targets must not duplicate flag: {clippy_dup}"
+    );
+}
+
+#[test]
+fn cc_build_supports_makefile_via_mingw32_make() {
+    let anvil_home = std::env::var_os("ANVIL_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join("anvil"))
+                .unwrap_or_else(|| std::path::PathBuf::from(r"D:\anvil-home"))
+        });
+    let layout = InstallLayout::new(&anvil_home);
+    let make = layout
+        .toolchain_dir("llvm")
+        .join("bin")
+        .join(format!("mingw32-make{}", std::env::consts::EXE_SUFFIX));
+    if !make.is_file() {
+        eprintln!("skipping cc_build_supports_makefile_via_mingw32_make: mingw32-make not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("mk_proj");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    std::fs::write(
+        ws.join("Makefile"),
+        "app.exe: main.c\n\t$(CC) -Wall -Wextra main.c -o app.exe\n",
+    )
+    .unwrap();
+
+    let registry = ToolRegistry::new(layout, ws.clone(), EnvMode::Sandbox(tmp.path().join("sandbox")));
+    let res = run_session(
+        &registry,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "cc_build", "arguments": { "target": "app.exe" } }
+        })],
+    );
+    let (payload, err) = parse_tool_payload(&res[0]);
+    assert!(!err, "{payload}");
+    assert_eq!(payload["ok"], true, "{payload}");
+    assert_eq!(payload["tool"], "mingw32-make", "{payload}");
+    assert!(ws.join("app.exe").is_file(), "expected app.exe to be built");
+    assert!(
+        payload["output"].as_str().is_some_and(|p| p.ends_with("app.exe")),
+        "expected Makefile build to report output exe: {payload}"
+    );
 }

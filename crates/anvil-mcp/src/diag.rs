@@ -1153,14 +1153,46 @@ fn parse_frame(line: &str) -> Option<Frame> {
     Some(frame)
 }
 
+/// Read one LLDB command argument starting at `s`: either `"..."` (unescaping `\"` / `\\`)
+/// or an unquoted whitespace-delimited token, returning `(value, remaining)`.
+fn parse_lldb_arg(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if let Some(after_open) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after_open.char_indices();
+        while let Some((idx, c)) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some((_, next)) => out.push(next),
+                    None => out.push('\\'),
+                },
+                '"' => return Some((out, &after_open[idx + 1..])),
+                _ => out.push(c),
+            }
+        }
+        return Some((out, ""));
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    Some((s[..end].to_string(), &s[end..]))
+}
+
 fn extract_lldb_bp_spec(cmd: &str) -> String {
     let rest = cmd.strip_prefix("(lldb) breakpoint set ").unwrap_or(cmd).trim();
     if let Some(after) = rest.strip_prefix("--name ") {
-        return after.trim().trim_matches('"').to_string();
+        if let Some((name, _)) = parse_lldb_arg(after) {
+            return name;
+        }
     }
     if let Some(after_file) = rest.strip_prefix("--file ") {
-        if let Some((f, l)) = after_file.split_once(" --line ") {
-            return format!("{}:{}", f.trim().trim_matches('"'), l.trim());
+        if let Some((file, after)) = parse_lldb_arg(after_file) {
+            if let Some(after_line) = after.trim_start().strip_prefix("--line ") {
+                if let Some((line, _)) = parse_lldb_arg(after_line) {
+                    return format!("{file}:{line}");
+                }
+            }
         }
     }
     rest.to_string()
@@ -1550,6 +1582,20 @@ mod tests {
         let exited = parse_lldb("Process 1 launched: 'x'\nProcess 1 exited with status = 3 (0x00000003)\n");
         assert_eq!(exited.exit_status, Some(3));
         assert!(exited.backtrace.is_empty());
+
+        let unresolved = parse_lldb(concat!(
+            "(lldb) breakpoint set --name \"missing_fn\" --condition \"x == 1\"\n",
+            "Breakpoint 1: no locations (pending).\n",
+            "WARNING:  Unable to resolve breakpoint to any actual locations.\n",
+            "(lldb) breakpoint set --file \"C:\\\\my dir\\\\foo.cpp\" --line 42 --ignore-count 5 --condition \"a == \\\"hi\\\"\"\n",
+            "Breakpoint 2: no locations (pending).\n",
+            "Process 1 launched: 'x'\n",
+            "Process 1 exited with status = 0 (0x00000000)\n",
+        ));
+        assert_eq!(
+            unresolved.unresolved_breakpoints,
+            vec!["missing_fn".to_string(), r"C:\my dir\foo.cpp:42".to_string()]
+        );
     }
 
     #[test]

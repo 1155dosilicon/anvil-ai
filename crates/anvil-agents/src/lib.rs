@@ -3,7 +3,8 @@
 //! * [`skills`] – canonical skills embedded in the binary and their
 //!   folder (`<name>/SKILL.md`) / flat (`<name>.md`) renderings.
 //! * [`config`] – surgical JSON / TOML edits of MCP configuration files.
-//! * [`agents`] – adapters for SiliconFlower, Claude, Codex and Antigravity:
+//! * [`agents`] – adapters for SiliconFlower, Claude, Codex, Antigravity, Cursor,
+//!   VS Code / GitHub Copilot, Gemini CLI, Windsurf and OpenCode:
 //!   detection, idempotent setup with backups and atomic writes, removal.
 //! * [`paths`] – where agent files live (real user or [`anvil_core::EnvMode::Sandbox`]).
 //! * [`templates`] – files for the root of the USB drive.
@@ -20,7 +21,7 @@ pub use agents::{
     detect_agent, detect_all, install_canonical_skills, parse_agent_list, remove_agent, setup_agent, Action,
     AgentContext, AgentId, AgentReport, AgentStatus, RemoveOptions, Selection, SetupOptions,
 };
-pub use config::{generic_snippet, ConfigFormat, McpEntry};
+pub use config::{generic_snippet, generic_snippet_with_layout, ConfigFormat, JsonLayout, McpEntry};
 pub use error::{AgentError, Result};
 pub use paths::AgentPaths;
 pub use skills::{embedded, embedded_skill, Skill, SkillLayout};

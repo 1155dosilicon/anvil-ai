@@ -215,7 +215,7 @@ pub struct AgentsSetupArgs {
     /// Install directory whose `bin/anvil` the agents should use.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// Comma-separated agents: siliconflower, claude, codex, antigravity.
+    /// Comma-separated agents: siliconflower, claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode.
     #[arg(long, value_name = "AGENT,...", value_delimiter = ',')]
     pub only: Vec<String>,
     /// Every supported agent (and optional targets such as Claude Desktop), even if not detected.
@@ -252,6 +252,8 @@ pub struct AgentsRemoveArgs {
 pub enum ConfigFormatArg {
     Json,
     Toml,
+    Vscode,
+    Opencode,
 }
 
 #[derive(Debug, Args)]
@@ -259,7 +261,7 @@ pub struct PrintConfigArgs {
     /// Install directory whose `bin/anvil` the snippet should use.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// `json` (`mcpServers`, most clients) or `toml` (`mcp_servers`, Codex).
+    /// `json` (`mcpServers`), `toml` (`mcp_servers`, Codex), `vscode` (`servers`), or `opencode` (`mcp`).
     #[arg(long, value_enum, default_value_t = ConfigFormatArg::Json)]
     pub format: ConfigFormatArg,
 }

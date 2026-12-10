@@ -9,7 +9,7 @@ use anvil_core::error::IoContext;
 use anvil_core::{EnvMode, InstallLayout, ANVIL_HOME_ENV};
 use serde::Serialize;
 
-use crate::config::{self, ConfigFormat, McpEntry};
+use crate::config::{self, ConfigFormat, JsonLayout, McpEntry};
 use crate::error::{AgentError, Result};
 use crate::fsutil::{backup, read_optional, remove_dir_if_empty, write_atomic};
 use crate::paths::AgentPaths;
@@ -22,14 +22,25 @@ pub enum AgentId {
     Claude,
     Codex,
     Antigravity,
+    Cursor,
+    VsCode,
+    #[serde(rename = "gemini-cli")]
+    GeminiCli,
+    Windsurf,
+    OpenCode,
 }
 
 impl AgentId {
-    pub const ALL: [AgentId; 4] = [
+    pub const ALL: [AgentId; 9] = [
         AgentId::SiliconFlower,
         AgentId::Claude,
         AgentId::Codex,
         AgentId::Antigravity,
+        AgentId::Cursor,
+        AgentId::VsCode,
+        AgentId::GeminiCli,
+        AgentId::Windsurf,
+        AgentId::OpenCode,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -38,6 +49,11 @@ impl AgentId {
             AgentId::Claude => "claude",
             AgentId::Codex => "codex",
             AgentId::Antigravity => "antigravity",
+            AgentId::Cursor => "cursor",
+            AgentId::VsCode => "vscode",
+            AgentId::GeminiCli => "gemini-cli",
+            AgentId::Windsurf => "windsurf",
+            AgentId::OpenCode => "opencode",
         }
     }
 
@@ -47,6 +63,11 @@ impl AgentId {
             AgentId::Claude => "Claude Code / Claude Desktop",
             AgentId::Codex => "Codex",
             AgentId::Antigravity => "Antigravity",
+            AgentId::Cursor => "Cursor",
+            AgentId::VsCode => "VS Code / GitHub Copilot",
+            AgentId::GeminiCli => "Gemini CLI",
+            AgentId::Windsurf => "Windsurf",
+            AgentId::OpenCode => "OpenCode",
         }
     }
 }
@@ -89,8 +110,24 @@ enum Condition {
     Always,
     /// Only when the parent directory exists, unless every target is forced (`--all`).
     ParentExistsOrForced,
+    /// Only when the target file already exists, unless every target is forced (`--all`).
+    FileExistsOrForced,
     /// Only when the given directory already exists (never created by anvil).
     DirExists,
+}
+
+/// True when `~/.copilot` contains Copilot CLI state (not just `skills/`, which VS Code
+/// shares and Anvil creates even on VS Code-only machines).
+fn copilot_cli_present(copilot: &Path) -> bool {
+    if copilot.join("mcp-config.json").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(copilot) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| !e.file_name().to_string_lossy().eq_ignore_ascii_case("skills"))
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +135,7 @@ struct McpTarget {
     label: &'static str,
     path: PathBuf,
     format: ConfigFormat,
+    json_layout: JsonLayout,
     stdio_type: bool,
     condition: Condition,
 }
@@ -130,6 +168,15 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
         label,
         path,
         format: ConfigFormat::Json,
+        json_layout: JsonLayout::McpServers,
+        stdio_type,
+        condition,
+    };
+    let json_with = |label, path, json_layout, stdio_type, condition| McpTarget {
+        label,
+        path,
+        format: ConfigFormat::Json,
+        json_layout,
         stdio_type,
         condition,
     };
@@ -172,6 +219,7 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
                     label: "config",
                     path: dir.join("config.toml"),
                     format: ConfigFormat::Toml,
+                    json_layout: JsonLayout::McpServers,
                     stdio_type: false,
                     condition: Condition::Always,
                 }],
@@ -211,6 +259,86 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
                 ],
             }
         }
+        AgentId::Cursor => {
+            let dir = paths.cursor_dir();
+            AgentSpec {
+                detect: vec![dir.clone()],
+                mcp: vec![json("mcp", dir.join("mcp.json"), false, Condition::Always)],
+                skills: vec![folder(dir.join("skills"))],
+            }
+        }
+        AgentId::VsCode => {
+            let user = paths.vscode_user_dir();
+            let copilot = paths.copilot_dir();
+            let shared = paths.shared_agents_dir();
+            let copilot_only = !user.is_dir() && copilot.is_dir();
+            let copilot_mcp_cond = if copilot_only {
+                Condition::Always
+            } else if copilot_cli_present(&copilot) {
+                Condition::ParentExistsOrForced
+            } else {
+                Condition::FileExistsOrForced
+            };
+            AgentSpec {
+                detect: vec![user.clone(), copilot.clone()],
+                mcp: vec![
+                    json_with(
+                        "user",
+                        user.join("mcp.json"),
+                        JsonLayout::Servers,
+                        true,
+                        if copilot_only {
+                            Condition::ParentExistsOrForced
+                        } else {
+                            Condition::Always
+                        },
+                    ),
+                    json("copilot", copilot.join("mcp-config.json"), false, copilot_mcp_cond),
+                ],
+                skills: vec![
+                    folder(copilot.join("skills")),
+                    SkillTarget {
+                        dir: shared.join("skills"),
+                        layout: SkillLayout::Folder,
+                        condition: Condition::DirExists,
+                        gate: Some(shared),
+                    },
+                ],
+            }
+        }
+        AgentId::GeminiCli => {
+            let dir = paths.gemini_cli_dir();
+            let settings = dir.join("settings.json");
+            let skills = dir.join("skills");
+            // Do not detect on bare `~/.gemini` (shared with Antigravity).
+            AgentSpec {
+                detect: vec![settings.clone(), skills.clone()],
+                mcp: vec![json("settings", settings, false, Condition::Always)],
+                skills: vec![folder(skills)],
+            }
+        }
+        AgentId::Windsurf => {
+            let dir = paths.windsurf_dir();
+            AgentSpec {
+                detect: vec![dir.clone()],
+                mcp: vec![json("config", dir.join("mcp_config.json"), false, Condition::Always)],
+                skills: vec![folder(dir.join("skills"))],
+            }
+        }
+        AgentId::OpenCode => {
+            let dir = paths.opencode_dir();
+            AgentSpec {
+                detect: vec![dir.clone()],
+                mcp: vec![json_with(
+                    "config",
+                    dir.join("opencode.json"),
+                    JsonLayout::OpenCode,
+                    false,
+                    Condition::Always,
+                )],
+                skills: vec![folder(dir.join("skills"))],
+            }
+        }
     }
 }
 
@@ -218,6 +346,7 @@ fn mcp_applies(t: &McpTarget, force_all: bool) -> bool {
     match t.condition {
         Condition::Always => true,
         Condition::ParentExistsOrForced => force_all || t.path.parent().is_some_and(Path::is_dir),
+        Condition::FileExistsOrForced => force_all || t.path.is_file(),
         Condition::DirExists => t.path.parent().is_some_and(Path::is_dir),
     }
 }
@@ -226,6 +355,7 @@ fn skills_apply(t: &SkillTarget, force_all: bool) -> bool {
     match t.condition {
         Condition::Always => true,
         Condition::ParentExistsOrForced => force_all || t.dir.parent().is_some_and(Path::is_dir),
+        Condition::FileExistsOrForced => force_all || t.dir.is_dir(),
         Condition::DirExists => t.gate.as_deref().unwrap_or(&t.dir).is_dir(),
     }
 }
@@ -518,7 +648,9 @@ fn failed(target: &McpTarget, err: AgentError) -> McpFileReport {
 fn upsert_mcp(ctx: &AgentContext, id: AgentId, target: &McpTarget, entry: &McpEntry) -> McpFileReport {
     let run = || -> Result<McpFileReport> {
         let old = read_optional(&target.path)?;
-        let Some(new) = config::upsert(target.format, &target.path, old.as_deref(), entry)? else {
+        let Some(new) =
+            config::upsert_with_layout(target.format, target.json_layout, &target.path, old.as_deref(), entry)?
+        else {
             return Ok(mcp_report(target, Action::Unchanged));
         };
         let backup = match &old {
@@ -623,7 +755,7 @@ fn remove_mcp(
             return Ok(mcp_report(target, Action::Absent));
         };
         if opts.only_this_install {
-            match config::inspect(target.format, &target.path, &old)? {
+            match config::inspect_with_layout(target.format, target.json_layout, &target.path, &old)? {
                 None => return Ok(mcp_report(target, Action::Absent)),
                 Some(cmd) if !exe.is_some_and(|exe| same_path(&cmd, exe)) => {
                     return Ok(mcp_report(target, Action::Kept));
@@ -631,7 +763,7 @@ fn remove_mcp(
                 Some(_) => {}
             }
         }
-        let Some(new) = config::remove(target.format, &target.path, &old)? else {
+        let Some(new) = config::remove_with_layout(target.format, target.json_layout, &target.path, &old)? else {
             return Ok(mcp_report(target, Action::Absent));
         };
         let backup = backup(&ctx.backups_dir, id.as_str(), &target.path)?;
@@ -805,7 +937,7 @@ fn mcp_status(target: &McpTarget, exe: Option<&Path>) -> McpStatus {
         error: None,
     };
     let inspected = read_optional(&target.path).and_then(|text| match text {
-        Some(text) => config::inspect(target.format, &target.path, &text),
+        Some(text) => config::inspect_with_layout(target.format, target.json_layout, &target.path, &text),
         None => Ok(None),
     });
     match inspected {
@@ -866,17 +998,36 @@ mod tests {
     #[test]
     fn agent_ids_parse() {
         assert_eq!(
-            parse_agent_list(&["claude, codex", "claude", "", "SiliconFlower"]).unwrap(),
-            vec![AgentId::Claude, AgentId::Codex, AgentId::SiliconFlower]
+            parse_agent_list(&["claude, codex", "claude", "", "SiliconFlower", "cursor", "gemini-cli"]).unwrap(),
+            vec![
+                AgentId::Claude,
+                AgentId::Codex,
+                AgentId::SiliconFlower,
+                AgentId::Cursor,
+                AgentId::GeminiCli,
+            ]
         );
         assert!(matches!(
-            parse_agent_list(&["cursor"]),
+            parse_agent_list(&["unknown-agent"]),
             Err(AgentError::UnknownAgent(_))
         ));
         assert_eq!(
             AgentId::ALL.map(|a| a.to_string()),
-            ["siliconflower", "claude", "codex", "antigravity"]
+            [
+                "siliconflower",
+                "claude",
+                "codex",
+                "antigravity",
+                "cursor",
+                "vscode",
+                "gemini-cli",
+                "windsurf",
+                "opencode",
+            ]
         );
+        for id in AgentId::ALL {
+            assert_eq!(serde_json::to_value(id).unwrap(), serde_json::json!(id.as_str()));
+        }
     }
 
     #[test]

@@ -168,7 +168,12 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
         json!(["siliconflower", "claude", "codex", "antigravity"])
     );
     assert_eq!(doc["sandbox"], true);
-    for status in doc["agents"].as_array().unwrap() {
+    for status in doc["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["detected"] == true)
+    {
         assert_eq!(status["configured"], true, "{status:#}");
         let applicable_skills: Vec<&Value> = status["skills"]
             .as_array()
@@ -270,6 +275,19 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     let snippet: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(snippet["mcpServers"]["anvil"]["args"], json!(["mcp"]));
     assert_eq!(snippet["mcpServers"]["anvil"]["env"]["ANVIL_HOME"], home_str.as_str());
+    let out = run(anvil(&sandbox)
+        .args(["agents", "print-config", "--format", "vscode", "--dest"])
+        .arg(&home));
+    let snippet: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(snippet["servers"]["anvil"]["type"], "stdio");
+    assert_eq!(snippet["servers"]["anvil"]["command"], exe.as_str());
+    let out = run(anvil(&sandbox)
+        .args(["agents", "print-config", "--format", "opencode", "--dest"])
+        .arg(&home));
+    let snippet: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(snippet["mcp"]["anvil"]["type"], "local");
+    assert_eq!(snippet["mcp"]["anvil"]["command"], json!([exe.as_str(), "mcp"]));
+    assert_eq!(snippet["mcp"]["anvil"]["environment"]["ANVIL_HOME"], home_str.as_str());
 
     // --- idempotent re-install ---------------------------------------------------
     let before = fs::read_to_string(&agents.codex_config).unwrap();
@@ -393,7 +411,7 @@ fn agents_setup_without_detected_agents_and_explicit_selection() {
     assert!(sandbox.join("home/.codex/skills/c-modern/SKILL.md").is_file());
 
     // Unknown agent names are rejected.
-    let out = run(anvil(&sandbox).args(["agents", "remove", "--only", "cursor", "--yes", "--json"]));
+    let out = run(anvil(&sandbox).args(["agents", "remove", "--only", "unknown-agent", "--yes", "--json"]));
     assert_eq!(out.status.code(), Some(1));
     assert!(json(&out)["error"].as_str().unwrap().contains("unknown agent"));
 
