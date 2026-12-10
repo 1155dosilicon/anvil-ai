@@ -92,8 +92,10 @@ impl ToolCallOutcome {
     }
 
     pub(crate) fn err(message: impl Into<String>) -> Self {
+        let message = message.into();
+        // `summary` mirrors `error` so agents reading only `summary` (as on report payloads) still see the reason.
         Self {
-            payload: json!({ "ok": false, "error": message.into() }),
+            payload: json!({ "ok": false, "summary": message, "error": message }),
             is_error: true,
         }
     }
@@ -1798,6 +1800,10 @@ mod tests {
         let sym = registry.call_tool("lsp_symbols", &json!({}));
         assert!(sym.is_error);
         assert!(sym.payload["error"].as_str().unwrap().contains("file"));
+        assert_eq!(
+            sym.payload["summary"], sym.payload["error"],
+            "error payloads mirror `error` into `summary`"
+        );
 
         // cc_lint/cc_format with neither `files` nor `file` return a clear usage error.
         for name in ["cc_lint", "cc_format"] {

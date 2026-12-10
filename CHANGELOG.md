@@ -11,6 +11,7 @@ MCP tool names and descriptions tuned for tool selection by AI agents, measured 
   | `cc_lint_format(tool: "clang-format")` | `cc_format` |
 - **`cc_lint` / `cc_format`:** `mode` (`check` or `fix`) is now required. Models asked to "reformat" or "fix" often omitted it and silently got a check.
 - **`guide_read`:** `name` is an enum of the embedded guide names and the description gives each guide's topic; models used to guess `c-modern` for C++.
+- **Error payloads:** `{ "ok": false }` results now repeat `error` in `summary`, so agents that read only `summary` (as on build/test reports) still see the reason.
 - **Descriptions:** `run_program`/`debug_run`, `lsp_hover`/`lsp_type_definition`, `lsp_diagnostics`/`lsp_code_actions` and `cc_lint` now say when to use the tool instead of its neighbour.
 - **Tests:** the `tools/list` size guard rises from 18,000 to 18,500 bytes; new checks for unique tool names, removed names, the `guide_read` enum, required `mode`, and a live `cc_format` check -> fix -> check round trip.
 - **Docs & skills:** README, `templates/AGENTS.md`, MCP `instructions` and the `anvil-toolkit`, `c-modern` and `cpp-modern` skills use the new names.
