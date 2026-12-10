@@ -24,7 +24,7 @@ Não confunda:
 | `anvil-env` | Shims multicall, PATH do usuário (`HKCU\Environment`), `anvil env`, doctor e smoke tests, checagens do Windows | `dispatch.rs`, `shim.rs`, `userenv.rs`, `doctor.rs`, `wincheck.rs` |
 | `anvil-agents` | Adaptadores por agente (detecção, setup com backup, remoção), edição de configs JSON/TOML, skills, templates do USB | `agents.rs`, `config.rs`, `skills.rs`, `templates.rs` |
 | `anvil-lsp` | Cliente LSP para rust-analyzer e clangd, pool, edições em UTF-16 | `client.rs`, `pool.rs`, `edit.rs` |
-| `anvil-mcp` | Servidor MCP stdio | `protocol.rs` (JSON-RPC, `INSTRUCTIONS`, concorrência, roots), `tools.rs` (schemas em `list_tools`, dispatch em `call_tool_with`, validação em `check_params`), `toolchain.rs` (roda cargo/clang/cmake/lldb), `diag.rs` (parse de diagnósticos), `pe.rs` (DLLs/CRT) |
+| `anvil-mcp` | Servidor MCP stdio | `protocol.rs` (JSON-RPC, `INSTRUCTIONS`, concorrência, roots), `tools.rs` (schemas em `list_tools`, dispatch em `call_tool_with`, validação em `check_params`), `toolchain/` (roda cargo/clang/cmake/lldb: `mod.rs` tem `CallContext` e `resolve_tool`, `report.rs` monta a resposta, e há um arquivo por runner: `cargo.rs`, `cc_build.rs` + `cmake.rs` + `cc_files.rs` + `make.rs`, `ctest.rs`, `program.rs`, `debug.rs`, `lint.rs`; `artifacts.rs` e `link.rs` são checagens pós-build), `diag.rs` (parse de diagnósticos), `pe.rs` (DLLs/CRT) |
 | `anvil-bundle` | Receita upstream, `init-usb`/`sync`/`verify`, repack, crates offline | `recipe.rs`, `usb.rs`, `repack.rs`, `crates.rs` |
 | `anvil-cli` | Binário `anvil`; o dispatch multicall roda antes do clap | `main.rs`, `cli.rs`, `commands/*` |
 
