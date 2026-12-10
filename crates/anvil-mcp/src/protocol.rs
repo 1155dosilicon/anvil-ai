@@ -38,10 +38,10 @@ const ROOTS_WAIT_BUDGET: Duration = Duration::from_millis(250);
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, Make, NASM, LLDB, clangd, rust-analyzer). \
 All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against active MCP roots or the workspace. \
-Loop: build with rust_cargo (check/build/test/clippy/clippy_fix/doc/fmt/cached_crates + `env`) or cc_build (direct Clang/NASM, CMake+Ninja, or Makefile; supports `sanitizers`, `env`, returns output/executables, auto-refreshes clangd), lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program (`env`), debug crashes with debug_run (supports `stdin`, `env`, `breakpoints` with `ignore N`/`if expr`, `unresolved_breakpoints`). \
+Loop: build with rust_cargo (check/build/test/clippy/clippy_fix/doc/fmt/cached_crates + `env`) or cc_build (direct Clang/NASM, CMake+Ninja, or Makefile; supports `sanitizers`, `env`, returns output/executables, auto-refreshes clangd), lint C/C++ with cc_lint and format with cc_format (`mode` check or fix), test with rust_cargo(test)/cc_test, run with run_program (`env`), debug crashes with debug_run (supports `stdin`, `env`, `breakpoints` with `ignore N`/`if expr`, `unresolved_breakpoints`). \
 Read `summary` first, then `diagnostics` (errors prioritized; `label`, `notes`, exact `fixes`) or `tests.failures`. \
 Verbose fields (`command`, raw stdout/stderr, redundant debug transcripts, applied rename edits) are omitted by default (`output_omitted`/`truncated`/`warnings_omitted` flag cuts); pass `verbose: true` to include them. \
-For plain text search use grep/rg; use lsp_* (`lsp_diagnostics` accepts `file` or `files`) for types, expand_macro, semantic definition/implementation/type_definition/references/call_hierarchy and rename — pass `symbol` on `line` instead of counting `col` (if `indexing` or `complete: false`, call again). Read-only LSP calls run in parallel. Guides: skill_list / skill_read.";
+For plain text search use grep/rg; use lsp_* (`lsp_diagnostics` accepts `file` or `files`) for types, expand_macro, semantic definition/implementation/type_definition/references/call_hierarchy and rename — pass `symbol` on `line` instead of counting `col` (if `indexing` or `complete: false`, call again). Read-only LSP calls run in parallel. Guides: guide_list / guide_read.";
 
 type Shared<'a, W> = Arc<Mutex<&'a mut W>>;
 
@@ -744,14 +744,14 @@ mod tests {
         for id in 1..=4 {
             input.extend_from_slice(
                 format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"skill_list\",\"arguments\":{{}}}}}}\n"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"guide_list\",\"arguments\":{{}}}}}}\n"
                 )
                 .as_bytes(),
             );
         }
         input.extend_from_slice(
             br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_program","arguments":{"program":"C:\\Windows\\System32\\cmd.exe","args":["/C","echo barrier"]}}}
-{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"skill_read","arguments":{"name":"rust-systems"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"guide_read","arguments":{"name":"rust-systems"}}}
 "#,
         );
 
@@ -877,7 +877,7 @@ mod tests {
 
         // Null `arguments` normalizes to `{}`.
         let call = parse_tool_call(
-            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"skill_list","arguments":null}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"guide_list","arguments":null}}"#,
         )
         .unwrap();
         assert!(call.args.is_object());

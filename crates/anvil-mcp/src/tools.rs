@@ -135,6 +135,9 @@ fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool
 }
 
 const VERBOSE_PROP: &str = "Full raw stdout/stderr.";
+const MODE_PROP: &str = "check = only report; fix = rewrite the files.";
+/// One topic per embedded guide; a unit test keeps it in sync with `agent_skills::managed_names()`.
+const GUIDE_READ_DESC: &str = "Read a built-in Anvil coding guide: anvil-toolkit (setup/MCP), rust-systems (Rust), c-modern (C), cpp-modern (C++), cmake-ninja-debug (CMake/Ninja/LLDB).";
 
 fn env_prop() -> Value {
     json!({
@@ -214,8 +217,8 @@ impl ToolRegistry {
             | "lsp_references"
             | "lsp_symbols"
             | "lsp_call_hierarchy"
-            | "skill_list"
-            | "skill_read" => true,
+            | "guide_list"
+            | "guide_read" => true,
             "rust_cargo" => str_arg(args, "action") == Some("cached_crates"),
             "lsp_rename" => bool_arg(args, "apply") == Some(false),
             "lsp_code_actions" => args.get("apply").is_none_or(Value::is_null) && str_arg(args, "title").is_none(),
@@ -225,6 +228,7 @@ impl ToolRegistry {
 
     /// MCP `tools/list` schema definitions — concise and explicit so even small models pick accurately.
     pub fn list_tools(&self) -> Vec<Value> {
+        let guides = agent_skills::managed_names();
         vec![
             json!({
                 "name": "anvil_doctor",
@@ -309,14 +313,13 @@ impl ToolRegistry {
                 }
             }),
             json!({
-                "name": "cc_lint_format",
-                "description": "Run clang-format or clang-tidy (check/fix). clang-tidy uses default checks without .clang-tidy and auto-finds compile_commands.json.",
-                "annotations": annotations("clang-format / clang-tidy", false, false, true),
+                "name": "cc_lint",
+                "description": "Find likely bugs, bad practices and modernization issues in C/C++ with clang-tidy (mode=fix applies fixes). Default checks without .clang-tidy; auto-finds compile_commands.json.",
+                "annotations": annotations("Lint C/C++ (clang-tidy)", false, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "enum": ["clang-format", "clang-tidy"], "description": "Tool." },
-                        "mode": { "type": "string", "enum": ["check", "fix"], "description": "Mode ('check')." },
+                        "mode": { "type": "string", "enum": ["check", "fix"], "description": MODE_PROP },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Source files." },
                         "file": { "type": "string", "description": "Single source (alias)." },
                         "workspace": { "type": "string", "description": "Working dir." },
@@ -324,12 +327,29 @@ impl ToolRegistry {
                         "timeout_secs": { "type": "integer", "description": "Timeout s (120)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
-                    "required": ["tool"]
+                    "required": ["mode"]
+                }
+            }),
+            json!({
+                "name": "cc_format",
+                "description": "Check or fix C/C++ formatting (indentation, spacing, line breaks) with clang-format; mode=fix reformats.",
+                "annotations": annotations("Format C/C++ (clang-format)", false, false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["check", "fix"], "description": MODE_PROP },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Source files." },
+                        "file": { "type": "string", "description": "Single source (alias)." },
+                        "workspace": { "type": "string", "description": "Working dir." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s (120)." },
+                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
+                    },
+                    "required": ["mode"]
                 }
             }),
             json!({
                 "name": "run_program",
-                "description": "Run a built .exe with args/stdin/env/timeout. Returns exit_code, stdout/stderr, ASan/UBSan summary, crash decode, missing_dlls, CRT-mix warnings.",
+                "description": "Run a built .exe normally: exit_code, stdout/stderr, ASan/UBSan summary, crash decode, missing_dlls, CRT-mix warnings. To find where it crashes or stop at breakpoints, use debug_run.",
                 "annotations": annotations("Run program", false, true, false),
                 "inputSchema": {
                     "type": "object",
@@ -348,7 +368,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "debug_run",
-                "description": "Run an .exe under LLDB (batch) with stdin/env/breakpoints. Stops at breakpoints or crash; returns stop_reason, backtrace, frame-0 variables, and unresolved_breakpoints.",
+                "description": "Debug an .exe under LLDB (batch): find where it crashes or stop at breakpoints. Returns stop_reason, backtrace, frame-0 variables, unresolved_breakpoints.",
                 "annotations": annotations("Debug with LLDB", false, true, false),
                 "inputSchema": {
                     "type": "object",
@@ -368,7 +388,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_diagnostics",
-                "description": "1-based LSP diagnostics for Rust/C/C++ (`file` or batch `files`). Call again if `complete: false`.",
+                "description": "Current compiler errors/warnings (1-based) for Rust/C/C++ `file` or batch `files` from the language server, without building. For an automatic fix use lsp_code_actions. Call again if `complete: false`.",
                 "annotations": annotations("LSP diagnostics", true, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -381,7 +401,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_hover",
-                "description": "Type signature/docs at 1-based (line, col or symbol); set `expand_macro: true` on a Rust macro/derive to expand via rust-analyzer.",
+                "description": "Type, signature and docs of the symbol at 1-based (line, col or symbol); use it to see what type something has. `expand_macro: true` on a Rust macro/derive expands it.",
                 "annotations": annotations("LSP hover", true, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -406,7 +426,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_type_definition",
-                "description": "Go to the type definition of a variable/expression at 1-based (line, col or symbol) with snippets.",
+                "description": "Jump to the source where the type of a variable/expression is defined, at 1-based (line, col or symbol), with snippets. To just see the type, use lsp_hover.",
                 "annotations": annotations("LSP type definition", true, false, true),
                 "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
             }),
@@ -466,7 +486,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_code_actions",
-                "description": "List quick fixes/refactorings at 1-based (line, col or symbol) / range; pass `apply` (index) or `title` to apply.",
+                "description": "Automatic quick fixes/refactorings for an error, warning or code at 1-based (line, col or symbol) / range; apply one with `apply` (index) or `title`.",
                 "annotations": annotations("LSP code actions", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -480,19 +500,19 @@ impl ToolRegistry {
                 }
             }),
             json!({
-                "name": "skill_list",
-                "description": "List built-in Anvil coding guides.",
-                "annotations": annotations("List skills", true, false, true),
+                "name": "guide_list",
+                "description": format!("List the built-in Anvil coding guides ({}).", guides.join(", ")),
+                "annotations": annotations("List guides", true, false, true),
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             json!({
-                "name": "skill_read",
-                "description": "Read a built-in Anvil coding guide by name.",
-                "annotations": annotations("Read skill", true, false, true),
+                "name": "guide_read",
+                "description": GUIDE_READ_DESC,
+                "annotations": annotations("Read guide", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string", "description": "Guide name (e.g. 'rust-systems', 'c-modern')." }
+                        "name": { "type": "string", "enum": guides, "description": "Guide name." }
                     },
                     "required": ["name"]
                 }
@@ -521,7 +541,8 @@ impl ToolRegistry {
             "rust_cargo" => self.call_rust_cargo(args, ctx),
             "cc_build" => self.call_cc_build(args, ctx),
             "cc_test" => self.call_cc_test(args, ctx),
-            "cc_lint_format" => self.call_cc_lint_format(args, ctx),
+            "cc_lint" => self.call_cc_lint_format("clang-tidy", args, ctx),
+            "cc_format" => self.call_cc_lint_format("clang-format", args, ctx),
             "run_program" => self.call_run_program(args, ctx),
             "debug_run" => self.call_debug_run(args, ctx),
             "lsp_diagnostics" => self.call_lsp_diagnostics(args, ctx),
@@ -534,8 +555,8 @@ impl ToolRegistry {
             "lsp_symbols" => self.call_lsp_symbols(args, ctx),
             "lsp_rename" => self.call_lsp_rename(args, ctx),
             "lsp_code_actions" => self.call_lsp_code_actions(args, ctx),
-            "skill_list" => self.call_skill_list(),
-            "skill_read" => self.call_skill_read(args),
+            "guide_list" => self.call_guide_list(),
+            "guide_read" => self.call_guide_read(args),
             other => ToolCallOutcome::err(format!("unknown tool '{other}' (call tools/list to see valid tools)")),
         }
     }
@@ -783,9 +804,14 @@ impl ToolRegistry {
         }
     }
 
-    fn call_cc_lint_format(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
-        let Some(tool) = str_arg(args, "tool") else {
-            return ToolCallOutcome::err("missing required parameter `tool`");
+    /// `cc_lint` (clang-tidy) and `cc_format` (clang-format) share one runner.
+    fn call_cc_lint_format(&self, tool: &str, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        let mode = match str_arg(args, "mode") {
+            Some(m @ ("check" | "fix")) => m,
+            Some(other) => {
+                return ToolCallOutcome::err(format!("unsupported mode '{other}' (expected: check, fix)"));
+            }
+            None => return ToolCallOutcome::err("missing required parameter `mode` (check or fix)"),
         };
         let raw_files = match string_list_lenient(args, "files") {
             Ok(v) => v,
@@ -814,7 +840,7 @@ impl ToolRegistry {
         let req = CcLintFormatRequest {
             workspace,
             tool: tool.to_string(),
-            mode: str_arg(args, "mode").unwrap_or("check").to_string(),
+            mode: mode.to_string(),
             files,
             // Resolve here: the working directory may be the file's folder, not the project root.
             build_dir: str_arg(args, "build_dir").map(|bd| self.absolute_if(bd, args).display().to_string()),
@@ -1404,7 +1430,7 @@ impl ToolRegistry {
         }
     }
 
-    fn call_skill_list(&self) -> ToolCallOutcome {
+    fn call_guide_list(&self) -> ToolCallOutcome {
         let items: Vec<Value> = agent_skills::embedded()
             .iter()
             .map(|s| {
@@ -1418,11 +1444,11 @@ impl ToolRegistry {
         ToolCallOutcome::ok(json!({
             "ok": true,
             "count": items.len(),
-            "skills": items
+            "guides": items
         }))
     }
 
-    fn call_skill_read(&self, args: &Value) -> ToolCallOutcome {
+    fn call_guide_read(&self, args: &Value) -> ToolCallOutcome {
         let Some(name) = str_arg(args, "name") else {
             return ToolCallOutcome::err("missing required parameter `name`");
         };
@@ -1435,7 +1461,7 @@ impl ToolRegistry {
                 "content": content,
             })),
             None => ToolCallOutcome::err(format!(
-                "unknown skill '{name}' (available: {})",
+                "unknown guide '{name}' (available: {})",
                 agent_skills::managed_names().join(", ")
             )),
         }
@@ -1773,10 +1799,21 @@ mod tests {
         assert!(sym.is_error);
         assert!(sym.payload["error"].as_str().unwrap().contains("file"));
 
-        // cc_lint_format with neither `files` nor `file` returns a clear usage error.
-        let lint = registry.call_tool("cc_lint_format", &json!({ "tool": "clang-format" }));
-        assert!(lint.is_error);
-        assert!(lint.payload["error"].as_str().unwrap().contains("files"));
+        // cc_lint/cc_format with neither `files` nor `file` return a clear usage error.
+        for name in ["cc_lint", "cc_format"] {
+            let lint = registry.call_tool(name, &json!({ "mode": "check" }));
+            assert!(lint.is_error, "{name}");
+            assert!(lint.payload["error"].as_str().unwrap().contains("files"), "{name}");
+            // `mode` is required so a "reformat"/"fix" request cannot silently run a check.
+            let no_mode = registry.call_tool(name, &json!({ "file": "a.c" }));
+            assert!(no_mode.is_error, "{name}");
+            assert!(no_mode.payload["error"].as_str().unwrap().contains("mode"), "{name}");
+            let bad_mode = registry.call_tool(name, &json!({ "file": "a.c", "mode": "write" }));
+            assert!(
+                bad_mode.payload["error"].as_str().unwrap().contains("check, fix"),
+                "{name}"
+            );
+        }
 
         // expand_macro on a C++ file fails fast without spawning clangd.
         let cpp = ws.join("main.cpp");
@@ -1813,7 +1850,35 @@ mod tests {
         // Schemas expose all new tools and parameters.
         let tools = registry.list_tools();
         let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
-        assert_eq!(tools.len(), 19, "expected 19 MCP tools");
+        assert_eq!(tools.len(), 20, "expected 20 MCP tools");
+        for old in ["cc_lint_format", "skill_list", "skill_read"] {
+            assert!(!tools.iter().any(|t| t["name"] == old), "{old} was renamed in 0.6.0");
+        }
+        let mut names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), tools.len(), "tool names must be unique");
+        // guide_read lists the real guide names so models do not guess them.
+        let guide_enum = tool("guide_read")["inputSchema"]["properties"]["name"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            guide_enum,
+            agent_skills::managed_names()
+                .iter()
+                .map(|n| json!(n))
+                .collect::<Vec<_>>()
+        );
+        for name in ["cc_lint", "cc_format"] {
+            assert_eq!(tool(name)["inputSchema"]["required"], json!(["mode"]), "{name}");
+        }
+        for guide in agent_skills::managed_names() {
+            assert!(
+                GUIDE_READ_DESC.contains(&format!("{guide} (")),
+                "GUIDE_READ_DESC must describe {guide}"
+            );
+        }
         for name in ["lsp_implementation", "lsp_type_definition", "lsp_call_hierarchy"] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing tool {name}");
             assert!(
@@ -1836,7 +1901,9 @@ mod tests {
         assert!(tool("debug_run")["inputSchema"]["properties"]["stdin"].is_object());
         assert!(tool("cc_build")["inputSchema"]["properties"]["sanitizers"].is_object());
         assert!(tool("cc_test")["inputSchema"]["properties"]["sanitizers"].is_object());
-        assert!(tool("cc_lint_format")["inputSchema"]["properties"]["timeout_secs"].is_object());
+        assert!(tool("cc_lint")["inputSchema"]["properties"]["timeout_secs"].is_object());
+        assert!(tool("cc_lint")["inputSchema"]["properties"]["build_dir"].is_object());
+        assert!(tool("cc_format")["inputSchema"]["properties"]["timeout_secs"].is_object());
         assert!(
             tool("rust_cargo")["inputSchema"]["properties"]["action"]["enum"]
                 .as_array()
@@ -1880,10 +1947,12 @@ mod tests {
         assert!(!registry.is_concurrent_read_only("lsp_code_actions", &json!({ "apply": 0 })));
         assert!(!registry.is_concurrent_read_only("cc_build", &json!({})));
 
-        // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
+        // Keep `tools/list` lean so every agent turn spends fewer prompt tokens. Raised from 18_000
+        // in 0.6.0 for the cc_lint/cc_format split and the "use X instead" hints, which raised
+        // tool-selection accuracy from 92.0% to 97.6% in eval/tool-selection.
         let list_json = serde_json::to_string(&tools).unwrap();
         assert!(
-            list_json.len() < 18_000,
+            list_json.len() < 18_500,
             "tools/list grew too large: {} bytes",
             list_json.len()
         );
@@ -1922,9 +1991,9 @@ mod tests {
             msg.starts_with("unknown parameters `exe`, `timeout` (did you mean `timeout_secs`?)"),
             "{msg}"
         );
-        assert!(error("skill_list", json!({ "x": 1 })).ends_with("valid parameters: none"));
+        assert!(error("guide_list", json!({ "x": 1 })).ends_with("valid parameters: none"));
         // `null` counts as absent (clients that send every optional field).
-        assert!(!registry.call_tool("skill_list", &json!({ "x": null })).is_error);
+        assert!(!registry.call_tool("guide_list", &json!({ "x": null })).is_error);
 
         let declared: Vec<String> = ["col", "env", "files", "filter", "workspace", "timeout_secs"]
             .map(String::from)

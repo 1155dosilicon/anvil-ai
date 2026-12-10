@@ -72,8 +72,8 @@ fn handshake_tools_list_skills_doctor_and_errors() {
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skill_list","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"skill_read","arguments":{"name":"rust-systems"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"guide_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"guide_read","arguments":{"name":"rust-systems"}}}),
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"anvil_doctor","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":7,"method":"unknown/method"}),
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}),
@@ -94,7 +94,7 @@ fn handshake_tools_list_skills_doctor_and_errors() {
     assert_eq!(responses[1]["id"], 2);
 
     let tools = by_id(3)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     for name in [
         "lsp_diagnostics",
         "lsp_implementation",
@@ -120,9 +120,10 @@ fn handshake_tools_list_skills_doctor_and_errors() {
     assert!(tools.iter().any(|t| t["name"] == "rust_cargo"));
     assert!(tools.iter().any(|t| t["name"] == "cc_build"));
 
-    let (skill_list, err) = parse_tool_payload(by_id(4));
+    let (guide_list, err) = parse_tool_payload(by_id(4));
     assert!(!err);
-    assert_eq!(skill_list["count"], 5);
+    assert_eq!(guide_list["count"], 5);
+    assert_eq!(guide_list["guides"].as_array().unwrap().len(), 5);
 
     let (skill_doc, err) = parse_tool_payload(by_id(5));
     assert!(!err);
@@ -1032,8 +1033,8 @@ fn real_cc_build_test_run_and_debug_loop() {
     // clang-tidy without `.clang-tidy` or `build_dir`: uses Anvil default checks and finds `build/compile_commands.json`.
     let (p, err) = call(
         10,
-        "cc_lint_format",
-        json!({ "tool": "clang-tidy", "files": [main_cpp], "verbose": true }),
+        "cc_lint",
+        json!({ "mode": "check", "files": [main_cpp], "verbose": true }),
     );
     assert!(!err, "{p}");
     assert!(
@@ -1049,6 +1050,15 @@ fn real_cc_build_test_run_and_debug_loop() {
         "should auto-detect build/compile_commands.json: {p}"
     );
 
+    // cc_format: `check` reports badly formatted code, `fix` rewrites it, then `check` passes.
+    w("src/fmt_me.cpp", "int   main( ){return 0;}\n");
+    let fmt_me = ws.join("src").join("fmt_me.cpp").display().to_string();
+    let (p, err) = call(13, "cc_format", json!({ "mode": "check", "file": fmt_me }));
+    assert!(err, "unformatted file must fail the check: {p}");
+    let (p, err) = call(14, "cc_format", json!({ "mode": "fix", "file": fmt_me }));
+    assert!(!err, "{p}");
+    let (p, err) = call(15, "cc_format", json!({ "mode": "check", "file": fmt_me }));
+    assert!(!err, "formatted file must pass the check: {p}");
     // Non-standalone C++ build (`static_link: false`) warns about libc++.dll, `run_program` names it in `missing_dlls`
     // and suggests `anvil_env: true`, and `anvil_env: true` runs it cleanly.
     w(
