@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.4
+
+MCP tool calls now fail fast with actionable errors on guessed parameter names and missing workspaces, instead of silently ignoring them or returning raw OS errors.
+
+- **Argument validation (`anvil-mcp`):**
+  - Parameters not declared in a tool's `inputSchema` are rejected with a suggestion and the valid names (``unknown parameter `breakpoint` (did you mean `breakpoints`?) for tool `debug_run`; valid parameters: program (required), ...``). Before, a guessed name such as `path` was ignored and `rust_cargo` ran on the default workspace. `null` values still count as absent.
+  - An explicit `workspace` that does not exist, or is a file, is reported with its path on every tool, instead of `os error 267` from spawning the process there.
+  - `rust_cargo` requires a `Cargo.toml` in the workspace or a parent directory (a crate subdirectory still works; skipped when `extra_args` has `--manifest-path`), mirroring the `CMakeLists.txt`/`Makefile` check of `cc_build`.
+  - `breakpoints`, `commands`, `files` and `sanitizers` accept a single string as a one-item list; `args` and `extra_args` still require an array.
+  - Behaviour change: undeclared keys that used to be ignored now fail, including `verbose` on tools that do not declare it and the undocumented `target`/`output` on `cc_test`.
+- **Docs & skills:** README covers argument validation and the `--yes --json` mode for agents (confirmations fail fast with `--json` or a non-terminal stdin); the `anvil-toolkit` skill notes the parameter checks.
+
 ## 0.5.3
 
 Five new AI agent adapters (including Gemini CLI), MCP roots, parallel read-only tool calls, first-class sanitizers and NASM win64 builds, richer LSP navigation, and fixes for stale clangd diagnostics and progress ordering.
