@@ -4,10 +4,17 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use anvil_core::paths::default_install_dir;
 use anvil_core::{EnvMode, InstallLayout};
 use anvil_mcp::tools::TOOL_COUNT;
 use anvil_mcp::{serve_stdio, ToolRegistry};
 use serde_json::{json, Value};
+
+/// The installation the real-toolchain tests use, found the same way `anvil install` finds it:
+/// `ANVIL_HOME`, otherwise `%LOCALAPPDATA%\anvil`.
+fn real_layout() -> InstallLayout {
+    InstallLayout::new(default_install_dir().expect("set ANVIL_HOME or LOCALAPPDATA"))
+}
 
 /// Skip a test whose Anvil toolchains are not installed. With `ANVIL_REQUIRE_REAL=1` the test
 /// fails instead, so a run meant to cover the real toolchains cannot pass without running them.
@@ -881,10 +888,7 @@ fn run_program_feeds_stdin_and_decodes_crashes() {
 /// linker errors, fix-its, CMake warnings, CTest failures and an LLDB backtrace.
 #[test]
 fn real_cc_build_test_run_and_debug_loop() {
-    let home = std::env::var_os("ANVIL_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"D:\anvil-home"));
-    let layout = InstallLayout::new(&home);
+    let layout = real_layout();
     let clangxx = layout.toolchain_dir("llvm").join("bin").join("clang++.exe");
     let cmake = layout.toolchain_dir("build-tools").join("bin").join("cmake.exe");
     if !clangxx.is_file() || !cmake.is_file() {
@@ -1150,11 +1154,7 @@ fn real_cc_build_test_run_and_debug_loop() {
 /// `lsp_implementation` / `lsp_type_definition` / `lsp_call_hierarchy`.
 #[test]
 fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
-    let home = std::env::var_os("ANVIL_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("anvil")))
-        .unwrap_or_else(|| std::path::PathBuf::from(r"D:\anvil-home"));
-    let layout = InstallLayout::new(&home);
+    let layout = real_layout();
     let clangxx = layout.toolchain_dir("llvm").join("bin").join("clang++.exe");
     let cmake = layout.toolchain_dir("build-tools").join("bin").join("cmake.exe");
     let nasm = layout.toolchain_dir("build-tools").join("bin").join("nasm.exe");
@@ -1481,14 +1481,7 @@ fn rust_cargo_cached_crates_and_clippy_fix_via_mcp() {
 
 #[test]
 fn cc_build_supports_makefile_via_mingw32_make() {
-    let anvil_home = std::env::var_os("ANVIL_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|d| std::path::PathBuf::from(d).join("anvil"))
-                .unwrap_or_else(|| std::path::PathBuf::from(r"D:\anvil-home"))
-        });
-    let layout = InstallLayout::new(&anvil_home);
+    let layout = real_layout();
     let make = layout
         .toolchain_dir("llvm")
         .join("bin")

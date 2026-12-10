@@ -5,8 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use anvil_core::paths::default_install_dir;
 use anvil_core::InstallLayout;
 use anvil_lsp::{DiagnosticsResult, LanguageKind, LspPool, ServerCommand};
+
+/// The installation the real-toolchain tests use, found the same way `anvil install` finds it:
+/// `ANVIL_HOME`, otherwise `%LOCALAPPDATA%\anvil`.
+fn real_layout() -> InstallLayout {
+    InstallLayout::new(default_install_dir().expect("set ANVIL_HOME or LOCALAPPDATA"))
+}
 
 /// Skip a test whose Anvil toolchains are not installed. With `ANVIL_REQUIRE_REAL=1` the test
 /// fails instead, so a run meant to cover the real toolchains cannot pass without running them.
@@ -679,10 +686,7 @@ fn rust_analyzer_waits_for_flycheck_and_normalizes_reference_drive_letter() {
 
 #[test]
 fn real_rust_analyzer_reports_unused_variable_diagnostic() {
-    let anvil_home = std::env::var_os("ANVIL_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
-    let layout = InstallLayout::new(&anvil_home);
+    let layout = real_layout();
     let ra_exe = layout
         .toolchain_dir("rust")
         .join("bin")
@@ -772,10 +776,7 @@ fn real_rust_analyzer_reports_unused_variable_diagnostic() {
 /// file, and clangd quick fixes are listed and applied.
 #[test]
 fn real_servers_rename_code_actions_and_readiness() {
-    let anvil_home = std::env::var_os("ANVIL_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
-    let layout = InstallLayout::new(&anvil_home);
+    let layout = real_layout();
     let exe = |tc: &str, name: &str| {
         layout
             .toolchain_dir(tc)
@@ -873,10 +874,7 @@ fn real_servers_rename_code_actions_and_readiness() {
 /// 3 files and `ok`; now it waits for the index, and never writes a partial rename.
 #[test]
 fn real_clangd_cold_rename_covers_every_file() {
-    let anvil_home = std::env::var_os("ANVIL_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
-    let layout = InstallLayout::new(&anvil_home);
+    let layout = real_layout();
     let clangd = layout
         .toolchain_dir("llvm")
         .join("bin")
@@ -1143,11 +1141,7 @@ fn resyncs_other_open_docs_closes_deleted_files_and_reloads_cargo_toml() {
 
 #[test]
 fn real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits() {
-    let anvil_home = std::env::var_os("ANVIL_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("anvil")))
-        .unwrap_or_else(|| PathBuf::from(r"D:\anvil-home"));
-    let layout = InstallLayout::new(&anvil_home);
+    let layout = real_layout();
     let clangd = layout
         .toolchain_dir("llvm")
         .join("bin")

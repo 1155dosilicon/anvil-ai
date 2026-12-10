@@ -48,7 +48,7 @@ cargo doc --workspace --no-deps   # links do rustdoc
 ```
 
 - Rode `cargo fmt` depois de editar Rust. O CI começa por `fmt --check`.
-- Os testes `real_*` de `crates/anvil-mcp/tests/server.rs` usam os toolchains em `ANVIL_HOME` (ou `D:\anvil-home`) e são pulados quando eles não existem (o mesmo vale para os `real_*` de `crates/anvil-lsp/tests/bridge.rs` e para `cc_build_supports_makefile_via_mingw32_make`). Para exigir que rodem, defina `ANVIL_REQUIRE_REAL=1`: aí o teste falha em vez de pular. Exemplo: `$env:ANVIL_REQUIRE_REAL='1'; cargo test -p anvil-mcp --test server real_; Remove-Item Env:ANVIL_REQUIRE_REAL`.
+- Os testes `real_*` de `crates/anvil-mcp/tests/server.rs` usam os toolchains em `ANVIL_HOME` (ou `%LOCALAPPDATA%\anvil`, a mesma regra do `anvil install`) e são pulados quando eles não existem (o mesmo vale para os `real_*` de `crates/anvil-lsp/tests/bridge.rs` e para `cc_build_supports_makefile_via_mingw32_make`). Para exigir que rodem, defina `ANVIL_REQUIRE_REAL=1`: aí o teste falha em vez de pular. Exemplo: `$env:ANVIL_REQUIRE_REAL='1'; cargo test -p anvil-mcp --test server real_; Remove-Item Env:ANVIL_REQUIRE_REAL`.
 - Não deixe `RUSTDOCFLAGS` nem `RUSTFLAGS` definidos no shell antes de `cargo test`. Os testes de `rust_cargo` herdam essas variáveis e falham (por exemplo, `RUSTDOCFLAGS=-D warnings` derruba o teste de `cargo doc`). Use `$env:RUSTDOCFLAGS='-D warnings'; cargo doc ...; Remove-Item Env:RUSTDOCFLAGS`.
 - Não exporte `CARGO_TARGET_DIR`: o rust-analyzer dos testes herda e fica esperando o lock do `cargo test`. Use `--target-dir`.
 
