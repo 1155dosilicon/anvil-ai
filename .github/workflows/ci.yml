@@ -15,7 +15,7 @@ jobs:
     name: Build & Test (windows-x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -48,7 +48,7 @@ jobs:
           Copy-Item target\release\anvil.exe dist\anvil-windows-x86_64.exe
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anvil-windows-x86_64.exe
           path: dist/anvil-windows-x86_64.exe
@@ -61,7 +61,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check that the tag matches the workspace version
         shell: pwsh
@@ -79,7 +79,7 @@ jobs:
           }
 
       - name: Download the tested binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
