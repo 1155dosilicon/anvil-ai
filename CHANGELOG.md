@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+Kiro CLI support; SiliconFlower removed.
+- **Agents:** new `kiro-cli` adapter. It is detected by `~/.kiro`, registers the MCP server in `~/.kiro/settings/mcp.json` and installs skills in `~/.kiro/skills/<name>/SKILL.md`. Use `--only kiro-cli`.
+- **Breaking:** the `siliconflower` agent, the `SILICONFLOWER_DATA_DIR` variable and the flat `<name>.md` skill layout are removed. `--only siliconflower` is now an unknown agent.
+
 ## 0.6.1
 Repository cleanup for people and agents changing the code; tools, CLI and MCP responses behave as in 0.6.0.
 - **Code layout (`anvil-mcp`):** `toolchain.rs` (3,867 lines) is now the `toolchain/` module, with one file per runner (`cargo`, `cached_crates`, `cc_build`, `cmake`, `cc_files`, `make`, `ctest`, `program`, `debug`, `lint`), the shared report in `report.rs` and post-build checks in `artifacts.rs` and `link.rs`. The public API is unchanged.
