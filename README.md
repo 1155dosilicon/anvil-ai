@@ -60,7 +60,7 @@ flowchart LR
     end
 
     subgraph AGENTS["Agentes Auto-Configurados"]
-        SF["SiliconFlower (GUI/CLI)"]
+        KR["Kiro CLI"]
         CC["Claude Code / Desktop"]
         CX["Codex (CLI/GUI)"]
         AG["Antigravity (CLI/GUI)"]
@@ -68,7 +68,7 @@ flowchart LR
     end
 
     BIN -->|"anvil.exe install --yes --json"| TC
-    SK -->|"emissor dual (SKILL.md / flat .md)"| AGENTS
+    SK -->|"emissor de skills (SKILL.md)"| AGENTS
     MCP <-->|"MCP stdio (caminho absoluto)"| AGENTS
     SHIM -.->|"HKCU\\Environment\\Path"| AGENTS
 ```
@@ -79,7 +79,7 @@ flowchart LR
 crates/
 ├── anvil-core/     # Manifest, State, Platform (Windows x86_64), Paths, EnvMode sandbox, extrator streaming .tar.zst + SHA-256
 ├── anvil-env/      # Dispatch multicall, shims NTFS (incl. dlltool binutils), HKCU\Environment, anvil env, modo offline do Cargo, doctor + smoke-tests
-├── anvil-agents/   # Adaptadores SiliconFlower, Claude, Codex, Antigravity, Cursor, VS Code, Gemini CLI, Windsurf e OpenCode + emissor dual de skills + templates USB
+├── anvil-agents/   # Adaptadores Claude, Codex, Antigravity, Cursor, VS Code, Gemini CLI, Windsurf, OpenCode e Kiro CLI + emissor de skills + templates USB
 ├── anvil-lsp/      # Cliente LSP (Content-Length JSON-RPC) com pool lazy para rust-analyzer (offline auto) e clangd (1-based), ressincronização de open_docs/Cargo.toml, prontidão, rename/code actions (WorkspaceEdit em UTF-16)
 ├── anvil-mcp/      # Servidor MCP stdio: build/teste/execução/LLDB com diagnósticos estruturados (diag.rs), ponte LSP, cancelamento e progresso
 ├── anvil-bundle/   # Construtor de pendrive (init-usb, pack, sync com receitas JSON, bundle de crates offline, verify SHA-256)
@@ -94,7 +94,6 @@ templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
 
 | Agente | Config MCP (caminho absoluto) | Skills | Notas |
 | :--- | :--- | :--- | :--- |
-| **SiliconFlower** (GUI + CLI) | `%USERPROFILE%\.siliconflower\config.json` (ou `$SILICONFLOWER_DATA_DIR\config.json`) | Flat `.md` em `%USERPROFILE%\.siliconflower\skills\<nome>.md` | Preserva `apiKey`, `baseURL`, `hooks` e outros MCPs; caminho absoluto garante funcionamento no app Electron. |
 | **Claude Code / Desktop** | `%USERPROFILE%\.claude.json` + `%APPDATA%\Claude\claude_desktop_config.json` | Pasta em `%USERPROFILE%\.claude\skills\<nome>\SKILL.md` | Desktop só é tocado se já existir (ou com `--all`). |
 | **Codex** (CLI + GUI) | `%USERPROFILE%\.codex\config.toml` (ou `$CODEX_HOME\config.toml`; `[mcp_servers.anvil]`) | Pasta em `%USERPROFILE%\.codex\skills\<nome>\SKILL.md` (+ `%USERPROFILE%\.agents\skills\` se existir) | Edição via `toml_edit` preservando comentários e formatação. |
 | **Antigravity** (CLI + GUI) | `%USERPROFILE%\.gemini\config\mcp_config.json` (+ `%USERPROFILE%\.gemini\antigravity\mcp_config.json` se existir) | Pasta em `%USERPROFILE%\.gemini\config\skills\<nome>\SKILL.md` (+ `%USERPROFILE%\.gemini\antigravity\skills\` se existir) | Compatível com descoberta global nativa e caminho legado. |
@@ -103,6 +102,7 @@ templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
 | **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | Pasta em `%USERPROFILE%\.gemini\skills\<nome>\SKILL.md` | Detectado por `settings.json`/`skills` (não confunde com Antigravity). |
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | Pasta em `%USERPROFILE%\.codeium\windsurf\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.codeium\windsurf`. |
 | **OpenCode** | `%USERPROFILE%\.config\opencode\opencode.json` (`mcp`, `type: "local"`, `environment`) | Pasta em `%USERPROFILE%\.config\opencode\skills\<nome>\SKILL.md` | Suporta `$XDG_CONFIG_HOME` e preserva `$schema`/demais chaves. |
+| **Kiro CLI** | `%USERPROFILE%\.kiro\settings\mcp.json` | Pasta em `%USERPROFILE%\.kiro\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.kiro`; preserva os demais MCPs e chaves. |
 | **Qualquer outro cliente / modelo aberto** | `anvil agents print-config --format json\|toml\|vscode\|opencode` | `anvil skills list/read` ou tools MCP `guide_list`/`guide_read` | Basta ler `AGENTS.md` na raiz do USB. |
 
 > **Segurança:** toda modificação em config existente gera backup automático em `ANVIL_HOME\backups\`. Skills gravadas pelo Anvil carregam um marcador gerenciado; skills escritas por você nunca são sobrescritas nem apagadas no `uninstall`.

@@ -1,15 +1,11 @@
 //! Canonical skills embedded in the binary and their agent-specific formats.
 //!
 //! The canonical source (`skills/<name>.md` in the repository) is Markdown with
-//! a YAML frontmatter holding `name`, `title` and `description`. Agents get one
-//! of two renderings:
+//! a YAML frontmatter holding `name`, `title` and `description`. Agents get
+//! [`SkillLayout::Folder`]: `<dir>/<name>/SKILL.md` with a frontmatter that
+//! only has `name` and `description`.
 //!
-//! * [`SkillLayout::Folder`] – `<dir>/<name>/SKILL.md` with a frontmatter that
-//!   only has `name` and `description` (Claude Code, Codex, Antigravity);
-//! * [`SkillLayout::Flat`] – `<dir>/<name>.md` without frontmatter, starting
-//!   with `# <Title>` (SiliconFlower reads plain `.md` files).
-//!
-//! Both renderings end with a [`MANAGED_MARKER`] line. Only files carrying the
+//! The rendering ends with a [`MANAGED_MARKER`] line. Only files carrying the
 //! marker are ever overwritten or deleted by anvil; a user-authored skill with
 //! the same name is left alone (and deleting the marker line "adopts" a file).
 
@@ -54,8 +50,6 @@ const SOURCES: &[(&str, &str)] = &[
 pub enum SkillLayout {
     /// `<dir>/<name>/SKILL.md` with YAML frontmatter.
     Folder,
-    /// `<dir>/<name>.md`, plain Markdown starting with `# <Title>`.
-    Flat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -138,21 +132,9 @@ impl Skill {
         )
     }
 
-    /// Plain Markdown for flat agents (no frontmatter, first line `# <Title>`).
-    pub fn render_flat(&self) -> String {
-        format!(
-            "# {}\n\n> {}\n\n{}\n\n{}\n",
-            self.title,
-            self.description,
-            self.body,
-            self.marker_line()
-        )
-    }
-
     pub fn render(&self, layout: SkillLayout) -> String {
         match layout {
             SkillLayout::Folder => self.render_folder(),
-            SkillLayout::Flat => self.render_flat(),
         }
     }
 }
@@ -263,18 +245,6 @@ mod tests {
         assert!(!text.contains("\ntitle:"), "agents only expect name + description");
         assert!(text.contains(&format!("\n# {}\n", s.title)));
         assert!(is_managed(&text));
-    }
-
-    #[test]
-    fn flat_format_has_no_frontmatter() {
-        let s = embedded_skill("c-modern").unwrap();
-        let text = s.render_flat();
-        assert!(text.starts_with(&format!("# {}\n\n", s.title)), "{text}");
-        assert!(!text.starts_with("---"));
-        assert!(!text.contains("\nname: c-modern"));
-        assert!(text.contains(&s.body));
-        assert!(is_managed(&text));
-        assert!(!is_managed(&s.canonical()));
     }
 
     #[test]

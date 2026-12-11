@@ -1,10 +1,10 @@
 //! AI agent integration for Anvil.
 //!
 //! * [`skills`] – canonical skills embedded in the binary and their
-//!   folder (`<name>/SKILL.md`) / flat (`<name>.md`) renderings.
+//!   folder (`<name>/SKILL.md`) rendering.
 //! * [`config`] – surgical JSON / TOML edits of MCP configuration files.
-//! * [`agents`] – adapters for SiliconFlower, Claude, Codex, Antigravity, Cursor,
-//!   VS Code / GitHub Copilot, Gemini CLI, Windsurf and OpenCode:
+//! * [`agents`] – adapters for Claude, Codex, Antigravity, Cursor,
+//!   VS Code / GitHub Copilot, Gemini CLI, Windsurf, OpenCode and Kiro CLI:
 //!   detection, idempotent setup with backups and atomic writes, removal.
 //! * [`paths`] – where agent files live (real user or [`anvil_core::EnvMode::Sandbox`]).
 //! * [`templates`] – files for the root of the USB drive.

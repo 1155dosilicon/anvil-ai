@@ -215,7 +215,7 @@ pub struct AgentsSetupArgs {
     /// Install directory whose `bin/anvil` the agents should use.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// Comma-separated agents: siliconflower, claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode.
+    /// Comma-separated agents: claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode, kiro-cli.
     #[arg(long, value_name = "AGENT,...", value_delimiter = ',')]
     pub only: Vec<String>,
     /// Every supported agent (and optional targets such as Claude Desktop), even if not detected.

@@ -18,7 +18,6 @@ use crate::skills::{embedded, is_managed, Skill, SkillLayout};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentId {
-    SiliconFlower,
     Claude,
     Codex,
     Antigravity,
@@ -28,11 +27,12 @@ pub enum AgentId {
     GeminiCli,
     Windsurf,
     OpenCode,
+    #[serde(rename = "kiro-cli")]
+    KiroCli,
 }
 
 impl AgentId {
     pub const ALL: [AgentId; 9] = [
-        AgentId::SiliconFlower,
         AgentId::Claude,
         AgentId::Codex,
         AgentId::Antigravity,
@@ -41,11 +41,11 @@ impl AgentId {
         AgentId::GeminiCli,
         AgentId::Windsurf,
         AgentId::OpenCode,
+        AgentId::KiroCli,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            AgentId::SiliconFlower => "siliconflower",
             AgentId::Claude => "claude",
             AgentId::Codex => "codex",
             AgentId::Antigravity => "antigravity",
@@ -54,12 +54,12 @@ impl AgentId {
             AgentId::GeminiCli => "gemini-cli",
             AgentId::Windsurf => "windsurf",
             AgentId::OpenCode => "opencode",
+            AgentId::KiroCli => "kiro-cli",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            AgentId::SiliconFlower => "SiliconFlower",
             AgentId::Claude => "Claude Code / Claude Desktop",
             AgentId::Codex => "Codex",
             AgentId::Antigravity => "Antigravity",
@@ -68,6 +68,7 @@ impl AgentId {
             AgentId::GeminiCli => "Gemini CLI",
             AgentId::Windsurf => "Windsurf",
             AgentId::OpenCode => "OpenCode",
+            AgentId::KiroCli => "Kiro CLI",
         }
     }
 }
@@ -181,19 +182,6 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
         condition,
     };
     match id {
-        AgentId::SiliconFlower => {
-            let dir = paths.siliconflower_dir();
-            AgentSpec {
-                detect: vec![dir.clone()],
-                mcp: vec![json("config", dir.join("config.json"), false, Condition::Always)],
-                skills: vec![SkillTarget {
-                    dir: dir.join("skills"),
-                    layout: SkillLayout::Flat,
-                    condition: Condition::Always,
-                    gate: None,
-                }],
-            }
-        }
         AgentId::Claude => {
             let desktop = paths.claude_desktop_dir();
             AgentSpec {
@@ -333,6 +321,19 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
                     "config",
                     dir.join("opencode.json"),
                     JsonLayout::OpenCode,
+                    false,
+                    Condition::Always,
+                )],
+                skills: vec![folder(dir.join("skills"))],
+            }
+        }
+        AgentId::KiroCli => {
+            let dir = paths.kiro_dir();
+            AgentSpec {
+                detect: vec![dir.clone()],
+                mcp: vec![json(
+                    "settings",
+                    dir.join("settings").join("mcp.json"),
                     false,
                     Condition::Always,
                 )],
@@ -676,7 +677,6 @@ fn upsert_mcp(ctx: &AgentContext, id: AgentId, target: &McpTarget, entry: &McpEn
 fn skill_file(dir: &Path, layout: SkillLayout, name: &str) -> PathBuf {
     match layout {
         SkillLayout::Folder => dir.join(name).join("SKILL.md"),
-        SkillLayout::Flat => dir.join(format!("{name}.md")),
     }
 }
 
@@ -998,11 +998,11 @@ mod tests {
     #[test]
     fn agent_ids_parse() {
         assert_eq!(
-            parse_agent_list(&["claude, codex", "claude", "", "SiliconFlower", "cursor", "gemini-cli"]).unwrap(),
+            parse_agent_list(&["claude, codex", "claude", "", "Kiro-CLI", "cursor", "gemini-cli"]).unwrap(),
             vec![
                 AgentId::Claude,
                 AgentId::Codex,
-                AgentId::SiliconFlower,
+                AgentId::KiroCli,
                 AgentId::Cursor,
                 AgentId::GeminiCli,
             ]
@@ -1014,7 +1014,6 @@ mod tests {
         assert_eq!(
             AgentId::ALL.map(|a| a.to_string()),
             [
-                "siliconflower",
                 "claude",
                 "codex",
                 "antigravity",
@@ -1023,6 +1022,7 @@ mod tests {
                 "gemini-cli",
                 "windsurf",
                 "opencode",
+                "kiro-cli",
             ]
         );
         for id in AgentId::ALL {

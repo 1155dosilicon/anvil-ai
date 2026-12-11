@@ -32,7 +32,7 @@ pub fn context(dest: Option<&Path>) -> Result<AgentContext> {
     Ok(AgentContext::new(&EnvMode::from_process_env(), layout)?)
 }
 
-pub const NONE_DETECTED: &str = "no supported AI agent detected (SiliconFlower, Claude, Codex, Antigravity, Cursor, VS Code, Gemini CLI, Windsurf, OpenCode); \
+pub const NONE_DETECTED: &str = "no supported AI agent detected (Claude, Codex, Antigravity, Cursor, VS Code, Gemini CLI, Windsurf, OpenCode, Kiro CLI); \
      use `anvil agents setup --all` to configure all of them anyway, or `anvil agents print-config` \
      for a snippet to paste into any MCP client";
 

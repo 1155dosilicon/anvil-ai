@@ -30,7 +30,7 @@ AI agents afterwards so they load the new `anvil mcp` server.
 ## AI agents
 
 The installer detects Claude Code / Claude Desktop, Codex, Antigravity and
-SiliconFlower and registers the `anvil` MCP server plus coding skills in each
+Kiro CLI and registers the `anvil` MCP server plus coding skills in each
 of them. Your existing settings are kept and backed up to
 `<install dir>\backups\`. Useful commands:
 

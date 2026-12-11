@@ -19,7 +19,7 @@ pub enum AgentError {
     #[error("unexpected structure in '{}': {message} (the file was left untouched)", path.display())]
     UnexpectedStructure { path: PathBuf, message: String },
 
-    #[error("unknown agent '{0}' (known agents: siliconflower, claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode)")]
+    #[error("unknown agent '{0}' (known agents: claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode, kiro-cli)")]
     UnknownAgent(String),
 
     #[error("unknown skill '{0}' (run `anvil skills list`)")]

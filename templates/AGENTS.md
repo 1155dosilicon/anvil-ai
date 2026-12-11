@@ -35,8 +35,8 @@ Otherwise report `errors[]` to the user.
   crates that are already cached (serde, tokio, clap, anyhow, windows-sys,
   regex, rusqlite, egui/eframe, ...) - an uncached crate fails to resolve.
 - Guides: `anvil skills list` then `anvil skills read <name>`.
-- Agents (Claude, Codex, Antigravity, SiliconFlower, Cursor, VS Code/Copilot,
-  Gemini CLI, Windsurf, OpenCode) are configured by step 1 automatically (MCP
+- Agents (Claude, Codex, Antigravity, Cursor, VS Code/Copilot,
+  Gemini CLI, Windsurf, OpenCode, Kiro CLI) are configured by step 1 automatically (MCP
   server `anvil mcp` + skills). Through MCP, build with `rust_cargo`
   (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt`/`cached_crates`) or
   `cc_build` (Clang/NASM, CMake+Ninja, or Makefile; returns `output`/`executables`),

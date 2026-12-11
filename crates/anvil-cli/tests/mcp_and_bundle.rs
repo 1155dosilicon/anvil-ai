@@ -17,7 +17,7 @@ fn full_usb_build_install_and_live_mcp_stdio_round_trip() {
     let ssd = tmp.path().join("ssd-anvil");
     let sandbox = tmp.path().join("sandbox");
     let home = sandbox.join("home");
-    std::fs::create_dir_all(home.join(".siliconflower")).unwrap();
+    std::fs::create_dir_all(home.join(".kiro")).unwrap();
     std::fs::create_dir_all(home.join(".codex")).unwrap();
 
     // 1. Initialize USB drive root with templates, skills, and the real anvil binary.
@@ -110,11 +110,12 @@ fn full_usb_build_install_and_live_mcp_stdio_round_trip() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert!(home.join(".siliconflower").join("config.json").is_file());
+    assert!(home.join(".kiro").join("settings").join("mcp.json").is_file());
     assert!(home
-        .join(".siliconflower")
+        .join(".kiro")
         .join("skills")
-        .join("rust-systems.md")
+        .join("rust-systems")
+        .join("SKILL.md")
         .is_file());
     assert!(home.join(".codex").join("config.toml").is_file());
     assert!(home

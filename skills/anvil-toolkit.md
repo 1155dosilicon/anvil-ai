@@ -66,7 +66,7 @@ anvil doctor --smoke-test --json          # ok:true; "failed" in smoke_tests is 
 .\anvil.exe install --yes --json          # idempotent install/repair/update from USB; verifies SHA-256
 .\anvil.exe install --refresh --yes --json # update binary, shims, skills, registry and state.json in place (no USB)
 anvil env | Invoke-Expression             # load ANVIL_HOME\bin in current PowerShell (or open a new terminal)
-anvil agents detect --json                # detected/configured agents (siliconflower, claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode)
+anvil agents detect --json                # detected/configured agents (claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode, kiro-cli)
 anvil agents setup --yes --json           # configure MCP + skills (backs up modified files to ANVIL_HOME\backups\)
 anvil agents print-config --format json   # MCP snippet for other clients (`json`, `toml`, `vscode`, `opencode`)
 anvil agents remove --yes --json          # remove only Anvil entries/skills

@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 const CODEX_TOML: &str = "# personal codex config (keep me)\nmodel = \"o3\"\n\n[mcp_servers.search]\ncommand = \"search-mcp\" # comment\nargs = [\"--fast\"]\n";
 
 struct Agents {
-    sf_config: PathBuf,
-    sf_user_skill: PathBuf,
+    kiro_config: PathBuf,
+    kiro_user_skill: PathBuf,
     claude_cli: PathBuf,
     claude_desktop: PathBuf,
     claude_user_skill: PathBuf,
@@ -38,8 +38,8 @@ fn seed_agents(sandbox: &Path) -> Agents {
     let home = sandbox.join("home");
     let desktop_dir = home.join("AppData").join("Roaming").join("Claude");
     let a = Agents {
-        sf_config: home.join(".siliconflower").join("config.json"),
-        sf_user_skill: home.join(".siliconflower").join("skills").join("team-rules.md"),
+        kiro_config: home.join(".kiro").join("settings").join("mcp.json"),
+        kiro_user_skill: home.join(".kiro").join("skills").join("team-rules").join("SKILL.md"),
         claude_cli: home.join(".claude.json"),
         claude_desktop: desktop_dir.join("claude_desktop_config.json"),
         claude_user_skill: home.join(".claude").join("skills").join("mine").join("SKILL.md"),
@@ -47,10 +47,10 @@ fn seed_agents(sandbox: &Path) -> Agents {
         antigravity_config: home.join(".gemini").join("antigravity").join("mcp_config.json"),
     };
     write(
-        &a.sf_config,
-        r#"{"apiKey":"sk-123","baseURL":"https://x.invalid","hooks":{"a":1},"mcpServers":{"fs":{"command":"fs"}}}"#,
+        &a.kiro_config,
+        r#"{"theme":"kiro-dark","hooks":{"a":1},"mcpServers":{"fs":{"command":"fs"}}}"#,
     );
-    write(&a.sf_user_skill, "# Team rules\n");
+    write(&a.kiro_user_skill, "# Team rules\n");
     write(
         &a.claude_cli,
         r#"{"userID":"u1","mcpServers":{"gh":{"type":"stdio","command":"gh"}}}"#,
@@ -94,7 +94,7 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     }
     assert_eq!(
         doc["configured_agents"],
-        json!(["antigravity", "claude", "codex", "siliconflower"])
+        json!(["antigravity", "claude", "codex", "kiro-cli"])
     );
     assert_eq!(
         doc["skills"]["installed"].as_array().unwrap().len(),
@@ -120,13 +120,12 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     let exe = exe.display().to_string();
     let home_str = home.display().to_string();
 
-    let sf = read_json(&agents.sf_config);
-    assert_eq!(sf["apiKey"], "sk-123");
-    assert_eq!(sf["baseURL"], "https://x.invalid");
-    assert_eq!(sf["hooks"], json!({"a": 1}));
-    assert_eq!(sf["mcpServers"]["fs"]["command"], "fs");
+    let kiro = read_json(&agents.kiro_config);
+    assert_eq!(kiro["theme"], "kiro-dark");
+    assert_eq!(kiro["hooks"], json!({"a": 1}));
+    assert_eq!(kiro["mcpServers"]["fs"]["command"], "fs");
     assert_eq!(
-        sf["mcpServers"]["anvil"],
+        kiro["mcpServers"]["anvil"],
         json!({"command": exe, "args": ["mcp"], "env": {"ANVIL_HOME": home_str}})
     );
     let cli = read_json(&agents.claude_cli);
@@ -152,8 +151,7 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     assert_eq!(ag["mcpServers"]["anvil"]["env"]["ANVIL_HOME"], home_str.as_str());
 
     let shome = sandbox.join("home");
-    assert!(shome.join(".siliconflower/skills/rust-systems.md").is_file());
-    assert!(!shome.join(".siliconflower/skills/rust-systems").exists());
+    assert!(shome.join(".kiro/skills/rust-systems/SKILL.md").is_file());
     assert!(shome.join(".claude/skills/rust-systems/SKILL.md").is_file());
     assert!(shome.join(".codex/skills/rust-systems/SKILL.md").is_file());
     assert!(!shome.join(".agents").exists(), "~/.agents is never created");
@@ -166,10 +164,7 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
         .arg(&home));
     assert!(out.status.success(), "{}", stderr(&out));
     let doc = json(&out);
-    assert_eq!(
-        doc["detected"],
-        json!(["siliconflower", "claude", "codex", "antigravity"])
-    );
+    assert_eq!(doc["detected"], json!(["claude", "codex", "antigravity", "kiro-cli"]));
     assert_eq!(doc["sandbox"], true);
     for status in doc["agents"]
         .as_array()
@@ -202,7 +197,7 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     assert_eq!(doc["ok"], true, "{doc:#}");
     assert_eq!(
         doc["agents"]["configured"],
-        json!(["siliconflower", "claude", "codex", "antigravity"])
+        json!(["claude", "codex", "antigravity", "kiro-cli"])
     );
     assert_eq!(doc["agents"]["recorded"].as_array().unwrap().len(), 4);
     let agent_warnings: Vec<&Value> = doc["warnings"]
@@ -330,10 +325,9 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     assert!(backups_dir.starts_with(&sandbox), "sandbox backups stay in the sandbox");
     assert_eq!(backups(&backups_dir), 6);
 
-    let sf = read_json(&agents.sf_config);
     assert_eq!(
-        sf,
-        json!({"apiKey":"sk-123","baseURL":"https://x.invalid","hooks":{"a":1},"mcpServers":{"fs":{"command":"fs"}}})
+        read_json(&agents.kiro_config),
+        json!({"theme":"kiro-dark","hooks":{"a":1},"mcpServers":{"fs":{"command":"fs"}}})
     );
     assert_eq!(
         read_json(&agents.claude_cli),
@@ -345,10 +339,10 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     );
     assert_eq!(fs::read_to_string(&agents.codex_config).unwrap(), CODEX_TOML);
     assert_eq!(read_json(&agents.antigravity_config), json!({"mcpServers":{}}));
-    assert_eq!(fs::read_to_string(&agents.sf_user_skill).unwrap(), "# Team rules\n");
+    assert_eq!(fs::read_to_string(&agents.kiro_user_skill).unwrap(), "# Team rules\n");
     assert!(agents.claude_user_skill.is_file());
     for dir in [
-        ".siliconflower/skills/rust-systems.md",
+        ".kiro/skills/rust-systems",
         ".claude/skills/rust-systems",
         ".codex/skills/rust-systems",
         ".gemini/antigravity/skills/rust-systems",

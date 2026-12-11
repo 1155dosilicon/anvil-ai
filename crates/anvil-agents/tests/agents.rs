@@ -69,28 +69,25 @@ const DEFAULT: SetupOptions = SetupOptions {
 };
 
 #[test]
-fn siliconflower_merge_backup_flat_skills_and_clean_removal() {
+fn kiro_cli_merge_backup_folder_skills_and_clean_removal() {
     let env = Env::new();
-    let dir = env.home().join(".siliconflower");
-    let config = dir.join("config.json");
+    let dir = env.home().join(".kiro");
+    let config = dir.join("settings/mcp.json");
     write(
         &config,
         r#"{
-  "apiKey": "sk-live-123",
-  "baseURL": "https://api.example.invalid/v1",
-  "model": "qwen",
-  "hooks": { "onStart": ["notify"] },
-  "mcpServers": { "fs": { "command": "fs-mcp", "args": ["--root", "/"] } }
+  "mcpServers": { "fs": { "command": "fs-mcp", "args": ["--root", "/"] } },
+  "powers": { "keep": true }
 }"#,
     );
-    let user_skill = dir.join("skills/my-notes.md");
-    write(&user_skill, "# My notes\n\nmine\n");
+    let user_skill = dir.join("skills/my-notes/SKILL.md");
+    write(&user_skill, "---\nname: my-notes\ndescription: x\n---\n");
     // A user-authored skill that happens to share a managed name: never overwritten.
-    let clash = dir.join("skills/rust-systems.md");
+    let clash = dir.join("skills/rust-systems/SKILL.md");
     write(&clash, "# My Rust rules\n");
 
-    assert!(env.ctx.is_detected(AgentId::SiliconFlower));
-    let report = setup_agent(&env.ctx, AgentId::SiliconFlower, DEFAULT);
+    assert!(env.ctx.is_detected(AgentId::KiroCli));
+    let report = setup_agent(&env.ctx, AgentId::KiroCli, DEFAULT);
     assert!(report.ok, "{:?}", report.errors);
     assert_eq!(actions(&report), vec![Action::Updated]);
     let backup = report.mcp[0].backup.clone().expect("backup taken");
@@ -99,14 +96,11 @@ fn siliconflower_merge_backup_flat_skills_and_clean_removal() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .starts_with("siliconflower-config.json-"));
-    assert!(fs::read_to_string(&backup).unwrap().contains("sk-live-123"));
+        .starts_with("kiro-cli-mcp.json-"));
+    assert!(fs::read_to_string(&backup).unwrap().contains("fs-mcp"));
 
     let v = read_json(&config);
-    assert_eq!(v["apiKey"], "sk-live-123");
-    assert_eq!(v["baseURL"], "https://api.example.invalid/v1");
-    assert_eq!(v["model"], "qwen");
-    assert_eq!(v["hooks"], json!({"onStart": ["notify"]}));
+    assert_eq!(v["powers"], json!({"keep": true}));
     assert_eq!(v["mcpServers"]["fs"]["args"], json!(["--root", "/"]));
     assert_eq!(
         v["mcpServers"]["anvil"],
@@ -114,68 +108,44 @@ fn siliconflower_merge_backup_flat_skills_and_clean_removal() {
     );
     assert!(Path::new(&env.exe()).is_absolute());
 
-    // Flat skills: `<name>.md`, no frontmatter, starting with `# <Title>`.
     let skills = &report.skills[0];
     assert_eq!(skills.user_owned, vec!["rust-systems"]);
     assert_eq!(skills.written.len(), managed_names().len() - 1);
-    let toolkit = fs::read_to_string(dir.join("skills/anvil-toolkit.md")).unwrap();
-    let title = &embedded_skill("anvil-toolkit").unwrap().title;
-    assert!(toolkit.starts_with(&format!("# {title}\n")), "{toolkit}");
-    assert!(!toolkit.contains("\n---\n") && !toolkit.starts_with("---"));
-    assert!(!dir.join("skills/anvil-toolkit").exists(), "no folder format here");
+    let toolkit = fs::read_to_string(dir.join("skills/anvil-toolkit/SKILL.md")).unwrap();
+    assert!(toolkit.starts_with("---\n"), "{toolkit}");
     assert_eq!(fs::read_to_string(&clash).unwrap(), "# My Rust rules\n");
 
     // Idempotent: nothing written, no new backup.
     let before = fs::read_to_string(&config).unwrap();
-    let again = setup_agent(&env.ctx, AgentId::SiliconFlower, DEFAULT);
+    let again = setup_agent(&env.ctx, AgentId::KiroCli, DEFAULT);
     assert_eq!(actions(&again), vec![Action::Unchanged]);
     assert!(!again.changed());
     assert_eq!(fs::read_to_string(&config).unwrap(), before);
     assert_eq!(env.backups().len(), 1);
 
-    let status = detect_agent(&env.ctx, AgentId::SiliconFlower);
+    let status = detect_agent(&env.ctx, AgentId::KiroCli);
     assert!(status.detected && status.configured);
     assert!(status.mcp[0].points_to_this_install);
-    assert!(
-        !status.mcp[0].command_exists,
-        "anvil is not actually installed in this test"
-    );
     assert_eq!(status.skills_synced(), managed_names().len() - 1);
     assert_eq!(status.skills[0].user_owned, vec!["rust-systems"]);
 
     // Removal: only the anvil key and anvil's own skills.
-    let removed = remove_agent(&env.ctx, AgentId::SiliconFlower, RemoveOptions::default());
+    let removed = remove_agent(&env.ctx, AgentId::KiroCli, RemoveOptions::default());
     assert!(removed.ok, "{:?}", removed.errors);
     assert_eq!(actions(&removed), vec![Action::Removed]);
     let v = read_json(&config);
     assert!(v["mcpServers"].get("anvil").is_none());
     assert_eq!(v["mcpServers"]["fs"]["command"], "fs-mcp");
-    assert_eq!(v["apiKey"], "sk-live-123");
-    assert_eq!(v["hooks"], json!({"onStart": ["notify"]}));
-    assert!(!dir.join("skills/anvil-toolkit.md").exists());
-    assert_eq!(fs::read_to_string(&user_skill).unwrap(), "# My notes\n\nmine\n");
+    assert_eq!(v["powers"], json!({"keep": true}));
+    assert!(!dir.join("skills/anvil-toolkit").exists());
+    assert!(user_skill.is_file());
     assert_eq!(fs::read_to_string(&clash).unwrap(), "# My Rust rules\n");
     assert_eq!(env.backups().len(), 2, "removal backs up too");
 
-    let twice = remove_agent(&env.ctx, AgentId::SiliconFlower, RemoveOptions::default());
+    let twice = remove_agent(&env.ctx, AgentId::KiroCli, RemoveOptions::default());
     assert_eq!(actions(&twice), vec![Action::Absent]);
     assert!(!twice.changed());
 }
-
-#[test]
-fn siliconflower_data_dir_override() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut paths = anvil_agents::AgentPaths::sandbox(&tmp.path().join("sandbox"));
-    paths.siliconflower_data_dir = Some(tmp.path().join("sf-data"));
-    let ctx = AgentContext::with_paths(paths, InstallLayout::new(tmp.path().join("home")));
-    fs::create_dir_all(tmp.path().join("sf-data")).unwrap();
-    assert!(ctx.is_detected(AgentId::SiliconFlower));
-    let report = setup_agent(&ctx, AgentId::SiliconFlower, DEFAULT);
-    assert_eq!(actions(&report), vec![Action::Created]);
-    assert!(tmp.path().join("sf-data/config.json").is_file());
-    assert!(tmp.path().join("sf-data/skills/c-modern.md").is_file());
-}
-
 #[test]
 fn claude_cli_desktop_and_folder_skills() {
     let env = Env::new();
@@ -396,15 +366,15 @@ fn malformed_configs_are_reported_and_never_modified() {
     let env = Env::new();
     let bad_json = "{ \"apiKey\": \"keep-me\", \"mcpServers\": { ";
     let bad_toml = "model = \"x\"\n[mcp_servers.anvil\ncommand = 1\n";
-    let sf = env.home().join(".siliconflower/config.json");
+    let kiro = env.home().join(".kiro/settings/mcp.json");
     let codex = env.home().join(".codex/config.toml");
     let claude = env.home().join(".claude.json");
-    write(&sf, bad_json);
+    write(&kiro, bad_json);
     write(&codex, bad_toml);
     write(&claude, r#"{"mcpServers": "not an object"}"#);
 
     for (id, path, original, needle) in [
-        (AgentId::SiliconFlower, &sf, bad_json, "JSON"),
+        (AgentId::KiroCli, &kiro, bad_json, "JSON"),
         (AgentId::Codex, &codex, bad_toml, "TOML"),
         (
             AgentId::Claude,
