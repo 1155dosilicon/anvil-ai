@@ -1,9 +1,50 @@
 # Changelog
 
-## Unreleased
-Kiro CLI support; SiliconFlower removed.
-- **Agents:** new `kiro-cli` adapter. It is detected by `~/.kiro`, registers the MCP server in `~/.kiro/settings/mcp.json` and installs skills in `~/.kiro/skills/<name>/SKILL.md`. Use `--only kiro-cli`.
-- **Breaking:** the `siliconflower` agent, the `SILICONFLOWER_DATA_DIR` variable and the flat `<name>.md` skill layout are removed. `--only siliconflower` is now an unknown agent.
+## 0.7.0
+Kiro CLI support, a hardening pass over bundles, shims, agent configs and the MCP/LSP servers, and an `uninstall` that keeps what is not its own.
+- **Agents (`anvil-agents`, `anvil-cli`):**
+  - New `kiro-cli` adapter. It is detected by `~/.kiro` (shared by the Kiro CLI and the Kiro IDE), registers the MCP server in `~/.kiro/settings/mcp.json` and installs skills in `~/.kiro/skills/<name>/SKILL.md`. Use `--only kiro-cli`.
+  - **Breaking:** the `siliconflower` agent, the `SILICONFLOWER_DATA_DIR` variable and the flat `<name>.md` skill layout are removed. `--only siliconflower` is now an unknown agent.
+  - A config that already has an MCP server named `anvil` running another program is never edited or removed: `agents detect` reports it and `agents setup` fails with the reason.
+  - Rewrites keep the file's line endings and UTF-8 BOM. A config that is not UTF-8 (ANSI, UTF-16) is refused instead of being saved with replacement characters, and a failed write leaves no orphan backup.
+  - `$CLAUDE_CONFIG_DIR`, `$OPENCODE_CONFIG_DIR` and `$KIRO_HOME` are honoured, and the Microsoft Store build of Claude Desktop is detected.
+  - Copilot CLI entries get `type: "local"` and `tools: ["*"]`; a user's own `tools` list is kept.
+  - `agents setup` and `agents remove` stop before touching any config when `state.json` cannot be read. `agents remove --dest` removes only that installation's entries and says why an entry was kept.
+  - `--only ""` is an error instead of selecting every agent.
+- **MCP (`anvil-mcp`):**
+  - Messages are validated: a bad JSON-RPC envelope gets `-32600`, a line that is not UTF-8 gets a `-32700` parse error, and a leading BOM is ignored.
+  - **Behaviour change:** an unknown tool, or `arguments` that are not an object, is a `-32602` protocol error instead of a tool result with `ok: false`.
+  - Argument values are checked against the tool's schema (type, `enum`, `minimum`, array items): `"apply": "false"` is rejected instead of silently using the default. Out-of-range `timeout_secs` and `wait_ms` are still clamped and are now reported in `warnings`.
+  - A panic in a tool or in the server loop becomes a `-32603` error and the session continues.
+  - `ping`, `tools/list`, `prompts/*` and `resources/*` are answered while tool calls are queued. When the client closes stdin, running mutating calls are cancelled and queued ones are dropped; read-only calls are still answered.
+  - `destructiveHint` is `true` for `rust_cargo`, `cc_lint`, `cc_format`, `lsp_rename` and `lsp_code_actions`. `anvil_doctor` with `smoke_test: true` waits behind other tool calls like a build.
+  - The first tool call waits up to 2 s (was 250 ms) for the client's `roots/list` answer.
+- **LSP (`anvil-lsp`):**
+  - A dedicated thread writes to the language server, so a server that blocks while writing can no longer deadlock the bridge.
+  - A server whose output stream ended is restarted instead of letting every request wait out its timeout.
+  - Workspace edits check every file before anything is written, write through a temp file and put back the files already rewritten when a later step fails.
+  - rust-analyzer: `lsp_diagnostics` returns early once the server has been idle for 2 s, and does not wait for a check on a file outside every Cargo package.
+  - Files are opened with their on-disk letter case (`SRC\MAIN.RS` becomes `src\main.rs`), which rust-analyzer needs.
+- **Install and uninstall (`anvil-cli`, `anvil-core`):**
+  - **Behaviour change:** `uninstall` deletes only what Anvil created (`bin`, `toolchains`, `cargo-home`, `skills`, `backups`, `cache`, `state.json`) and keeps everything else in the install directory. It used to delete the whole directory.
+  - Agent config backups survive `uninstall`: they are moved to `anvil-backups\<timestamp>\` next to the install directory.
+  - Files still in use are deleted by a helper that retries for about two minutes.
+  - `--dest` and `--from` accept a bare drive (`E:`) as the root of that drive.
+- **Bundles (`anvil-core`, `anvil-bundle`):**
+  - **Breaking for custom recipes:** `target_subdir` must be exactly `toolchains/<name>`, and bundles of one platform cannot share an id or a target directory. Any other target could delete a layout directory or another bundle on install.
+  - The archive size is compared with `manifest.json` before decompression, so an interrupted copy fails at once.
+  - Symlink targets are created with native separators. `bundle pack` refuses links that `install` would reject (junctions, links that escape the bundle).
+  - `manifest.json`, `state.json`, `crates-projects.json` and recipe files accept a UTF-8 BOM; recipe files also load as UTF-16. A broken `crates-projects.json` is an error instead of being replaced by an empty list.
+  - The offline crates merge repairs a truncated `.crate` file and refreshes older index cache files.
+- **Shims (`anvil-env`):**
+  - A shim and the tool it starts belong to one job: stopping the shim (an IDE's stop button, `Child::kill`) now also ends the tool and everything it started, instead of leaving an orphaned `cargo` holding the `target` lock.
+  - Doctests for `--target x86_64-pc-windows-gnu` get the same linker handling as `rustc`.
+  - `anvil env` and every `--json` output are pure ASCII, so a path with accents is no longer mangled by the console code page. `anvil env` moves `bin` to the front of `PATH` even when it is already listed.
+  - Program output that is not UTF-8 is decoded with the system ANSI code page.
+  - Cargo is not forced offline when an HTTP proxy is configured.
+  - `doctor` warns when rustup's `.cargo\bin` comes before Anvil's `bin` on `PATH`.
+  - `install --refresh` no longer aborts when another program holds a shim open; it reports that shim.
+- **Docs, skills and CI:** README, `templates/AGENTS.md`, `templates/START_HERE.md`, `templates/install.ps1` and the `c-modern`, `cpp-modern` and `cmake-ninja-debug` skills match the behaviour above. CI builds the docs with `-D warnings`.
 
 ## 0.6.1
 Repository cleanup for people and agents changing the code; tools, CLI and MCP responses behave as in 0.6.0.
