@@ -237,7 +237,7 @@ pub struct AgentsRemoveArgs {
     /// Install directory (used for backups and state.json).
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// Comma-separated agents (default: every supported agent).
+    /// Comma-separated agents: claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode, kiro-cli (default: every supported agent).
     #[arg(long, value_name = "AGENT,...", value_delimiter = ',')]
     pub only: Vec<String>,
     /// Do not ask for confirmation (required for non-interactive use).
@@ -309,7 +309,7 @@ pub struct SkillsSyncArgs {
     /// Install directory.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// Comma-separated agents (default: detected agents).
+    /// Comma-separated agents: claude, codex, antigravity, cursor, vscode, gemini-cli, windsurf, opencode, kiro-cli (default: detected agents).
     #[arg(long, value_name = "AGENT,...", value_delimiter = ',')]
     pub only: Vec<String>,
     /// Every supported agent, even if not detected.
@@ -338,7 +338,7 @@ pub struct BundleArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BundleCommand {
-    /// Initialize a USB drive root with AGENTS.md, START_HERE.md, install scripts, skills and binaries.
+    /// Initialize a USB drive root with AGENTS.md, START_HERE.md, install.ps1, skills and anvil.exe.
     InitUsb(BundleInitUsbArgs),
     /// Pack a local toolchain directory into a `.tar.zst` bundle and update manifest.json.
     #[command(disable_version_flag = true)]
@@ -356,7 +356,7 @@ pub struct BundleInitUsbArgs {
     /// Path to the USB drive or staging directory.
     #[arg(long, value_name = "DIR")]
     pub usb: PathBuf,
-    /// Optional path to `anvil.exe` (Windows x86_64) to copy to the USB root.
+    /// Path of the `anvil.exe` (Windows x86_64) to copy to the USB root (default: this executable).
     #[arg(long, value_name = "FILE")]
     pub win_exe: Option<PathBuf>,
     /// Machine-readable output: stdout contains only a JSON document.
@@ -372,7 +372,7 @@ pub struct BundlePackArgs {
     /// Target platform (`windows-x86_64`).
     #[arg(long, value_name = "PLATFORM", default_value = "windows-x86_64")]
     pub platform: String,
-    /// Bundle id (`llvm`, `rust`, `build-tools`).
+    /// Bundle id (e.g. `llvm`, `rust`, `build-tools`, `crates`).
     #[arg(long, value_name = "ID")]
     pub id: String,
     /// Version label recorded in manifest.json.

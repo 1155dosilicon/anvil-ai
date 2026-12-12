@@ -13,9 +13,12 @@ pub struct Outcome {
     pub exit_code: i32,
 }
 
+/// Print `value` as one pretty JSON document in pure ASCII (non-ASCII characters as
+/// `\uXXXX`): PowerShell decodes piped output with the console code page, so raw UTF-8
+/// paths would reach `ConvertFrom-Json` mangled.
 pub fn print_json(value: &Value) {
     let mut out = std::io::stdout().lock();
-    let _ = serde_json::to_writer_pretty(&mut out, value);
+    let _ = out.write_all(anvil_env::shell::to_ascii_json_pretty(value).as_bytes());
     let _ = out.write_all(b"\n");
     let _ = out.flush();
 }

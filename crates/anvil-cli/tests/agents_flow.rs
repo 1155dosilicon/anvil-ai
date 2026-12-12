@@ -323,7 +323,13 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
     }
     let backups_dir = PathBuf::from(doc["agents"]["backups_dir"].as_str().unwrap());
     assert!(backups_dir.starts_with(&sandbox), "sandbox backups stay in the sandbox");
-    assert_eq!(backups(&backups_dir), 6);
+    assert_eq!(doc["backups_dir"], doc["agents"]["backups_dir"]);
+    assert_eq!(backups(&backups_dir), 7, "6 uninstall backups + the setup backups");
+    assert_eq!(
+        backups(&backups_dir.join("install-backups")),
+        5,
+        "the setup backups of ANVIL_HOME\\backups survive the uninstall"
+    );
 
     assert_eq!(
         read_json(&agents.kiro_config),

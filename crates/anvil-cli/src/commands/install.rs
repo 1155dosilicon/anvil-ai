@@ -278,6 +278,7 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
         "offline_crates": crates_merge.as_ref().map(|m| json!({
             "cargo_home": layout.cargo_home(),
             "files_copied": m.copied,
+            "files_replaced": m.replaced,
             "files_already_present": m.skipped_existing,
         })),
         "shims": {

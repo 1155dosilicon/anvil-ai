@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anvil_agents::{
-    detect_all, generic_snippet_with_layout, parse_agent_list, remove_agent, setup_agent, Action, AgentContext,
-    AgentId, AgentReport, ConfigFormat, JsonLayout, RemoveOptions, Selection, SetupOptions,
+    detect_all, generic_snippet_with_layout, is_known_agent, parse_agent_list, remove_agent, setup_agent, Action,
+    AgentContext, AgentId, AgentReport, ConfigFormat, JsonLayout, RemoveOptions, Selection, SetupOptions,
 };
 use anvil_core::paths::resolve_existing_install_dir;
 use anvil_core::{EnvMode, InstallLayout, InstallState};
@@ -91,6 +91,7 @@ pub fn run_setup(ctx: &AgentContext, selection: Selection, opts: SetupOptions) -
 }
 
 /// Record successfully configured agents in `state.configured_agents`.
+/// Ids of agents this version no longer supports (e.g. `siliconflower`) are dropped.
 pub fn record_setup(state: &mut InstallState, reports: &[AgentReport]) {
     for r in reports.iter().filter(|r| r.ok && r.mcp_configured()) {
         let id = r.id.as_str().to_string();
@@ -98,17 +99,27 @@ pub fn record_setup(state: &mut InstallState, reports: &[AgentReport]) {
             state.configured_agents.push(id);
         }
     }
+    state.configured_agents.retain(|a| is_known_agent(a));
     state.configured_agents.sort();
 }
 
-/// Forget agents from which anvil was cleanly removed.
+/// Forget agents from which anvil was cleanly removed (an entry of another
+/// installation that was kept means anvil is still registered there).
 pub fn record_removal(state: &mut InstallState, reports: &[AgentReport]) {
     for r in reports
         .iter()
-        .filter(|r| r.ok && r.mcp.iter().all(|m| m.action != Action::Kept))
+        .filter(|r| r.ok && r.mcp.iter().all(|m| !(m.action == Action::Kept && m.other_install)))
     {
         state.configured_agents.retain(|a| a != r.id.as_str());
     }
+    state.configured_agents.retain(|a| is_known_agent(a));
+}
+
+/// Fail before touching any agent config when `state.json` cannot be read
+/// (corrupt, or written by a newer anvil): the edits could not be recorded.
+fn check_state(layout: &InstallLayout) -> Result<()> {
+    InstallState::load(&layout.state_file())?;
+    Ok(())
 }
 
 /// Apply `f` to `state.json` if the installation exists. Returns the new list.
@@ -188,6 +199,7 @@ fn detect(args: &AgentsDetectArgs) -> Result<Outcome> {
 fn setup(args: &AgentsSetupArgs) -> Result<Outcome> {
     let ctx = context(args.dest.as_deref())?;
     let selection = Selection::from_flags(parse_agent_list(&args.only)?, args.all);
+    check_state(&ctx.layout)?;
     let targets = selection.resolve(&ctx);
     if !targets.is_empty() {
         confirm(
@@ -229,15 +241,17 @@ fn remove(args: &AgentsRemoveArgs) -> Result<Outcome> {
     let ctx = context(args.dest.as_deref())?;
     let only = parse_agent_list(&args.only)?;
     let ids = if only.is_empty() { AgentId::ALL.to_vec() } else { only };
+    check_state(&ctx.layout)?;
+    // With an explicit `--dest`, only that installation's entries are removed.
+    let opts = RemoveOptions {
+        only_this_install: args.dest.is_some(),
+    };
     confirm(
         args.yes,
         args.json,
         &format!("Remove anvil's MCP entry and skills from: {}?", names(&ids)),
     )?;
-    let reports: Vec<AgentReport> = ids
-        .iter()
-        .map(|id| remove_agent(&ctx, *id, RemoveOptions::default()))
-        .collect();
+    let reports: Vec<AgentReport> = ids.iter().map(|id| remove_agent(&ctx, *id, opts)).collect();
     let ok = reports.iter().all(|r| r.ok);
     let configured = update_state(&ctx.layout, |s| record_removal(s, &reports))?;
     let mut human = String::new();
@@ -245,6 +259,9 @@ fn remove(args: &AgentsRemoveArgs) -> Result<Outcome> {
         let _ = writeln!(human, "{}", summarize(r));
         for e in &r.errors {
             let _ = writeln!(human, "  error: {e}");
+        }
+        for note in r.mcp.iter().filter_map(|m| m.note.as_deref()) {
+            let _ = writeln!(human, "  note: {note}");
         }
     }
     let doc = json!({
@@ -295,7 +312,7 @@ fn action_name(a: Action) -> &'static str {
         Action::Removed => "removed",
         Action::Absent => "absent",
         Action::Skipped => "skipped",
-        Action::Kept => "kept (other install)",
+        Action::Kept => "kept",
         Action::Failed => "FAILED",
     }
 }
