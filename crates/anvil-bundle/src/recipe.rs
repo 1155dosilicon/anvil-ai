@@ -177,18 +177,6 @@ impl RecipeBook {
         Ok(())
     }
 
-    /// Ids accepted by `--only`: every bundle id, then the crates bundle id.
-    pub fn ids(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = Vec::new();
-        let all = self.bundles.iter().map(|b| b.id.as_str());
-        for id in all.chain(self.crates.as_ref().map(|c| c.id.as_str())) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        ids
-    }
-
     /// Built-in default upstream recipe for Windows x86_64.
     pub fn builtin() -> Self {
         let rust_ver = "1.100.1";
@@ -582,10 +570,5 @@ mod tests {
 
         std::fs::write(&file, [0xFF, 0xFE, b'{']).unwrap();
         assert!(matches!(RecipeBook::load(&file), Err(BundleError::InvalidRecipe(_))));
-    }
-
-    #[test]
-    fn ids_lists_bundles_then_crates() {
-        assert_eq!(RecipeBook::builtin().ids(), ["llvm", "rust", "build-tools", "crates"]);
     }
 }

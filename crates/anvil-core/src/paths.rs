@@ -103,7 +103,7 @@ pub fn absolutize(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).at(path)
 }
 
-/// [`absolutize`] for directory arguments (`--usb`, `--from`, `--dest`): a bare drive
+/// [`absolutize`] for the directory arguments `--from` and `--dest`: a bare drive
 /// (`E:`) means the root of that drive (`E:\`), not the drive's current directory.
 pub fn absolutize_dir(path: &Path) -> Result<PathBuf> {
     let mut components = path.components();
@@ -115,50 +115,6 @@ pub fn absolutize_dir(path: &Path) -> Result<PathBuf> {
         }
         _ => absolutize(path),
     }
-}
-
-/// `true` if one path contains the other (or both are the same directory).
-///
-/// The deepest existing ancestor of each path is canonicalized (resolving `subst`
-/// drives, junctions, symlinks and 8.3 names), and components are compared
-/// case-insensitively, as NTFS does.
-pub fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let (a, b) = (comparison_key(a), comparison_key(b));
-    a.starts_with(&b) || b.starts_with(&a)
-}
-
-fn comparison_key(path: &Path) -> Vec<String> {
-    let mut existing = path;
-    let mut missing = Vec::new();
-    let mut full = loop {
-        if let Ok(canonical) = fs::canonicalize(existing) {
-            break canonical;
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => break existing.to_path_buf(),
-        }
-    };
-    full.extend(missing.iter().rev());
-    full.components()
-        .filter_map(|c| match c {
-            // `\\?\C:` (canonical) and `C:` (lexical) name the same drive.
-            Component::Prefix(p) => Some(match p.kind() {
-                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", char::from(d).to_ascii_lowercase()),
-                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
-                    r"\\{}\{}",
-                    server.to_string_lossy().to_lowercase(),
-                    share.to_string_lossy().to_lowercase()
-                ),
-                _ => p.as_os_str().to_string_lossy().to_lowercase(),
-            }),
-            Component::RootDir | Component::CurDir => None,
-            other => Some(other.as_os_str().to_string_lossy().to_lowercase()),
-        })
-        .collect()
 }
 
 /// `true` if `path` is a non-empty relative path made only of normal components
@@ -493,19 +449,6 @@ mod tests {
         );
         let from_dest = resolve_existing_install_dir_with(Some(Path::new("D:")), None, env(&[])).unwrap();
         assert_eq!(from_dest, PathBuf::from(r"D:\"));
-    }
-
-    #[test]
-    fn overlap_ignores_case_and_follows_existing_ancestors() {
-        let tmp = tempfile::tempdir().unwrap();
-        let usb = tmp.path().join("Overlap").join("usb");
-        std::fs::create_dir_all(&usb).unwrap();
-        let upper = PathBuf::from(usb.display().to_string().to_uppercase());
-        assert!(paths_overlap(&usb, &upper.join("INNER")));
-        assert!(paths_overlap(&upper.join("inner").join("deeper"), &usb));
-        assert!(paths_overlap(&usb, &usb));
-        assert!(!paths_overlap(&usb, &tmp.path().join("overlap").join("usb2")));
-        assert!(!paths_overlap(&usb, &tmp.path().join("other")));
     }
 
     #[test]
