@@ -27,9 +27,10 @@ description: Build, lint, sanitize and debug C++20/23 on Windows x86_64 with Anv
   Windows 10/11 without `libc++.dll` or `libunwind.dll`.
 - Each module gets its own `libc++` copy (exceptions and `std::string` across
   DLL boundaries still work). If you specifically need a shared `libc++.dll`:
-  pass `static_link: false` in `cc_build` (or CLI
-  `--no-default-config --config=x86_64-w64-windows-gnu.cfg`), test with
-  `run_program(anvil_env: true)` and ship `libc++.dll`.
+  for `file`/`files` builds pass `static_link: false` in `cc_build`; for CMake
+  pass `extra_args: ["-DCMAKE_CXX_FLAGS=--no-default-config --config=x86_64-w64-windows-gnu.cfg"]`
+  (same flags on the CLI). Test with `run_program(anvil_env: true)` and ship
+  `libc++.dll`.
 
 ## `libc++` 22+ & Windows gotchas
 
@@ -48,10 +49,10 @@ description: Build, lint, sanitize and debug C++20/23 on Windows x86_64 with Anv
   or `debug_run` (in shell, prepend `$env:ANVIL_HOME\toolchains\llvm\bin` to `PATH`).
 - **MSVC interop**: MSVC DLLs link via import `.lib`; MSVC static `.lib`
   (`/MD`/`/MT`/`/GL`) cannot link with Clang/`ld.lld` (see `c-modern` skill).
-- **clangd**: requires `compile_commands.json` (`cc_build` CMake generates
-  `build/compile_commands.json`; copy to root or add
-  `CompileFlags: { CompilationDatabase: build }` in `.clangd`, or use
-  `compile_flags.txt` without CMake). Missing header errors in clangd mean the
+- **clangd**: requires `compile_commands.json`. `cc_build` (CMake) writes
+  `build/compile_commands.json`, which clangd finds on its own; another dir
+  (e.g. `build-san`) needs `CompileFlags: { CompilationDatabase: build-san }`
+  in `.clangd`; use `compile_flags.txt` without CMake. Missing header errors in clangd mean the
   include dir is missing from CMake, not the code.
 - **Template errors**: fix the first error; inspect `in instantiation of` /
   `note: candidate` (pass `-ftemplate-backtrace-limit=0` if truncated).

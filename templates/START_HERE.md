@@ -11,6 +11,8 @@ rights and no internet connection are needed.
 1. Open the drive in Explorer.
 2. Right-click `install.ps1` -> **Run with PowerShell**
    (or in a terminal: `powershell -ExecutionPolicy Bypass -File .\install.ps1`).
+   The "Run with PowerShell" window closes when the install ends; run the
+   command above in a PowerShell window to read the output and any warnings.
 3. Open a **new** terminal and check: `anvil doctor --smoke-test`
 
 Installed to `%LOCALAPPDATA%\anvil` (`bin\` is added to your user `Path` in
@@ -29,10 +31,12 @@ AI agents afterwards so they load the new `anvil mcp` server.
 
 ## AI agents
 
-The installer detects Claude Code / Claude Desktop, Codex, Antigravity and
-Kiro CLI and registers the `anvil` MCP server plus coding skills in each
-of them. Your existing settings are kept and backed up to
-`<install dir>\backups\`. Useful commands:
+The installer detects Claude Code / Claude Desktop, Codex, Antigravity, Cursor,
+VS Code / GitHub Copilot, Gemini CLI, Windsurf, OpenCode and Kiro (CLI and IDE
+share `~/.kiro`) and registers the `anvil` MCP server plus coding skills in
+each of them. Your existing settings are kept and backed up to
+`<install dir>\backups\`; `anvil uninstall` moves those backups to
+`anvil-backups\` next to the install dir before deleting it. Useful commands:
 
     anvil agents detect           # what was found and configured
     anvil agents setup --all      # configure every supported agent
@@ -45,6 +49,6 @@ Skip agent configuration with `install --skip-agents`.
 
     anvil install --help          # --dest DIR, --only llvm,rust, --skip-env, ...
     anvil env                     # print PowerShell commands for this session only
-    anvil uninstall --yes         # remove everything (agent entries included)
+    anvil uninstall --yes         # remove anvil (agent entries included; config backups are kept)
 
 AI agents: read `AGENTS.md` on this drive.

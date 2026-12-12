@@ -36,9 +36,9 @@ Otherwise report `errors[]` to the user.
   regex, rusqlite, egui/eframe, ...) - an uncached crate fails to resolve.
 - Guides: `anvil skills list` then `anvil skills read <name>`.
 - Agents (Claude, Codex, Antigravity, Cursor, VS Code/Copilot,
-  Gemini CLI, Windsurf, OpenCode, Kiro CLI) are configured by step 1 automatically (MCP
+  Gemini CLI, Windsurf, OpenCode, Kiro CLI/IDE) are configured by step 1 automatically (MCP
   server `anvil mcp` + skills). Through MCP, build with `rust_cargo`
-  (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt`/`cached_crates`) or
+  (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt_check`/`fmt`/`cached_crates`) or
   `cc_build` (Clang/NASM, CMake+Ninja, or Makefile; returns `output`/`executables`),
   lint C/C++ with `cc_lint` and format with `cc_format` (`mode`: `check`/`fix`), test with `rust_cargo(test)` / `cc_test`,
   run with `run_program`, and debug crashes with `debug_run` (breakpoints support
@@ -49,7 +49,10 @@ Otherwise report `errors[]` to the user.
 
 ## Rules
 
-- Always pass `--json` and `--yes`; never wait for interactive prompts.
+- Pass `--json` where a command supports it (`install`, `uninstall`, `doctor`,
+  `agents detect|setup|remove`, `skills ...`; `env` uses `--shell json`) and `--yes`
+  on commands that change files (`install`, `uninstall`, `agents setup|remove`);
+  never wait for interactive prompts.
 - Never edit files under `ANVIL_HOME` by hand.
 - Updating: re-run step 1 from a drive with a newer `anvil.exe`, or run
   `.\anvil.exe install --refresh --yes --json` to update an existing PC in place.

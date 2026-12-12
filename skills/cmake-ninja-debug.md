@@ -36,18 +36,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Before any target: add_compile_options/add_link_options only reach targets created afterwards.
 option(ENABLE_SANITIZERS "Build with ASan + UBSan" OFF)
+if(ENABLE_SANITIZERS)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 add_library(core src/core.cpp)
 target_include_directories(core PUBLIC include)
 target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(myapp src/main.cpp)
 target_link_libraries(myapp PRIVATE core)
-
-if(ENABLE_SANITIZERS)
-  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
-  add_link_options(-fsanitize=address,undefined)
-endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -63,12 +64,13 @@ endif()
 
 ## `clangd` setup
 
-`cc_build` writes `build\compile_commands.json`. Copy it to the repo root or add
-`.clangd`:
+`cc_build` writes `build\compile_commands.json`, which `clangd` and Anvil's
+`lsp_*` tools find on their own. Only another build dir (e.g. `build-san`) needs
+a `.clangd`:
 
 ```yaml
 CompileFlags:
-  CompilationDatabase: build
+  CompilationDatabase: build-san
 ```
 
 ## CLI fallbacks

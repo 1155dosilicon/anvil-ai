@@ -31,6 +31,12 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Rustdoc links
+        shell: pwsh
+        run: |
+          $env:RUSTDOCFLAGS = '-D warnings'
+          cargo doc --workspace --no-deps
+
       - name: Build release binary
         run: cargo build --release --bin anvil
 

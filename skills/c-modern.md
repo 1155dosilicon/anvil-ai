@@ -43,8 +43,8 @@ description: Build, lint, sanitize and debug C11/C17/C23 on Windows x86_64 with 
 # via MCP (auto-routes CMake builds to build-san/ and disables -static):
 # cc_build(files: ["main.c"], sanitizers: ["address", "undefined"])
 # cc_test(workspace: ".", sanitizers: ["address", "undefined"])
-# or CLI:
-clang -std=c17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined main.c -o main.exe
+# or CLI (PowerShell: quote any argument that contains a comma):
+clang -std=c17 -g -O1 -fno-omit-frame-pointer '-fsanitize=address,undefined' main.c -o main.exe
 ```
 
 - **Never** combine `-static` with `-fsanitize=address`: ASan needs
@@ -55,9 +55,10 @@ clang -std=c17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined main.
 
 ## Windows tooling & MSVC interop
 
-- **clangd**: needs `compile_commands.json` (generated in `build\` by `cc_build`
-  CMake; copy to root or add `CompileFlags: { CompilationDatabase: build }` in
-  `.clangd`). Without CMake, place one flag per line in `compile_flags.txt`.
+- **clangd**: needs `compile_commands.json`. `cc_build` (CMake) writes it to
+  `build\`, which clangd finds on its own; another dir (e.g. `build-san`) needs
+  `CompileFlags: { CompilationDatabase: build-san }` in `.clangd`. Without
+  CMake, place one flag per line in `compile_flags.txt`.
 - **Git Bash** rewrites `/Fo`-style flags into paths -> use `-` flags or
   `MSYS2_ARG_CONV_EXCL='*'`. Paths > 260 chars need `LongPathsEnabled=1` +
   `longPathAware` manifest; keep build dirs short.
@@ -73,7 +74,7 @@ clang -std=c17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined main.
 ```powershell
 clang -isystem "$env:ANVIL_HOME\toolchains\llvm\include\ddk" -O2 -ffreestanding `
       -fno-stack-protector -mno-stack-arg-probe -nostdlib -shared `
-      -Wl,--subsystem,native -Wl,--entry,DriverEntry -Wl,--image-base,0x140000000 `
+      '-Wl,--subsystem,native' '-Wl,--entry,DriverEntry' '-Wl,--image-base,0x140000000' `
       drv.c -lntoskrnl -lhal -o drv.sys
 ```
 

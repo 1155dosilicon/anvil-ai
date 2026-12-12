@@ -24,14 +24,14 @@ Não confunda:
 | `anvil-env` | Shims multicall, PATH do usuário (`HKCU\Environment`), `anvil env`, doctor e smoke tests, checagens do Windows | `dispatch.rs`, `shim.rs`, `userenv.rs`, `doctor.rs`, `wincheck.rs` |
 | `anvil-agents` | Adaptadores por agente (detecção, setup com backup, remoção), edição de configs JSON/TOML, skills, templates do USB | `agents.rs`, `config.rs`, `skills.rs`, `templates.rs` |
 | `anvil-lsp` | Cliente LSP para rust-analyzer e clangd, pool, edições em UTF-16 | `client.rs`, `pool.rs`, `edit.rs` |
-| `anvil-mcp` | Servidor MCP stdio | `protocol.rs` (JSON-RPC, `INSTRUCTIONS`, concorrência, roots), `tools.rs` (schemas em `list_tools`, dispatch em `call_tool_with`, validação em `check_params`), `toolchain/` (roda cargo/clang/cmake/lldb: `mod.rs` tem `CallContext` e `resolve_tool`, `report.rs` monta a resposta, e há um arquivo por runner: `cargo.rs`, `cc_build.rs` + `cmake.rs` + `cc_files.rs` + `make.rs`, `ctest.rs`, `program.rs`, `debug.rs`, `lint.rs`; `artifacts.rs` e `link.rs` são checagens pós-build), `diag.rs` (parse de diagnósticos), `pe.rs` (DLLs/CRT) |
+| `anvil-mcp` | Servidor MCP stdio | `protocol.rs` (JSON-RPC, `INSTRUCTIONS`, concorrência, roots), `tools.rs` (schemas em `list_tools`, dispatch em `call_tool_with`, validação em `check_params`), `toolchain/` (roda cargo/clang/cmake/lldb: `mod.rs` tem `CallContext` e `resolve_tool`, `report.rs` monta a resposta, e há um arquivo por runner: `cargo.rs`, `cached_crates.rs`, `cc_build.rs` + `cmake.rs` + `cc_files.rs` + `make.rs`, `ctest.rs`, `program.rs`, `debug.rs`, `lint.rs`; `artifacts.rs` e `link.rs` são checagens pós-build), `diag.rs` (parse de diagnósticos), `filelock.rs` (quem trava um `.exe` de saída, via Restart Manager), `pe.rs` (DLLs/CRT) |
 | `anvil-bundle` | Receita upstream, `init-usb`/`sync`/`verify`, repack, crates offline | `recipe.rs`, `usb.rs`, `repack.rs`, `crates.rs` |
 | `anvil-cli` | Binário `anvil`; o dispatch multicall roda antes do clap | `main.rs`, `cli.rs`, `commands/*` |
 
 ## Convenções
 
 - `rustfmt.toml`: `max_width = 120`. Clippy com `-D warnings`. Lints do workspace no `Cargo.toml` raiz.
-- Idioma: código, comentários, CHANGELOG, skills e templates em inglês. README em português.
+- Idioma: código, comentários, CHANGELOG, skills e templates em inglês. README em português. As entradas do CHANGELOG até a 0.3.3 ficaram em português (histórico).
 - Commits no estilo Conventional Commits com o crate como escopo: `fix(mcp): ...`, `feat(lsp,mcp): ...`, `docs(readme): ...`, `chore(release): bump version to X.Y.Z and update CHANGELOG`.
 - Versão única em `[workspace.package]` no `Cargo.toml` raiz; todas as crates herdam.
 - Respostas das tools MCP: JSON compacto com `ok` e `summary`. Erros saem por `ToolCallOutcome::err` (`ok: false`, `summary` igual a `error`). Linhas e colunas são 1-based. Campos verbosos só com `verbose: true`.
@@ -44,7 +44,7 @@ Não confunda:
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo doc --workspace --no-deps   # links do rustdoc
+$env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps; Remove-Item Env:RUSTDOCFLAGS   # links do rustdoc
 ```
 
 - Rode `cargo fmt` depois de editar Rust. O CI começa por `fmt --check`.
@@ -57,7 +57,7 @@ cargo doc --workspace --no-deps   # links do rustdoc
 1. `crates/anvil-mcp/src/tools.rs`: schema em `list_tools`, braço em `call_tool_with` e, se for só leitura, `is_concurrent_read_only`.
 2. Contagem de tools: atualize `TOOL_COUNT` em `tools.rs`. Os testes de `tools.rs`, `crates/anvil-mcp/tests/server.rs` e `crates/anvil-cli/tests/mcp_and_bundle.rs` comparam com ela. O limite de bytes do `tools/list` fica em `tools.rs` (procure `tools/list grew too large`).
 3. `INSTRUCTIONS` em `crates/anvil-mcp/src/protocol.rs`.
-4. Docs: tabela de tools e a frase "expõe N tools" no `README.md`, `templates/AGENTS.md` e os skills que citam a tool. Antes de terminar, `git grep` o nome antigo.
+4. Docs: a tabela de tools e a frase "expõe N tools" no `README.md`, a lista de tools em `templates/AGENTS.md` e os skills que citam a tool. Antes de terminar, `git grep` o nome antigo.
 5. `CHANGELOG.md`. Nome removido é breaking: o projeto não mantém aliases.
 
 ## Checklist: adicionar ou remover um skill
@@ -69,7 +69,7 @@ cargo doc --workspace --no-deps   # links do rustdoc
 ## Release
 
 1. Suba a versão em `[workspace.package]` e rode `cargo build` para atualizar o `Cargo.lock`.
-2. Escreva a seção `## X.Y.Z` no topo do `CHANGELOG.md`: uma linha de resumo e depois bullets. O CI copia essa seção para as notas do release no GitHub.
+2. Escreva a seção `## X.Y.Z` no topo do `CHANGELOG.md`: uma linha de resumo e depois bullets. Se houver `## Unreleased`, renomeie-a para `## X.Y.Z`. O CI copia essa seção para as notas do release no GitHub; o regex dele só acha `## X.Y.Z` e, sem ela, publica o release sem notas e sem erro.
 3. Commit `chore(release): bump version to X.Y.Z and update CHANGELOG` e tag anotada `vX.Y.Z` com a mensagem `Release vX.Y.Z`. O CI recusa a tag se ela não bater com a versão do `Cargo.toml`.
 4. Push, merge na `main` e tags só com autorização do usuário.
 

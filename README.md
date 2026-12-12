@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/1155dosilicon/anvil-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/1155dosilicon/anvil-ai/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#escopo)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#-escopo)
 [![Rust](https://img.shields.io/badge/Rust-%3E%3D1.85-orange.svg)](Cargo.toml)
-[![Toolchain](https://img.shields.io/badge/toolchain-Rust%201.100%20%7C%20LLVM%2023%20%7C%20CMake%204.5-blue.svg)](#escopo)
+[![Toolchain](https://img.shields.io/badge/toolchain-Rust%201.100%20%7C%20LLVM%2023%20%7C%20CMake%204.5-blue.svg)](#-escopo)
 
 **Canivete suíço portátil e 100% offline em USB para agentes de IA no Windows x86_64.**
 
-Sempre que você reinstala o Windows, perde horas baixando e configurando Visual Studio Build Tools, compiladores C/C++, Rust, LLVM/Clang, CMake, Ninja, servidores LSP (`clangd`, `rust-analyzer`), servidores MCP e Skills de programação. O **Anvil** resolve isso em **um único binário nativo** (`anvil.exe`, ~4 MB, zero dependências) pensado para que **qualquer agente de IA — inclusive modelos abertos menores — plugue o pendrive, instale, valide e já saia programando**.
+Sempre que você reinstala o Windows, perde horas baixando e configurando Visual Studio Build Tools, compiladores C/C++, Rust, LLVM/Clang, CMake, Ninja, servidores LSP (`clangd`, `rust-analyzer`), servidores MCP e Skills de programação. O **Anvil** resolve isso em **um único binário nativo** (`anvil.exe`, ~5 MB, zero dependências) pensado para que **qualquer agente de IA — inclusive modelos abertos menores — plugue o pendrive, instale, valide e já saia programando**.
 
 ---
 
@@ -40,7 +40,7 @@ Sempre que você reinstala o Windows, perde horas baixando e configurando Visual
 ```mermaid
 flowchart LR
     subgraph USB["Pendrive USB (100% Offline)"]
-        BIN["anvil.exe (~4 MB)"]
+        BIN["anvil.exe (~5 MB)"]
         DOC["AGENTS.md + START_HERE.md + install.ps1"]
         SK["skills/*.md"]
         MAN["manifest.json (SHA-256)"]
@@ -60,10 +60,11 @@ flowchart LR
     end
 
     subgraph AGENTS["Agentes Auto-Configurados"]
-        KR["Kiro CLI"]
+        KR["Kiro CLI / IDE"]
         CC["Claude Code / Desktop"]
         CX["Codex (CLI/GUI)"]
         AG["Antigravity (CLI/GUI)"]
+        ED["Cursor / VS Code / Gemini CLI / Windsurf / OpenCode"]
         OTH["Qualquer Modelo / Cliente MCP"]
     end
 
@@ -102,7 +103,7 @@ templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
 | **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | Pasta em `%USERPROFILE%\.gemini\skills\<nome>\SKILL.md` | Detectado por `settings.json`/`skills` (não confunde com Antigravity). |
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | Pasta em `%USERPROFILE%\.codeium\windsurf\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.codeium\windsurf`. |
 | **OpenCode** | `%USERPROFILE%\.config\opencode\opencode.json` (`mcp`, `type: "local"`, `environment`) | Pasta em `%USERPROFILE%\.config\opencode\skills\<nome>\SKILL.md` | Suporta `$XDG_CONFIG_HOME` e preserva `$schema`/demais chaves. |
-| **Kiro CLI** | `%USERPROFILE%\.kiro\settings\mcp.json` | Pasta em `%USERPROFILE%\.kiro\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.kiro`; preserva os demais MCPs e chaves. |
+| **Kiro CLI** | `%USERPROFILE%\.kiro\settings\mcp.json` | Pasta em `%USERPROFILE%\.kiro\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.kiro` (pasta compartilhada pelo Kiro CLI e pela Kiro IDE: os dois leem este `mcp.json` e estas skills); preserva os demais MCPs e chaves. |
 | **Qualquer outro cliente / modelo aberto** | `anvil agents print-config --format json\|toml\|vscode\|opencode` | `anvil skills list/read` ou tools MCP `guide_list`/`guide_read` | Basta ler `AGENTS.md` na raiz do USB. |
 
 > **Segurança:** toda modificação em config existente gera backup automático em `ANVIL_HOME\backups\`. Skills gravadas pelo Anvil carregam um marcador gerenciado; skills escritas por você nunca são sobrescritas nem apagadas no `uninstall`.
@@ -139,7 +140,7 @@ Todos os números de linha e coluna são **1-based** (como em compiladores e edi
 Para os agentes:
 
 - **`summary` primeiro.** Toda resposta de build/teste traz uma linha como `cargo check failed with 1 error. First error: src\main.rs:4:21: mismatched types (expected `String`, found `i32`)`.
-- **Saída enxuta.** Campos vazios/zero, `command`/`cwd`, stdout/stderr bruto, `transcript` redundante do LLDB e `edits` já aplicados no `lsp_rename` ficam de fora por padrão (`output_omitted`, `truncated`, `warnings_omitted` e `transcript_omitted` sinalizam cortes; `verbose: true` traz tudo de volta). O JSON é compacto (~113 bytes num build limpo; `anvil_doctor` ~600 bytes).
+- **Saída enxuta.** Campos vazios/zero, `command`/`cwd`, stdout/stderr bruto, `transcript` redundante do LLDB e `edits` já aplicados no `lsp_rename` ficam de fora por padrão (`output_omitted`, `truncated`, `warnings_omitted` e `transcript_omitted` sinalizam cortes; `verbose: true` traz tudo de volta). O JSON é compacto (~113 bytes num build limpo; `anvil_doctor` ~850 bytes).
 - **Argumentos conferidos antes de rodar.** Um parâmetro que não está no schema da tool (por exemplo `path` no lugar de `workspace`) é recusado com sugestão (`did you mean`) e a lista dos nomes válidos, em vez de ser ignorado em silêncio; valores `null` contam como ausentes. Um `workspace` inexistente é recusado com o caminho no erro (em vez do `os error 267` do Windows), e o `rust_cargo` também exige um `Cargo.toml` no `workspace` ou em uma pasta acima (salvo `--manifest-path` em `extra_args`). `breakpoints`, `commands`, `files` e `sanitizers` aceitam uma string única como lista de um item; `args` e `extra_args` continuam exigindo lista.
 - **LSP quando importa, sem falso "0 erros".** As instruções orientam a usar `grep`/`rg` para busca textual simples e reservar `lsp_*` para tipos, `expand_macro`, navegação semântica e rename; quando chamadas, as tools LSP esperam o servidor carregar (até 15 s no primeiro uso) e marcam `indexing`/`complete: false` se ainda não der para confiar no resultado.
 - **Protocolo MCP completo.** `annotations` (`readOnlyHint`/`destructiveHint`) em cada tool, execução paralela de até 8 chamadas read-only simultâneas (com barreira FIFO para escritas/builds), cancelamento (`notifications/cancelled` mata a árvore de processos e cancela requisições LSP), progresso (`notifications/progress` com a linha atual do Ninja/Cargo quando o cliente envia `progressToken`) e as skills também como **prompts** e **resources** (`anvil://skills/<nome>`).
@@ -213,7 +214,7 @@ anvil agents          detect | setup | remove | print-config
 anvil skills          list | read <nome> | sync
 anvil mcp             Sobe o servidor MCP unificado sobre stdio (toolchains + ponte LSP + skills)
 anvil bundle          init-usb | pack | sync [--crates-project DIR] | verify | print-recipe (init-usb também remove restos de Linux da 0.1)
-anvil uninstall       Remove instalação, shims, PATH e entradas do Anvil nos agentes
+anvil uninstall       Remove instalação, shims, PATH e entradas do Anvil nos agentes (arquivos que não são do Anvil e backups de configs são mantidos)
 ```
 
 Todos os comandos de automação aceitam `--json` (stdout sempre contém **exatamente um documento JSON**; progresso e avisos vão para `stderr`).
@@ -233,7 +234,7 @@ cargo build --release --bin anvil
 
 Os testes nunca alteram o Registry do Windows nem o `%USERPROFILE%` real — toda a suíte roda isolada via `ANVIL_ENV_SANDBOX`.
 Os testes `real_*` usam a instalação em `ANVIL_HOME` (ou `%LOCALAPPDATA%\anvil`, a mesma regra do `anvil install`) e são pulados quando ela não existe (com `ANVIL_REQUIRE_REAL=1` eles falham em vez de pular); para um diretório de build alternativo use `--target-dir` (um `CARGO_TARGET_DIR` exportado é herdado pelo rust-analyzer dos testes, que fica esperando o lock do `cargo test`).
-O workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) compila, testa e anexa `anvil-windows-x86_64.exe` como artefato a cada push/PR. Uma tag `v*` igual à versão do `Cargo.toml` publica o [release](https://github.com/1155dosilicon/anvil-ai/releases) com o binário e o `SHA256SUMS`.
+O workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) compila, testa e anexa `anvil-windows-x86_64.exe` como artefato a cada push na `main` e em cada PR. Uma tag `v*` igual à versão do `Cargo.toml` publica o [release](https://github.com/1155dosilicon/anvil-ai/releases) com o binário e o `SHA256SUMS`.
 
 ---
 
