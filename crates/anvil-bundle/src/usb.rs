@@ -480,7 +480,7 @@ pub fn sync_usb(book: &RecipeBook, opts: &SyncOptions) -> Result<SyncReport> {
     let selected = book.select(&opts.targets, &opts.only);
     let crates_recipe = crates_selected(book, opts);
     if opts.dry_run {
-        let mut projects = CratesProjects::load(&opts.usb_dir);
+        let mut projects = CratesProjects::load(&opts.usb_dir)?;
         projects.add(&opts.crates_projects);
         let crates_item = crates_recipe.as_ref().map(|r| SyncPlanItem {
             id: r.id.clone(),
@@ -700,7 +700,7 @@ fn download_artifact(artifact: &UpstreamArtifact, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(from, to) {
@@ -714,13 +714,20 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Write `contents` to `<path>.tmp` (extension replaced by `json.tmp`), then rename it over `path`.
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, contents).map_err(io_err(&tmp))?;
+    rename_with_retry(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io_err(path)(e)
+    })
+}
+
 fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
     let mut text = serde_json::to_string_pretty(manifest).expect("manifest serializes");
     text.push('\n');
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text.as_bytes()).map_err(io_err(&tmp))?;
-    rename_with_retry(&tmp, path).map_err(io_err(path))?;
-    Ok(())
+    write_file_atomic(path, text.as_bytes())
 }
 
 #[cfg(test)]

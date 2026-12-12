@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use anvil_core::hash::is_sha256_hex;
-use anvil_core::paths::{is_safe_component, is_safe_relative_path};
+use anvil_core::paths::{check_bundle_targets, check_target_subdir, is_safe_component};
+use anvil_core::text::decode_text;
 use anvil_core::Platform;
 use serde::{Deserialize, Serialize};
 
@@ -83,12 +84,14 @@ pub struct RecipeBook {
 }
 
 impl RecipeBook {
-    /// Load a custom JSON recipe file.
+    /// Load a custom JSON recipe file: UTF-8 (with or without BOM) or UTF-16 with a BOM
+    /// (what `>` writes in Windows PowerShell 5.1).
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|source| BundleError::Io {
+        let bytes = std::fs::read(path).map_err(|source| BundleError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        let text = decode_text(bytes).map_err(|e| BundleError::InvalidRecipe(format!("{}: {e}", path.display())))?;
         let book: Self =
             serde_json::from_str(&text).map_err(|e| BundleError::InvalidRecipe(format!("{}: {e}", path.display())))?;
         if book.schema_version != 1 {
@@ -103,7 +106,8 @@ impl RecipeBook {
     }
 
     /// Reject recipes that could write outside the download cache or the drive
-    /// (`filename`, `archive_name`), install outside `ANVIL_HOME` (`target_subdir`)
+    /// (`filename`, `archive_name`), install anywhere but their own `toolchains/<name>`
+    /// directory or onto another bundle (`target_subdir`, ids compared ignoring case),
     /// or inject TOML into the crate-fetch manifests (crate names, features).
     pub fn validate(&self) -> std::result::Result<(), String> {
         for b in &self.bundles {
@@ -112,9 +116,7 @@ impl RecipeBook {
             check(is_safe_component(&b.archive_name), || {
                 format!("{what}: archive_name '{}' must be a plain file name", b.archive_name)
             })?;
-            check(is_safe_relative_path(&b.target_subdir), || {
-                format!("{what}: unsafe target_subdir '{}'", b.target_subdir)
-            })?;
+            check_target_subdir(&b.target_subdir).map_err(|e| format!("{what}: {e}"))?;
             for a in &b.artifacts {
                 check(is_safe_component(&a.filename), || {
                     format!("{what}: artifact filename '{}' must be a plain file name", a.filename)
@@ -136,9 +138,7 @@ impl RecipeBook {
             check(is_safe_component(&c.archive_name), || {
                 format!("crates: archive_name '{}' must be a plain file name", c.archive_name)
             })?;
-            check(is_safe_relative_path(&c.target_subdir), || {
-                format!("crates: unsafe target_subdir '{}'", c.target_subdir)
-            })?;
+            check_target_subdir(&c.target_subdir).map_err(|e| format!("crates: {e}"))?;
             let token = |s: &str, extra: &str| {
                 !s.is_empty()
                     && s.chars()
@@ -163,7 +163,30 @@ impl RecipeBook {
                 }
             }
         }
+        // Bundles of one platform are installed side by side into the same `ANVIL_HOME`.
+        for platform in Platform::ALL {
+            let crates = self.crates.iter().filter(|c| c.platform == platform);
+            check_bundle_targets(
+                self.bundles
+                    .iter()
+                    .filter(|b| b.platform == platform)
+                    .map(|b| (b.id.as_str(), b.target_subdir.as_str()))
+                    .chain(crates.map(|c| (c.id.as_str(), c.target_subdir.as_str()))),
+            )?;
+        }
         Ok(())
+    }
+
+    /// Ids accepted by `--only`: every bundle id, then the crates bundle id.
+    pub fn ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = Vec::new();
+        let all = self.bundles.iter().map(|b| b.id.as_str());
+        for id in all.chain(self.crates.as_ref().map(|c| c.id.as_str())) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     /// Built-in default upstream recipe for Windows x86_64.
@@ -499,6 +522,16 @@ mod tests {
             |b| b.crates.as_mut().unwrap().crates[0].name = "serde = \"1\"\n[build-dependencies]\nx".into(),
             |b| b.crates.as_mut().unwrap().crates[0].features = vec!["derive\"]".into()],
             |b| b.crates.as_mut().unwrap().archive_name = r"..\crates.tar.zst".into(),
+            // Installing into a layout directory or another bundle's directory deletes it.
+            |b| b.bundles[0].target_subdir = "toolchains".into(),
+            |b| b.bundles[0].target_subdir = "backups".into(),
+            |b| b.bundles[0].target_subdir = "cargo-home".into(),
+            |b| b.bundles[0].target_subdir = "toolchains/llvm/nested".into(),
+            |b| b.bundles[1].target_subdir = r"Toolchains\LLVM".into(),
+            |b| b.bundles[1].id = "LLVM".into(),
+            |b| b.crates.as_mut().unwrap().target_subdir = "toolchains/rust".into(),
+            |b| b.crates.as_mut().unwrap().target_subdir = "cargo-home".into(),
+            |b| b.crates.as_mut().unwrap().id = "Rust".into(),
         ];
         for (i, mutate) in variants.iter().enumerate() {
             let mut book = base.clone();
@@ -514,6 +547,11 @@ mod tests {
         assert!(matches!(RecipeBook::load(&file), Err(BundleError::InvalidRecipe(_))));
         std::fs::write(&file, serde_json::to_string(&base).unwrap()).unwrap();
         assert_eq!(RecipeBook::load(&file).unwrap(), base);
+        let mut shared = base.clone();
+        variants[16](&mut shared);
+        std::fs::write(&file, serde_json::to_string(&shared).unwrap()).unwrap();
+        let err = RecipeBook::load(&file).unwrap_err().to_string();
+        assert!(err.contains("same directory"), "{err}");
 
         // Version requirements and feature syntax Cargo accepts stay valid.
         let mut ok = base.clone();
@@ -521,5 +559,33 @@ mod tests {
         c.version = Some(">=1.0, <2".into());
         c.features = vec!["serde/derive".into(), "std".into()];
         ok.validate().unwrap();
+    }
+
+    /// Windows PowerShell 5.1 writes UTF-8 with a BOM (`Set-Content -Encoding UTF8`)
+    /// or UTF-16 LE with a BOM (`>`, `Out-File`).
+    #[test]
+    fn recipe_files_with_a_bom_load() {
+        let book = RecipeBook::builtin();
+        let json = serde_json::to_string_pretty(&book).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("recipe.json");
+
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(json.as_bytes());
+        std::fs::write(&file, utf8).unwrap();
+        assert_eq!(RecipeBook::load(&file).unwrap(), book);
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(json.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&file, utf16).unwrap();
+        assert_eq!(RecipeBook::load(&file).unwrap(), book);
+
+        std::fs::write(&file, [0xFF, 0xFE, b'{']).unwrap();
+        assert!(matches!(RecipeBook::load(&file), Err(BundleError::InvalidRecipe(_))));
+    }
+
+    #[test]
+    fn ids_lists_bundles_then_crates() {
+        assert_eq!(RecipeBook::builtin().ids(), ["llvm", "rust", "build-tools", "crates"]);
     }
 }

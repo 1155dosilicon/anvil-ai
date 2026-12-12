@@ -16,12 +16,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anvil_core::text::strip_bom;
 use anvil_core::{extract_bundle_streaming, ExtractRequest, Manifest, Platform, StderrProgress, MANIFEST_FILE};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BundleError, Result};
 use crate::recipe::{CrateSpec, CratesRecipe};
-use crate::usb::{pack_bundle, PackReport, PackRequest};
+use crate::usb::{pack_bundle, rename_with_retry, write_file_atomic, PackReport, PackRequest};
 
 /// Projects whose `Cargo.lock` is fetched on every crates sync (paths on the build PC).
 pub const CRATES_PROJECTS_FILE: &str = "crates-projects.json";
@@ -39,18 +40,25 @@ pub struct CratesProjects {
 }
 
 impl CratesProjects {
-    pub fn load(usb_dir: &Path) -> Self {
-        fs::read_to_string(usb_dir.join(CRATES_PROJECTS_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// Load [`CRATES_PROJECTS_FILE`] from the drive (empty if the file does not exist).
+    /// A leading UTF-8 BOM is ignored. Any other read or parse failure is an error, so a
+    /// hand-edited file is never silently replaced by the next `--crates-project`.
+    pub fn load(usb_dir: &Path) -> Result<Self> {
+        let path = usb_dir.join(CRATES_PROJECTS_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(io_err(&path)(e)),
+        };
+        serde_json::from_str(strip_bom(&text)).map_err(|source| BundleError::Json { path, source })
     }
 
+    /// Write [`CRATES_PROJECTS_FILE`] through a temp file (a pulled drive keeps the old list).
     pub fn save(&self, usb_dir: &Path) -> Result<()> {
         let path = usb_dir.join(CRATES_PROJECTS_FILE);
         let mut text = serde_json::to_string_pretty(self).expect("projects serialize");
         text.push('\n');
-        fs::write(&path, text).map_err(io_err(&path))
+        write_file_atomic(&path, text.as_bytes())
     }
 
     /// Add `dirs` (deduplicated, case-insensitively as on Windows).
@@ -151,6 +159,9 @@ fn failure_detail(stderr: &str) -> String {
         .unwrap_or_else(|| "cargo fetch failed".into())
 }
 
+/// `cargo fetch` for `manifest`. Cargo reads `.cargo/config.toml` from its working
+/// directory (not from `--manifest-path`), so it runs in the manifest's directory:
+/// a mirror or `replace-with` of whatever directory `anvil` was started in never applies.
 fn cargo_fetch(
     cargo: &Path,
     rustc: &Path,
@@ -160,6 +171,9 @@ fn cargo_fetch(
     locked: bool,
 ) -> std::result::Result<(), String> {
     let mut cmd = Command::new(cargo);
+    if let Some(dir) = manifest.parent() {
+        cmd.current_dir(dir);
+    }
     cmd.arg("fetch").arg("--manifest-path").arg(manifest);
     if locked {
         cmd.arg("--locked");
@@ -202,7 +216,7 @@ fn count_crate_files(dir: &Path) -> usize {
 pub fn sync_crates(recipe: &CratesRecipe, opts: &CratesSyncOptions) -> Result<CratesSyncReport> {
     let (cargo, rustc, rust_version) = drive_cargo(&opts.usb_dir, &opts.cache_dir)?;
 
-    let mut registered = CratesProjects::load(&opts.usb_dir);
+    let mut registered = CratesProjects::load(&opts.usb_dir)?;
     if !opts.add_projects.is_empty() {
         registered.add(&opts.add_projects);
         registered.save(&opts.usb_dir)?;
@@ -303,37 +317,105 @@ pub fn sync_crates(recipe: &CratesRecipe, opts: &CratesSyncOptions) -> Result<Cr
 /// Result of [`merge_registry`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MergeReport {
+    /// Files Cargo did not have.
     pub copied: u64,
+    /// Existing files replaced by the bundle's copy (see [`merge_registry`]).
+    pub replaced: u64,
     pub skipped_existing: u64,
 }
 
-/// Merge an installed crates bundle (`<bundle>/registry`) into `cargo_home/registry`
-/// without overwriting anything Cargo already has (newer index entries win).
+/// What [`merge_registry`] does with a file that already exists in `CARGO_HOME`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    Keep,
+    /// `.crate` files: same name and size means same content (a truncated copy differs).
+    ReplaceIfSizeDiffers,
+    /// Sparse index cache files (`registry/index/**`): one file per crate at a fixed
+    /// path, so a newer drive's file lists more versions and is larger.
+    ReplaceIfLarger,
+}
+
+/// Merge an installed crates bundle (`<bundle>/registry`) into `cargo_home/registry`.
+///
+/// Files Cargo does not have are copied. Existing files are kept, except a `.crate`
+/// file whose size differs from the bundle's (a truncated or different copy) and an
+/// index cache file under `registry/index` that is smaller than the bundle's (it lists
+/// fewer versions; online Cargo revalidates the index cache anyway). Every file is
+/// written to a temp file and renamed into place, so an interrupted merge never
+/// leaves a truncated file behind.
 pub fn merge_registry(bundle_dir: &Path, cargo_home: &Path) -> Result<MergeReport> {
     let mut report = MergeReport::default();
     let src = bundle_dir.join("registry");
     if src.is_dir() {
-        merge_dir(&src, &cargo_home.join("registry"), &mut report)?;
+        merge_dir(&src, &cargo_home.join("registry"), None, &mut report)?;
     }
     Ok(report)
 }
 
-fn merge_dir(src: &Path, dst: &Path, report: &mut MergeReport) -> Result<()> {
+fn merge_dir(src: &Path, dst: &Path, top: Option<&str>, report: &mut MergeReport) -> Result<()> {
     fs::create_dir_all(dst).map_err(io_err(dst))?;
     for entry in fs::read_dir(src).map_err(io_err(src))? {
         let entry = entry.map_err(io_err(src))?;
         let from = entry.path();
-        let to = dst.join(entry.file_name());
+        let name = entry.file_name();
+        let to = dst.join(&name);
         if from.is_dir() {
-            merge_dir(&from, &to, report)?;
-        } else if to.exists() {
-            report.skipped_existing += 1;
+            let top = top.or(name.to_str()).map(str::to_string);
+            merge_dir(&from, &to, top.as_deref(), report)?;
+            continue;
+        }
+        let policy = if top == Some("index") {
+            Existing::ReplaceIfLarger
+        } else if from.extension().is_some_and(|x| x == "crate") {
+            Existing::ReplaceIfSizeDiffers
         } else {
-            fs::copy(&from, &to).map_err(io_err(&to))?;
+            Existing::Keep
+        };
+        let existing = match fs::metadata(&to) {
+            Ok(meta) => Some(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_err(&to)(e)),
+        };
+        let replace = match (existing, policy) {
+            (None, _) => false,
+            (Some(_), Existing::Keep) => {
+                report.skipped_existing += 1;
+                continue;
+            }
+            (Some(len), Existing::ReplaceIfSizeDiffers | Existing::ReplaceIfLarger) => {
+                let bundled = entry.metadata().map_err(io_err(&from))?.len();
+                let wanted = if policy == Existing::ReplaceIfLarger {
+                    bundled > len
+                } else {
+                    bundled != len
+                };
+                if !wanted {
+                    report.skipped_existing += 1;
+                    continue;
+                }
+                true
+            }
+        };
+        copy_via_temp(&from, &to)?;
+        if replace {
+            report.replaced += 1;
+        } else {
             report.copied += 1;
         }
     }
     Ok(())
+}
+
+/// Copy `from` to `<to>.anvil-tmp`, then rename it over `to`.
+fn copy_via_temp(from: &Path, to: &Path) -> Result<()> {
+    let mut tmp_name = to.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".anvil-tmp");
+    let tmp = to.with_file_name(tmp_name);
+    if let Err(e) = fs::copy(from, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(&tmp)(e));
+    }
+    rename_with_retry(&tmp, to).map_err(io_err(to))
 }
 
 #[cfg(test)]
@@ -359,8 +441,32 @@ mod tests {
         p.add(&[PathBuf::from(r"D:\a"), PathBuf::from(r"d:\A"), PathBuf::from(r"D:\b")]);
         assert_eq!(p.projects.len(), 2);
         p.save(tmp.path()).unwrap();
-        assert_eq!(CratesProjects::load(tmp.path()).projects, p.projects);
-        assert!(CratesProjects::load(&tmp.path().join("none")).projects.is_empty());
+        assert_eq!(CratesProjects::load(tmp.path()).unwrap().projects, p.projects);
+        assert!(!tmp.path().join("crates-projects.json.tmp").exists());
+        assert!(CratesProjects::load(&tmp.path().join("none"))
+            .unwrap()
+            .projects
+            .is_empty());
+    }
+
+    /// Windows PowerShell 5.1 `Set-Content -Encoding UTF8` adds a BOM; a broken file
+    /// must be reported, not read as an empty list (the next save would drop every project).
+    #[test]
+    fn projects_list_accepts_a_bom_and_reports_broken_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(CRATES_PROJECTS_FILE);
+        fs::write(&file, "\u{feff}{\"projects\":[\"D:\\\\p1\",\"D:\\\\p2\"]}").unwrap();
+        let loaded = CratesProjects::load(tmp.path()).unwrap();
+        assert_eq!(loaded.projects, [PathBuf::from(r"D:\p1"), PathBuf::from(r"D:\p2")]);
+
+        fs::write(&file, r#"{"projects":["D:\p1"]}"#).unwrap();
+        let err = CratesProjects::load(tmp.path()).unwrap_err();
+        assert!(matches!(err, BundleError::Json { .. }), "{err:?}");
+        assert!(err.to_string().contains(CRATES_PROJECTS_FILE), "{err}");
+
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(matches!(CratesProjects::load(tmp.path()), Err(BundleError::Io { .. })));
     }
 
     #[test]
@@ -372,18 +478,73 @@ mod tests {
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("a-1.0.0.crate"), "bundle-a").unwrap();
         fs::write(cache.join("b-1.0.0.crate"), "bundle-b").unwrap();
+        fs::write(cache.join("notes.txt"), "bundle-notes").unwrap();
         let home_cache = home.join("registry/cache/index.crates.io-x");
         fs::create_dir_all(&home_cache).unwrap();
-        fs::write(home_cache.join("a-1.0.0.crate"), "cargo-a").unwrap();
+        fs::write(home_cache.join("a-1.0.0.crate"), "cargo-a!").unwrap();
+        fs::write(home_cache.join("notes.txt"), "mine").unwrap();
 
         let r = merge_registry(&bundle, &home).unwrap();
-        assert_eq!((r.copied, r.skipped_existing), (1, 1));
-        assert_eq!(fs::read_to_string(home_cache.join("a-1.0.0.crate")).unwrap(), "cargo-a");
+        assert_eq!((r.copied, r.replaced, r.skipped_existing), (1, 0, 2));
+        assert_eq!(
+            fs::read_to_string(home_cache.join("a-1.0.0.crate")).unwrap(),
+            "cargo-a!"
+        );
+        assert_eq!(fs::read_to_string(home_cache.join("notes.txt")).unwrap(), "mine");
         assert_eq!(
             fs::read_to_string(home_cache.join("b-1.0.0.crate")).unwrap(),
             "bundle-b"
         );
         assert_eq!(count_crate_files(&home.join("registry/cache")), 2);
+        let leftovers: Vec<_> = fs::read_dir(&home_cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".anvil-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A truncated `.crate` copy is repaired, and a newer drive's index cache files
+    /// (more versions, larger) replace the installed ones; smaller ones never do.
+    #[test]
+    fn merge_repairs_truncated_crates_and_refreshes_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("bundle");
+        let home = tmp.path().join("home");
+        let cache = bundle.join("registry/cache/index.crates.io-x");
+        let index = bundle.join("registry/index/index.crates.io-x/.cache/se/rd");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&index).unwrap();
+        fs::write(cache.join("serde-1.0.1.crate"), "full crate contents").unwrap();
+        fs::write(index.join("serde"), "serde 1.0.0\nserde 1.0.1\n").unwrap();
+        fs::write(index.join("serde_json"), "serde_json 1\n").unwrap();
+
+        let home_cache = home.join("registry/cache/index.crates.io-x");
+        let home_index = home.join("registry/index/index.crates.io-x/.cache/se/rd");
+        fs::create_dir_all(&home_cache).unwrap();
+        fs::create_dir_all(&home_index).unwrap();
+        fs::write(home_cache.join("serde-1.0.1.crate"), "full cr").unwrap();
+        fs::write(home_index.join("serde"), "serde 1.0.0\n").unwrap();
+        fs::write(home_index.join("serde_json"), "serde_json 1\nserde_json 2\n").unwrap();
+
+        let r = merge_registry(&bundle, &home).unwrap();
+        assert_eq!((r.copied, r.replaced, r.skipped_existing), (0, 2, 1));
+        assert_eq!(
+            fs::read_to_string(home_cache.join("serde-1.0.1.crate")).unwrap(),
+            "full crate contents"
+        );
+        assert_eq!(
+            fs::read_to_string(home_index.join("serde")).unwrap(),
+            "serde 1.0.0\nserde 1.0.1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(home_index.join("serde_json")).unwrap(),
+            "serde_json 1\nserde_json 2\n"
+        );
+
+        // Same sizes: nothing to do.
+        let again = merge_registry(&bundle, &home).unwrap();
+        assert_eq!((again.copied, again.replaced, again.skipped_existing), (0, 0, 3));
     }
 
     #[test]
