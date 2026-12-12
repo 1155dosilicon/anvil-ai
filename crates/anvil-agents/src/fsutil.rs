@@ -3,18 +3,78 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anvil_core::error::IoContext;
 
-use crate::error::Result;
+use crate::error::{AgentError, Result};
 
-/// Read a text file; `Ok(None)` if it does not exist. A UTF-8 BOM is stripped.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Decode a text file strictly: a UTF-8 BOM is stripped (and reported), anything
+/// that is not UTF-8 is an error, so a file is never rewritten with U+FFFD.
+fn decode(path: &Path, bytes: Vec<u8>) -> Result<(String, bool)> {
+    let not_utf8 = |detail| AgentError::NotUtf8 {
+        path: path.to_path_buf(),
+        detail,
+    };
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(not_utf8("it is UTF-16 text"));
+    }
+    let bom = bytes.starts_with(UTF8_BOM);
+    let body = if bom { bytes[UTF8_BOM.len()..].to_vec() } else { bytes };
+    let text = String::from_utf8(body).map_err(|_| not_utf8("it contains bytes that are not valid UTF-8"))?;
+    Ok((text, bom))
+}
+
+/// Read a UTF-8 text file; `Ok(None)` if it does not exist. A UTF-8 BOM is stripped.
+/// A file that is not UTF-8 is an [`AgentError::NotUtf8`] error.
 pub fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read(path) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            Ok(Some(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text)))
+        Ok(bytes) => decode(path, bytes).map(|(text, _)| Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).at(path).map_err(Into::into),
+    }
+}
+
+/// A configuration file's text (BOM stripped, line endings normalized to `\n`)
+/// plus the byte-level style to restore when it is written back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigText {
+    pub text: String,
+    /// The file started with a UTF-8 BOM.
+    pub bom: bool,
+    /// Most line breaks were `\r\n`.
+    pub crlf: bool,
+}
+
+impl ConfigText {
+    pub fn parse(text: &str, bom: bool) -> Self {
+        let crlf_count = text.matches("\r\n").count();
+        let lf_only = text.matches('\n').count() - crlf_count;
+        Self {
+            text: text.replace("\r\n", "\n"),
+            bom,
+            crlf: crlf_count > lf_only,
         }
+    }
+
+    /// `new` (an edit of [`Self::text`]) with the original line endings and BOM.
+    pub fn restyle(&self, new: &str) -> String {
+        let lf = new.replace("\r\n", "\n");
+        let body = if self.crlf { lf.replace('\n', "\r\n") } else { lf };
+        if self.bom {
+            format!("\u{feff}{body}")
+        } else {
+            body
+        }
+    }
+}
+
+/// Read a configuration file for editing; `Ok(None)` if it does not exist.
+pub fn read_config(path: &Path) -> Result<Option<ConfigText>> {
+    match fs::read(path) {
+        Ok(bytes) => decode(path, bytes).map(|(text, bom)| Some(ConfigText::parse(&text, bom))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).at(path).map_err(Into::into),
     }
@@ -29,8 +89,17 @@ fn write_target(path: &Path) -> PathBuf {
     }
 }
 
+/// Retries of the final rename (antivirus, indexers and editors briefly lock files).
+const PERSIST_RETRIES: u64 = 8;
+
+/// Access denied (5), sharing violation (32) or lock violation (33).
+fn is_transient(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// Write `contents` to `path` atomically: temp file in the same directory,
 /// fsync, then rename over the destination. Readers never see a partial file.
+/// A destination that is briefly locked by another process is retried.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let target = write_target(path);
     let dir = target.parent().unwrap_or(Path::new("."));
@@ -41,8 +110,19 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .at(dir)?;
     tmp.write_all(contents).at(tmp.path())?;
     tmp.as_file().sync_all().at(tmp.path())?;
-    tmp.persist(&target).map_err(|e| e.error).at(&target)?;
-    Ok(())
+    let mut attempt = 0;
+    loop {
+        match tmp.persist(&target) {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt < PERSIST_RETRIES && is_transient(&e.error) => {
+                attempt += 1;
+                tmp = e.file;
+                std::thread::sleep(Duration::from_millis(50 * attempt));
+            }
+            // Dropping `e.file` deletes the temp file.
+            Err(e) => return Err(e.error).at(&target).map_err(Into::into),
+        }
+    }
 }
 
 /// `20261127T161230Z` (UTC, filesystem-safe).
@@ -95,6 +175,24 @@ mod tests {
     }
 
     #[test]
+    fn atomic_write_waits_for_a_briefly_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, "old").unwrap();
+        // No sharing at all: renaming over the file fails until the handle is closed.
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(locked);
+        });
+        write_atomic(&path, b"new").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temp file left");
+    }
+
+    #[test]
     fn backups_never_collide() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join(".claude.json");
@@ -118,5 +216,39 @@ mod tests {
         fs::write(&path, "\u{feff}{}").unwrap();
         assert_eq!(read_optional(&path).unwrap().as_deref(), Some("{}"));
         assert_eq!(read_optional(&dir.path().join("missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn non_utf8_files_are_rejected_not_decoded_lossily() {
+        let dir = tempfile::tempdir().unwrap();
+        let ansi = dir.path().join("ansi.toml");
+        fs::write(&ansi, b"# caf\xE9\n").unwrap();
+        let err = read_optional(&ansi).unwrap_err();
+        assert!(matches!(err, AgentError::NotUtf8 { .. }), "{err}");
+        assert!(
+            err.to_string().contains("not UTF-8") && err.to_string().contains("untouched"),
+            "{err}"
+        );
+        let utf16 = dir.path().join("utf16.json");
+        fs::write(&utf16, b"\xFF\xFE{\x00}\x00").unwrap();
+        assert!(read_config(&utf16).unwrap_err().to_string().contains("UTF-16"));
+    }
+
+    #[test]
+    fn config_text_keeps_crlf_and_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"\xEF\xBB\xBFa = 1\r\nb = 2\r\n").unwrap();
+        let cfg = read_config(&path).unwrap().unwrap();
+        assert_eq!(cfg.text, "a = 1\nb = 2\n");
+        assert!(cfg.bom && cfg.crlf);
+        assert_eq!(
+            cfg.restyle("a = 1\nb = 2\nc = 3\n"),
+            "\u{feff}a = 1\r\nb = 2\r\nc = 3\r\n"
+        );
+
+        let lf = ConfigText::parse("x\ny\r\nz\n", false);
+        assert!(!lf.crlf, "LF is dominant");
+        assert_eq!(lf.restyle("x\r\ny\n"), "x\ny\n");
     }
 }

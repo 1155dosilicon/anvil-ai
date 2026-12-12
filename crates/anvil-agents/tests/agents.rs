@@ -596,3 +596,104 @@ fn vscode_only_setup_is_configured_and_idempotent_without_phantom_copilot_mcp() 
     assert!(env.home().join(".copilot/mcp-config.json").is_file());
     assert!(detect_agent(&env.ctx, AgentId::VsCode).configured);
 }
+
+#[test]
+fn a_users_own_server_named_anvil_is_never_edited_or_removed() {
+    let env = Env::new();
+    let config = env.home().join(".cursor/mcp.json");
+    let own = r#"{"mcpServers":{"anvil":{"command":"node","args":["C:\\work\\anvil-game\\mcp.js"]}}}"#;
+    write(&config, own);
+
+    let report = setup_agent(&env.ctx, AgentId::Cursor, DEFAULT);
+    assert!(!report.ok);
+    assert_eq!(actions(&report), [Action::Failed]);
+    assert!(report.errors[0].contains("does not run anvil"), "{:?}", report.errors);
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        own,
+        "setup must not merge into it"
+    );
+
+    let report = remove_agent(&env.ctx, AgentId::Cursor, RemoveOptions::default());
+    assert!(report.ok, "{:?}", report.errors);
+    assert_eq!(actions(&report), [Action::Kept]);
+    assert!(report.mcp[0].note.as_deref().unwrap().contains("node"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), own, "remove must not delete it");
+    assert!(env.backups().is_empty());
+
+    let status = detect_agent(&env.ctx, AgentId::Cursor);
+    assert!(!status.mcp[0].runs_anvil);
+    assert!(
+        status.problems()[0].contains("does not run anvil"),
+        "{:?}",
+        status.problems()
+    );
+}
+
+#[test]
+fn another_installs_entry_is_removed_by_default_but_kept_for_this_install_only() {
+    let env = Env::new();
+    let config = env.home().join(".cursor/mcp.json");
+    let other = r#"{"mcpServers":{"anvil":{"command":"D:\\other\\bin\\anvil.exe","args":["mcp"]}}}"#;
+    write(&config, other);
+    let only_this = RemoveOptions {
+        only_this_install: true,
+    };
+    let report = remove_agent(&env.ctx, AgentId::Cursor, only_this);
+    assert_eq!(actions(&report), [Action::Kept]);
+    assert!(report.mcp[0].other_install);
+    assert_eq!(fs::read_to_string(&config).unwrap(), other);
+
+    let report = remove_agent(&env.ctx, AgentId::Cursor, RemoveOptions::default());
+    assert_eq!(actions(&report), [Action::Removed]);
+    assert_eq!(read_json(&config), json!({"mcpServers": {}}));
+}
+
+#[test]
+fn rewrites_keep_crlf_and_bom() {
+    let env = Env::new();
+    let config = env.home().join(".codex/config.toml");
+    let original = "\u{feff}# my settings\r\nmodel = \"gpt-5\"\r\n";
+    write(&config, original);
+    let report = setup_agent(
+        &env.ctx,
+        AgentId::Codex,
+        SetupOptions {
+            skip_skills: true,
+            ..DEFAULT
+        },
+    );
+    assert!(report.ok, "{:?}", report.errors);
+    let bytes = fs::read(&config).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.starts_with('\u{feff}'), "BOM kept: {text:?}");
+    assert!(
+        !text.replace("\r\n", "").contains('\n'),
+        "only CRLF line breaks: {text:?}"
+    );
+    assert!(text.contains("[mcp_servers.anvil]\r\n"), "{text:?}");
+
+    remove_agent(&env.ctx, AgentId::Codex, RemoveOptions::default());
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        original,
+        "removal restores the original bytes"
+    );
+}
+
+#[test]
+// Windows has no Unix permission bits to get wrong: clearing read-only is what is meant here.
+#[allow(clippy::permissions_set_readonly_false)]
+fn a_failed_write_leaves_no_orphan_backup() {
+    let env = Env::new();
+    let config = env.home().join(".cursor/mcp.json");
+    write(&config, "{}");
+    let mut perms = fs::metadata(&config).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&config, perms.clone()).unwrap();
+    let report = setup_agent(&env.ctx, AgentId::Cursor, DEFAULT);
+    perms.set_readonly(false);
+    fs::set_permissions(&config, perms).unwrap();
+    assert_eq!(actions(&report), [Action::Failed]);
+    assert!(env.backups().is_empty(), "{:?}", env.backups());
+}

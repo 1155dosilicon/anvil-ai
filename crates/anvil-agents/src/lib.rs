@@ -18,8 +18,9 @@ pub mod skills;
 pub mod templates;
 
 pub use agents::{
-    detect_agent, detect_all, install_canonical_skills, parse_agent_list, remove_agent, setup_agent, Action,
-    AgentContext, AgentId, AgentReport, AgentStatus, RemoveOptions, Selection, SetupOptions,
+    detect_agent, detect_all, install_canonical_skills, is_anvil_command, is_known_agent, parse_agent_list,
+    remove_agent, setup_agent, Action, AgentContext, AgentId, AgentReport, AgentStatus, RemoveOptions, Selection,
+    SetupOptions,
 };
 pub use config::{generic_snippet, generic_snippet_with_layout, ConfigFormat, JsonLayout, McpEntry};
 pub use error::{AgentError, Result};

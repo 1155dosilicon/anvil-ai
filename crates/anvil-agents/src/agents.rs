@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::config::{self, ConfigFormat, JsonLayout, McpEntry};
 use crate::error::{AgentError, Result};
-use crate::fsutil::{backup, read_optional, remove_dir_if_empty, write_atomic};
+use crate::fsutil::{backup, read_config, read_optional, remove_dir_if_empty, write_atomic};
 use crate::paths::AgentPaths;
 use crate::skills::{embedded, is_managed, Skill, SkillLayout};
 
@@ -91,6 +91,7 @@ impl FromStr for AgentId {
 }
 
 /// Parse `--only a,b` values (each element may itself contain commas). Deduplicated.
+/// Values that name no agent at all (`--only ""`) are an error rather than "every agent".
 pub fn parse_agent_list<S: AsRef<str>>(items: &[S]) -> Result<Vec<AgentId>> {
     let mut out = Vec::new();
     for part in items.iter().flat_map(|s| s.as_ref().split(',')) {
@@ -102,7 +103,15 @@ pub fn parse_agent_list<S: AsRef<str>>(items: &[S]) -> Result<Vec<AgentId>> {
             out.push(id);
         }
     }
+    if out.is_empty() && !items.is_empty() {
+        return Err(AgentError::EmptyAgentList);
+    }
     Ok(out)
+}
+
+/// Whether `id` names an agent this version supports (older versions had others).
+pub fn is_known_agent(id: &str) -> bool {
+    AgentId::ALL.iter().any(|a| a.as_str() == id)
 }
 
 /// When an optional target is used.
@@ -183,6 +192,7 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
     };
     match id {
         AgentId::Claude => {
+            // The MSIX (Microsoft Store) build when present, otherwise %APPDATA%\Claude.
             let desktop = paths.claude_desktop_dir();
             AgentSpec {
                 detect: vec![paths.claude_cli_config(), paths.claude_dir(), desktop.clone()],
@@ -281,7 +291,13 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
                             Condition::Always
                         },
                     ),
-                    json("copilot", copilot.join("mcp-config.json"), false, copilot_mcp_cond),
+                    json_with(
+                        "copilot",
+                        copilot.join("mcp-config.json"),
+                        JsonLayout::CopilotCli,
+                        false,
+                        copilot_mcp_cond,
+                    ),
                 ],
                 skills: vec![
                     folder(copilot.join("skills")),
@@ -315,8 +331,13 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
         }
         AgentId::OpenCode => {
             let dir = paths.opencode_dir();
+            let skills = paths.opencode_skills_dir();
+            let mut detect = vec![dir.clone()];
+            if let Some(extra) = &paths.opencode_config_dir {
+                detect.push(extra.clone());
+            }
             AgentSpec {
-                detect: vec![dir.clone()],
+                detect,
                 mcp: vec![json_with(
                     "config",
                     dir.join("opencode.json"),
@@ -324,7 +345,7 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
                     false,
                     Condition::Always,
                 )],
-                skills: vec![folder(dir.join("skills"))],
+                skills: vec![folder(skills)],
             }
         }
         AgentId::KiroCli => {
@@ -370,6 +391,18 @@ pub fn same_path(a: &str, b: &Path) -> bool {
             (fs::canonicalize(a), fs::canonicalize(b.as_ref())),
             (Ok(x), Ok(y)) if x == y
         )
+}
+
+/// Whether an `anvil` MCP entry whose command is `command` was written by anvil:
+/// the executable is `anvil` / `anvil.exe` (any installation) or `exe` itself.
+/// Anything else (`node`, an HTTP server without `command`, ...) is a user's own server.
+pub fn is_anvil_command(command: &str, exe: Option<&Path>) -> bool {
+    let command = command.trim().trim_matches('"');
+    if exe.is_some_and(|exe| same_path(command, exe)) {
+        return true;
+    }
+    let file = command.rsplit(['\\', '/']).next().unwrap_or_default();
+    file.eq_ignore_ascii_case("anvil") || file.eq_ignore_ascii_case("anvil.exe")
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +526,8 @@ pub enum Action {
     Absent,
     /// Target not applicable (e.g. Claude Desktop not installed).
     Skipped,
-    /// An `anvil` entry belonging to another installation was left alone.
+    /// An `anvil` entry that belongs to another anvil installation, or that does
+    /// not run anvil at all (a user's own server named `anvil`), was left alone.
     Kept,
     Failed,
 }
@@ -506,6 +540,12 @@ pub struct McpFileReport {
     pub action: Action,
     pub backup: Option<PathBuf>,
     pub error: Option<String>,
+    /// Why an entry was [`Action::Kept`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Kept because it is anvil from another installation (whose skills are kept too).
+    #[serde(skip)]
+    pub other_install: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -636,7 +676,32 @@ fn mcp_report(target: &McpTarget, action: Action) -> McpFileReport {
         action,
         backup: None,
         error: None,
+        note: None,
+        other_install: false,
     }
+}
+
+/// Back up `target.path` (when it exists) and write `new` over it. If the
+/// write fails, the backup that was just taken is deleted again.
+fn write_with_backup(
+    ctx: &AgentContext,
+    id: AgentId,
+    target: &McpTarget,
+    had_file: bool,
+    new: &str,
+) -> Result<Option<PathBuf>> {
+    let backup = if had_file {
+        Some(backup(&ctx.backups_dir, id.as_str(), &target.path)?)
+    } else {
+        None
+    };
+    if let Err(e) = write_atomic(&target.path, new.as_bytes()) {
+        if let Some(b) = &backup {
+            let _ = fs::remove_file(b);
+        }
+        return Err(e);
+    }
+    Ok(backup)
 }
 
 fn failed(target: &McpTarget, err: AgentError) -> McpFileReport {
@@ -648,17 +713,28 @@ fn failed(target: &McpTarget, err: AgentError) -> McpFileReport {
 
 fn upsert_mcp(ctx: &AgentContext, id: AgentId, target: &McpTarget, entry: &McpEntry) -> McpFileReport {
     let run = || -> Result<McpFileReport> {
-        let old = read_optional(&target.path)?;
-        let Some(new) =
-            config::upsert_with_layout(target.format, target.json_layout, &target.path, old.as_deref(), entry)?
+        let old = read_config(&target.path)?;
+        let text = old.as_ref().map(|c| c.text.as_str());
+        if let Some(text) = text {
+            // Never merge anvil's fields into a user's own server that happens to be called `anvil`.
+            if let Some(cmd) = config::inspect_with_layout(target.format, target.json_layout, &target.path, text)? {
+                if !is_anvil_command(&cmd, ctx.anvil_exe().ok().as_deref()) {
+                    return Err(AgentError::ForeignEntry {
+                        path: target.path.clone(),
+                        command: cmd,
+                    });
+                }
+            }
+        }
+        let Some(new) = config::upsert_with_layout(target.format, target.json_layout, &target.path, text, entry)?
         else {
             return Ok(mcp_report(target, Action::Unchanged));
         };
-        let backup = match &old {
-            Some(_) => Some(backup(&ctx.backups_dir, id.as_str(), &target.path)?),
-            None => None,
+        let new = match &old {
+            Some(cfg) => cfg.restyle(&new),
+            None => new,
         };
-        write_atomic(&target.path, new.as_bytes())?;
+        let backup = write_with_backup(ctx, id, target, old.is_some(), &new)?;
         Ok(McpFileReport {
             backup,
             ..mcp_report(
@@ -727,7 +803,8 @@ pub fn remove_agent(ctx: &AgentContext, id: AgentId, opts: RemoveOptions) -> Age
     for target in &spec.mcp {
         report.mcp.push(remove_mcp(ctx, id, target, opts, exe.as_deref()));
     }
-    let foreign = report.mcp.iter().any(|m| m.action == Action::Kept);
+    // Skills are shared by every anvil installation: keep them while another one is registered.
+    let foreign = report.mcp.iter().any(|m| m.action == Action::Kept && m.other_install);
     for target in &spec.skills {
         report.skills.push(if foreign {
             SkillDirReport {
@@ -751,25 +828,37 @@ fn remove_mcp(
     exe: Option<&Path>,
 ) -> McpFileReport {
     let run = || -> Result<McpFileReport> {
-        let Some(old) = read_optional(&target.path)? else {
+        let Some(old) = read_config(&target.path)? else {
             return Ok(mcp_report(target, Action::Absent));
         };
-        if opts.only_this_install {
-            match config::inspect_with_layout(target.format, target.json_layout, &target.path, &old)? {
-                None => return Ok(mcp_report(target, Action::Absent)),
-                Some(cmd) if !exe.is_some_and(|exe| same_path(&cmd, exe)) => {
-                    return Ok(mcp_report(target, Action::Kept));
-                }
-                Some(_) => {}
+        let Some(cmd) = config::inspect_with_layout(target.format, target.json_layout, &target.path, &old.text)? else {
+            return Ok(mcp_report(target, Action::Absent));
+        };
+        if !exe.is_some_and(|exe| same_path(&cmd, exe)) {
+            if !is_anvil_command(&cmd, exe) {
+                return Ok(McpFileReport {
+                    note: Some(format!(
+                        "the `anvil` entry runs '{cmd}', not anvil: it is the user's own server and was left untouched"
+                    )),
+                    ..mcp_report(target, Action::Kept)
+                });
+            }
+            if opts.only_this_install {
+                return Ok(McpFileReport {
+                    note: Some(format!(
+                        "the `anvil` entry belongs to another anvil installation ('{cmd}')"
+                    )),
+                    other_install: true,
+                    ..mcp_report(target, Action::Kept)
+                });
             }
         }
-        let Some(new) = config::remove_with_layout(target.format, target.json_layout, &target.path, &old)? else {
+        let Some(new) = config::remove_with_layout(target.format, target.json_layout, &target.path, &old.text)? else {
             return Ok(mcp_report(target, Action::Absent));
         };
-        let backup = backup(&ctx.backups_dir, id.as_str(), &target.path)?;
-        write_atomic(&target.path, new.as_bytes())?;
+        let backup = write_with_backup(ctx, id, target, true, &old.restyle(&new))?;
         Ok(McpFileReport {
-            backup: Some(backup),
+            backup,
             ..mcp_report(target, Action::Removed)
         })
     };
@@ -828,6 +917,8 @@ pub struct McpStatus {
     pub command: Option<String>,
     /// The entry points to this installation's `bin/anvil`.
     pub points_to_this_install: bool,
+    /// The entry runs anvil (this or another installation), not a user's own server named `anvil`.
+    pub runs_anvil: bool,
     /// The configured command exists on disk.
     pub command_exists: bool,
     pub error: Option<String>,
@@ -870,6 +961,13 @@ impl AgentStatus {
         for m in &self.mcp {
             if let Some(e) = &m.error {
                 out.push(format!("{}: {e}", self.id));
+            } else if m.configured && !m.runs_anvil {
+                out.push(format!(
+                    "{}: {} has an MCP server named `anvil` that does not run anvil ('{}'); rename it so anvil can register itself",
+                    self.id,
+                    m.path.display(),
+                    m.command.as_deref().unwrap_or("")
+                ));
             } else if m.configured && !m.command_exists {
                 out.push(format!(
                     "{}: MCP entry in {} points to a missing executable '{}' (run `anvil agents setup`)",
@@ -933,6 +1031,7 @@ fn mcp_status(target: &McpTarget, exe: Option<&Path>) -> McpStatus {
         configured: false,
         command: None,
         points_to_this_install: false,
+        runs_anvil: false,
         command_exists: false,
         error: None,
     };
@@ -945,6 +1044,7 @@ fn mcp_status(target: &McpTarget, exe: Option<&Path>) -> McpStatus {
             status.configured = true;
             status.command_exists = !cmd.is_empty() && Path::new(&cmd).is_file();
             status.points_to_this_install = exe.is_some_and(|exe| same_path(&cmd, exe));
+            status.runs_anvil = is_anvil_command(&cmd, exe);
             status.command = Some(cmd);
         }
         Ok(None) => {}
@@ -1011,6 +1111,14 @@ mod tests {
             parse_agent_list(&["unknown-agent"]),
             Err(AgentError::UnknownAgent(_))
         ));
+        for empty in [&[""][..], &[" , "], &["", ","]] {
+            assert!(
+                matches!(parse_agent_list(empty), Err(AgentError::EmptyAgentList)),
+                "{empty:?}"
+            );
+        }
+        assert_eq!(parse_agent_list::<&str>(&[]).unwrap(), vec![]);
+        assert!(is_known_agent("kiro-cli") && !is_known_agent("siliconflower"));
         assert_eq!(
             AgentId::ALL.map(|a| a.to_string()),
             [

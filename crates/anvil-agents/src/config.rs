@@ -30,12 +30,16 @@ pub enum JsonLayout {
     Servers,
     /// OpenCode `{ "mcp": { "anvil": { "type": "local", "command": ["...", "mcp"], "environment": {...} } } }`.
     OpenCode,
+    /// GitHub Copilot CLI `~/.copilot/mcp-config.json`:
+    /// `{ "mcpServers": { "anvil": { "type": "local", "command": "...", "args": [...], "env": {...}, "tools": ["*"] } } }`.
+    /// `tools` is only added when absent, so a user's restriction is kept.
+    CopilotCli,
 }
 
 impl JsonLayout {
     fn servers_key(self) -> &'static str {
         match self {
-            JsonLayout::McpServers => JSON_SERVERS_KEY,
+            JsonLayout::McpServers | JsonLayout::CopilotCli => JSON_SERVERS_KEY,
             JsonLayout::Servers => VSCODE_SERVERS_KEY,
             JsonLayout::OpenCode => OPENCODE_SERVERS_KEY,
         }
@@ -44,10 +48,28 @@ impl JsonLayout {
     fn env_key(self) -> &'static str {
         match self {
             JsonLayout::OpenCode => "environment",
-            JsonLayout::McpServers | JsonLayout::Servers => "env",
+            JsonLayout::McpServers | JsonLayout::Servers | JsonLayout::CopilotCli => "env",
+        }
+    }
+
+    /// Advice for a JSON file that does not parse.
+    fn parse_hint(self) -> &'static str {
+        match self {
+            JsonLayout::McpServers | JsonLayout::CopilotCli => {
+                "it may contain comments or trailing commas (JSONC), which anvil does not edit: fix it, or add the `anvil` entry by hand from `anvil agents print-config`"
+            }
+            JsonLayout::Servers => {
+                "it may contain comments or trailing commas (JSONC), which anvil does not edit: fix it, or add the `anvil` entry by hand from `anvil agents print-config --format vscode`"
+            }
+            JsonLayout::OpenCode => {
+                "it may contain comments or trailing commas (JSONC), which anvil does not edit: fix it, or add the `anvil` entry by hand from `anvil agents print-config --format opencode`"
+            }
         }
     }
 }
+
+/// Advice for a TOML file that does not parse.
+const TOML_PARSE_HINT: &str = "fix or move it and retry";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -134,9 +156,21 @@ impl McpEntry {
         Value::Object(obj)
     }
 
+    /// The entry rendered for Copilot CLI's `mcp-config.json` (`type: "local"`, `tools: ["*"]`).
+    pub fn to_copilot_cli_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::from("local"));
+        if let Value::Object(base) = self.to_json() {
+            obj.extend(base.into_iter().filter(|(k, _)| k != "type"));
+        }
+        obj.insert("tools".into(), Value::from(vec!["*"]));
+        Value::Object(obj)
+    }
+
     fn to_layout_json(&self, layout: JsonLayout) -> Value {
         match layout {
             JsonLayout::OpenCode => self.to_opencode_json(),
+            JsonLayout::CopilotCli => self.to_copilot_cli_json(),
             JsonLayout::McpServers | JsonLayout::Servers => self.to_json(),
         }
     }
@@ -145,11 +179,12 @@ impl McpEntry {
 /// `Some(new_text)` if the document must change, `None` if it is already up to date.
 pub type Edit = Option<String>;
 
-fn invalid(path: &Path, format: ConfigFormat, message: impl ToString) -> AgentError {
+fn invalid(path: &Path, format: ConfigFormat, message: impl ToString, hint: &'static str) -> AgentError {
     AgentError::InvalidConfig {
         path: path.to_path_buf(),
         format: format.as_str(),
         message: message.to_string(),
+        hint,
     }
 }
 
@@ -164,7 +199,7 @@ fn structure(path: &Path, message: impl Into<String>) -> AgentError {
 // JSON
 // ---------------------------------------------------------------------------
 
-fn parse_json_root(path: &Path, text: Option<&str>) -> Result<Map<String, Value>> {
+fn parse_json_root(path: &Path, text: Option<&str>, layout: JsonLayout) -> Result<Map<String, Value>> {
     let text = text.unwrap_or("");
     if text.trim().is_empty() {
         return Ok(Map::new());
@@ -172,7 +207,7 @@ fn parse_json_root(path: &Path, text: Option<&str>) -> Result<Map<String, Value>
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(structure(path, "the top-level JSON value is not an object")),
-        Err(e) => Err(invalid(path, ConfigFormat::Json, e)),
+        Err(e) => Err(invalid(path, ConfigFormat::Json, e, layout.parse_hint())),
     }
 }
 
@@ -193,7 +228,7 @@ pub fn json_upsert(path: &Path, text: Option<&str>, entry: &McpEntry) -> Result<
 pub fn json_upsert_with_layout(path: &Path, text: Option<&str>, entry: &McpEntry, layout: JsonLayout) -> Result<Edit> {
     let servers_key = layout.servers_key();
     let env_key = layout.env_key();
-    let original = parse_json_root(path, text)?;
+    let original = parse_json_root(path, text, layout)?;
     let mut root = original.clone();
     let servers = root.entry(servers_key).or_insert_with(|| Value::Object(Map::new()));
     let Value::Object(servers) = servers else {
@@ -220,6 +255,10 @@ pub fn json_upsert_with_layout(path: &Path, text: Option<&str>, entry: &McpEntry
                         continue;
                     }
                 }
+                // Copilot CLI: a user's own `tools` restriction wins over anvil's `["*"]`.
+                if layout == JsonLayout::CopilotCli && k == "tools" && existing.contains_key(k) {
+                    continue;
+                }
                 if existing.get(k) != Some(v) {
                     existing.insert(k.clone(), v.clone());
                 }
@@ -241,7 +280,7 @@ pub fn json_remove(path: &Path, text: &str) -> Result<Edit> {
 /// Remove `<servers_key>.anvil` (nothing else) for the given [`JsonLayout`].
 pub fn json_remove_with_layout(path: &Path, text: &str, layout: JsonLayout) -> Result<Edit> {
     let servers_key = layout.servers_key();
-    let mut root = parse_json_root(path, Some(text))?;
+    let mut root = parse_json_root(path, Some(text), layout)?;
     let removed = match root.get_mut(servers_key) {
         Some(Value::Object(servers)) => servers.shift_remove(SERVER_KEY).is_some(),
         Some(_) => return Err(structure(path, format!("`{servers_key}` is not an object"))),
@@ -258,7 +297,7 @@ pub fn json_inspect(path: &Path, text: &str) -> Result<Option<String>> {
 /// `command` executable of `<servers_key>.anvil`, if one is configured.
 pub fn json_inspect_with_layout(path: &Path, text: &str, layout: JsonLayout) -> Result<Option<String>> {
     let servers_key = layout.servers_key();
-    let root = parse_json_root(path, Some(text))?;
+    let root = parse_json_root(path, Some(text), layout)?;
     let servers = match root.get(servers_key) {
         None => return Ok(None),
         Some(Value::Object(servers)) => servers,
@@ -277,7 +316,7 @@ pub fn json_inspect_with_layout(path: &Path, text: &str, layout: JsonLayout) -> 
 
 fn parse_toml(path: &Path, text: &str) -> Result<DocumentMut> {
     text.parse::<DocumentMut>()
-        .map_err(|e| invalid(path, ConfigFormat::Toml, e.to_string().trim()))
+        .map_err(|e| invalid(path, ConfigFormat::Toml, e.to_string().trim(), TOML_PARSE_HINT))
 }
 
 fn string_array(items: &[String]) -> Array {
@@ -731,5 +770,71 @@ model = "mini"
         let v: Value = serde_json::from_str(&removed_oc).unwrap();
         assert!(v["mcp"].get("anvil").is_none());
         assert_eq!(v["$schema"], "https://opencode.ai/config.json");
+    }
+
+    #[test]
+    fn copilot_cli_layout_has_type_local_and_keeps_user_tools() {
+        let entry = McpEntry::new(EXE).with_env("ANVIL_HOME", r"C:\anvil");
+        let orig = r#"{"mcpServers": {"playwright": {"type": "local", "command": "npx", "tools": ["*"]}}}"#;
+        let new = json_upsert_with_layout(p(), Some(orig), &entry, JsonLayout::CopilotCli)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v["mcpServers"]["playwright"]["command"], "npx");
+        assert_eq!(
+            v["mcpServers"]["anvil"],
+            serde_json::json!({"type": "local", "command": EXE, "args": ["mcp"], "env": {"ANVIL_HOME": r"C:\anvil"}, "tools": ["*"]})
+        );
+        let keys: Vec<_> = v["mcpServers"]["anvil"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["type", "command", "args", "env", "tools"]);
+        assert_eq!(
+            json_upsert_with_layout(p(), Some(&new), &entry, JsonLayout::CopilotCli).unwrap(),
+            None,
+            "idempotent"
+        );
+        assert_eq!(
+            json_inspect_with_layout(p(), &new, JsonLayout::CopilotCli)
+                .unwrap()
+                .as_deref(),
+            Some(EXE)
+        );
+
+        // An entry written by an older anvil (no type/tools) is completed; a user's
+        // `tools` restriction is kept.
+        let old = r#"{"mcpServers": {"anvil": {"command": "/old/anvil", "args": ["mcp"], "tools": ["cc_build"]}}}"#;
+        let new = json_upsert_with_layout(p(), Some(old), &entry, JsonLayout::CopilotCli)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v["mcpServers"]["anvil"]["type"], "local");
+        assert_eq!(v["mcpServers"]["anvil"]["command"], EXE);
+        assert_eq!(v["mcpServers"]["anvil"]["tools"], serde_json::json!(["cc_build"]));
+
+        let removed = json_remove_with_layout(p(), &new, JsonLayout::CopilotCli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&removed).unwrap(),
+            serde_json::json!({"mcpServers": {}})
+        );
+    }
+
+    #[test]
+    fn jsonc_parse_errors_suggest_print_config() {
+        let entry = McpEntry::new(EXE);
+        let jsonc = "{\n  // my servers\n  \"servers\": {},\n}\n";
+        for (layout, format) in [
+            (JsonLayout::Servers, "--format vscode"),
+            (JsonLayout::OpenCode, "--format opencode"),
+            (JsonLayout::McpServers, "print-config`"),
+        ] {
+            let err = json_upsert_with_layout(p(), Some(jsonc), &entry, layout)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("JSONC") && err.contains("left untouched"), "{err}");
+            assert!(err.contains(format), "{err}");
+        }
+        let err = toml_upsert(p(), Some("[x\n"), &entry).unwrap_err().to_string();
+        assert!(!err.contains("JSONC") && err.contains("left untouched"), "{err}");
     }
 }
