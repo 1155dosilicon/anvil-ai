@@ -2,12 +2,14 @@
 //!
 //! When crates.io cannot be reached, Cargo is run with `CARGO_NET_OFFLINE=true` so it
 //! resolves from the offline crates cache that `anvil install` merged into
-//! `CARGO_HOME` instead of failing on the index update. The probe (DNS + TCP connect
-//! to `index.crates.io:443`, at most ~2 s) is cached for a minute in
-//! `ANVIL_HOME\cache\net-status` so builds do not pay for it on every call.
+//! `CARGO_HOME` instead of failing on the index update. The probe (DNS, then a TCP
+//! connect to `index.crates.io:443`, each bounded by its own ~2 s timeout) is cached for
+//! a minute in `ANVIL_HOME\cache\net-status` so builds do not pay for it on every call.
 //!
 //! `ANVIL_OFFLINE=1` forces offline mode, `ANVIL_OFFLINE=0` disables the detection,
-//! and an explicit `CARGO_NET_OFFLINE` or `--offline` always wins.
+//! and an explicit `CARGO_NET_OFFLINE` or `--offline` always wins. With an HTTP proxy
+//! configured in the environment the direct probe says nothing about what Cargo can
+//! reach, so Cargo runs online.
 
 use std::ffi::OsString;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -19,8 +21,12 @@ use anvil_core::InstallLayout;
 
 pub const OFFLINE_OVERRIDE_ENV: &str = "ANVIL_OFFLINE";
 const PROBE_HOST: &str = "index.crates.io:443";
+const DNS_TIMEOUT: Duration = Duration::from_millis(2000);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
 const CACHE_TTL_SECS: u64 = 60;
+
+/// Proxy variables Cargo (libcurl) honours. Windows variable names are case-insensitive.
+const PROXY_VARS: &[&str] = &["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "CARGO_HTTP_PROXY"];
 
 fn status_file(layout: &InstallLayout) -> PathBuf {
     layout.root().join("cache").join("net-status")
@@ -48,24 +54,42 @@ fn read_cached(path: &Path, now: u64) -> Option<bool> {
     }
 }
 
-/// DNS + TCP connect to crates.io, bounded by `PROBE_TIMEOUT` even when DNS hangs.
+/// DNS, then a TCP connect to crates.io, each bounded by its own timeout (`DNS_TIMEOUT`,
+/// `PROBE_TIMEOUT`) even when DNS hangs, so a slow first lookup (VPN, captive DNS) does
+/// not eat the connect budget.
 ///
 /// Tries IPv4 addresses before IPv6 so IPv4-only networks with `AAAA` records do not
 /// waste the probe budget on an unreachable IPv6 route.
 pub fn probe_crates_io() -> bool {
-    let (tx, rx) = mpsc::channel();
+    let (resolved_tx, resolved_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
         let mut addrs: Vec<_> = PROBE_HOST.to_socket_addrs().map(Iterator::collect).unwrap_or_default();
+        if resolved_tx.send(()).is_err() {
+            return; // DNS timed out: the caller gave up.
+        }
         addrs.sort_by_key(|a| a.is_ipv6());
+        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
         let ok = addrs.into_iter().take(4).any(|addr| {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             !left.is_zero() && TcpStream::connect_timeout(&addr, left).is_ok()
         });
-        let _ = tx.send(ok);
+        let _ = done_tx.send(ok);
     });
-    rx.recv_timeout(PROBE_TIMEOUT + Duration::from_millis(200))
+    if resolved_rx.recv_timeout(DNS_TIMEOUT).is_err() {
+        return false;
+    }
+    done_rx
+        .recv_timeout(PROBE_TIMEOUT + Duration::from_millis(200))
         .unwrap_or(false)
+}
+
+/// Whether one of [`PROXY_VARS`] is set (non-empty) according to `get`.
+fn proxy_configured(get: impl Fn(&str) -> Option<OsString>) -> bool {
+    PROXY_VARS
+        .iter()
+        .flat_map(|v| [v.to_string(), v.to_ascii_lowercase()])
+        .any(|v| get(&v).is_some_and(|val| !val.is_empty()))
 }
 
 /// Whether crates.io is reachable (cached probe).
@@ -85,6 +109,7 @@ pub fn crates_io_reachable(layout: &InstallLayout) -> bool {
 
 /// `CARGO_NET_OFFLINE=true` when Cargo should run offline, honouring explicit choices:
 /// `--offline`/`--frozen` in `args`, a set `CARGO_NET_OFFLINE`, and [`OFFLINE_OVERRIDE_ENV`].
+/// No probe runs when an HTTP proxy is configured (Cargo may reach crates.io through it).
 pub fn cargo_offline_env(layout: &InstallLayout, args: &[OsString]) -> Option<(String, OsString)> {
     if args.iter().any(|a| a == "--offline" || a == "--frozen") || std::env::var_os("CARGO_NET_OFFLINE").is_some() {
         return None;
@@ -100,6 +125,7 @@ pub fn cargo_offline_env(layout: &InstallLayout, args: &[OsString]) -> Option<(S
     let offline = match std::env::var(OFFLINE_OVERRIDE_ENV).ok().as_deref().map(str::trim) {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
+        _ if proxy_configured(|v| std::env::var_os(v)) => false,
         _ => !crates_io_reachable(layout),
     };
     offline.then(|| ("CARGO_NET_OFFLINE".to_string(), OsString::from("true")))
@@ -161,7 +187,11 @@ mod tests {
         let f = status_file(&layout);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, format!("offline {}", now_secs())).unwrap();
-        if std::env::var_os("CARGO_NET_OFFLINE").is_none() && std::env::var_os(OFFLINE_OVERRIDE_ENV).is_none() {
+        let no_proxy = !proxy_configured(|v| std::env::var_os(v));
+        if no_proxy
+            && std::env::var_os("CARGO_NET_OFFLINE").is_none()
+            && std::env::var_os(OFFLINE_OVERRIDE_ENV).is_none()
+        {
             let env = cargo_offline_env(&layout, &[OsString::from("build")]);
             assert_eq!(env, Some(("CARGO_NET_OFFLINE".into(), OsString::from("true"))));
         }
@@ -169,6 +199,33 @@ mod tests {
         if std::env::var_os(OFFLINE_OVERRIDE_ENV).is_none() {
             assert_eq!(cargo_offline_env(&layout, &[OsString::from("build")]), None);
         }
+    }
+
+    #[test]
+    fn proxy_variables_are_detected_in_any_case() {
+        fn lookup(pairs: &[(&str, &str)], name: &str) -> Option<OsString> {
+            pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(*v))
+        }
+        assert!(!proxy_configured(|n| lookup(&[], n)));
+        assert!(
+            !proxy_configured(|n| lookup(&[("HTTPS_PROXY", "")], n)),
+            "empty means unset"
+        );
+        assert!(!proxy_configured(|n| lookup(&[("NO_PROXY", "*")], n)));
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            assert!(
+                proxy_configured(|n| lookup(&[(name, "http://proxy:8080")], n)),
+                "{name}"
+            );
+        }
+        assert!(proxy_configured(|n| lookup(&[("CARGO_HTTP_PROXY", "proxy:3128")], n)));
     }
 
     #[test]

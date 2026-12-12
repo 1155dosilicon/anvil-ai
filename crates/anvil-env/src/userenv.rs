@@ -93,8 +93,18 @@ pub fn register_uninstall_entry(mode: &EnvMode, layout: &InstallLayout, version:
             .map_err(|e| map_err("set DisplayIcon", e))?;
         key.set_value("InstallLocation", &root_str)
             .map_err(|e| map_err("set InstallLocation", e))?;
-        key.set_value("UninstallString", &format!("\"{exe_str}\" uninstall --yes"))
-            .map_err(|e| map_err("set UninstallString", e))?;
+        // `--dest`: with several installations, the entry must uninstall this one, not
+        // whatever `ANVIL_HOME` points at. A trailing `\` would escape the closing quote.
+        let dest = if root_str.ends_with('\\') {
+            format!("{root_str}.")
+        } else {
+            root_str.clone()
+        };
+        key.set_value(
+            "UninstallString",
+            &format!("\"{exe_str}\" uninstall --yes --dest \"{dest}\""),
+        )
+        .map_err(|e| map_err("set UninstallString", e))?;
         key.set_value("NoModify", &1u32)
             .map_err(|e| map_err("set NoModify", e))?;
         key.set_value("NoRepair", &1u32)

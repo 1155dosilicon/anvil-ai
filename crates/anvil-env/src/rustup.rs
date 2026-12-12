@@ -11,7 +11,10 @@ use std::process::Command;
 
 use anvil_core::InstallLayout;
 
-use crate::dispatch::{ToolEnv, TOOL_ENV_MARKER};
+use crate::dispatch::{
+    ToolEnv, CMAKE_POLICY_MIN, CMAKE_POLICY_MIN_VAR, GNULLVM_CXXSTDLIB, GNULLVM_CXXSTDLIB_VAR, GNULLVM_RUSTFLAGS,
+    GNULLVM_RUSTFLAGS_VAR, GNU_RUSTFLAGS, GNU_RUSTFLAGS_VAR, TOOL_ENV_MARKER,
+};
 
 /// Tools rustup has proxies for (and that `+toolchain` / toolchain files apply to).
 pub const RUSTUP_PROXIES: &[&str] = &[
@@ -221,10 +224,23 @@ fn strip_anvil_env(cmd: &mut Command, layout: &InstallLayout) {
             }
         }
     }
+    // `ToolEnv` leaves these out when they are already set, which they are inside an Anvil
+    // tool (set by the parent): compare with Anvil's own values instead.
+    for (key, anvil_value) in [
+        (CMAKE_POLICY_MIN_VAR, CMAKE_POLICY_MIN),
+        (GNULLVM_RUSTFLAGS_VAR, GNULLVM_RUSTFLAGS),
+        (GNULLVM_CXXSTDLIB_VAR, GNULLVM_CXXSTDLIB),
+        (GNU_RUSTFLAGS_VAR, GNU_RUSTFLAGS),
+    ] {
+        if std::env::var_os(key).is_some_and(|v| v == anvil_value) {
+            cmd.env_remove(key);
+        }
+    }
     for key in [
         "CC",
         "CXX",
         "RUSTC",
+        "RUSTDOC",
         "RUST_SRC_PATH",
         "CARGO_HOME",
         "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER",

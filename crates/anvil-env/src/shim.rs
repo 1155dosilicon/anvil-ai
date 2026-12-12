@@ -62,6 +62,7 @@ pub fn install_shims(layout: &InstallLayout, source_exe: &Path, tools: &[&str]) 
         anvil_exe: anvil.clone(),
         ..ShimReport::default()
     };
+    let mut relink_failed: Vec<&str> = Vec::new();
     for &name in tools {
         if report.created.iter().any(|c| c.tool == name) || report.skipped.iter().any(|s| s.tool == name) {
             continue;
@@ -84,12 +85,24 @@ pub fn install_shims(layout: &InstallLayout, source_exe: &Path, tools: &[&str]) 
             continue;
         }
         let path = layout.shim_path(tool.name);
-        let kind = link_shim(&anvil, &path)?;
-        report.created.push(CreatedShim {
-            tool: tool.name.to_string(),
-            path,
-            kind,
-        });
+        match link_shim(&anvil, &path) {
+            Ok(kind) => report.created.push(CreatedShim {
+                tool: tool.name.to_string(),
+                path,
+                kind,
+            }),
+            // One shim held open by another program must not leave the others behind.
+            Err(e) => {
+                relink_failed.push(tool.name);
+                report.skipped.push(SkippedShim {
+                    tool: name.to_string(),
+                    reason: format!(
+                        "could not relink the shim ({e}); close the program holding it open and re-run \
+                         `anvil install --refresh`"
+                    ),
+                });
+            }
+        }
     }
 
     for name in MANAGED_TOOLS
@@ -97,15 +110,32 @@ pub fn install_shims(layout: &InstallLayout, source_exe: &Path, tools: &[&str]) 
         .map(|t| t.name)
         .chain(RETIRED_TOOLS.iter().copied())
     {
-        if report.created.iter().any(|c| c.tool == name) {
+        if report.created.iter().any(|c| c.tool == name) || relink_failed.contains(&name) {
             continue;
         }
         let path = layout.shim_path(name);
         if fs::symlink_metadata(&path).is_ok() {
-            remove_or_set_aside(&path)?;
-            report.removed.push(name.to_string());
+            match remove_or_set_aside(&path) {
+                Ok(_) => report.removed.push(name.to_string()),
+                Err(e) => report.skipped.push(SkippedShim {
+                    tool: name.to_string(),
+                    reason: format!("could not remove the stale shim ({e})"),
+                }),
+            }
         }
     }
+
+    // Last, the previous binary's `anvil.exe.old` (kept by `install_binary` so the old shim
+    // links were never the last link of a running image, which cannot be deleted) and any
+    // other set-aside file that nothing runs any more.
+    for name in MANAGED_TOOLS
+        .iter()
+        .map(|t| t.name)
+        .chain(RETIRED_TOOLS.iter().copied())
+    {
+        cleanup_set_aside(&layout.shim_path(name));
+    }
+    cleanup_set_aside(&anvil);
     Ok(report)
 }
 
@@ -148,17 +178,19 @@ fn install_binary(source: &Path, dest: &Path) -> Result<()> {
             // A previous copy is still running: pick a unique name.
             old = aside_path(dest, true);
         }
-        if let Err(e) = fs::rename(dest, &old) {
+        if let Err(e) = retry_if_shared(|| fs::rename(dest, &old)) {
             let _ = fs::remove_file(&staging);
             return Err(e).at(dest).map_err(Into::into);
         }
-        if let Err(e) = fs::rename(&staging, dest) {
+        if let Err(e) = retry_if_shared(|| fs::rename(&staging, dest)) {
             let _ = fs::rename(&old, dest);
             let _ = fs::remove_file(&staging);
             return Err(e).at(dest).map_err(Into::into);
         }
-        let _ = fs::remove_file(&old);
-    } else if let Err(e) = fs::rename(&staging, dest) {
+        // `old` stays until every shim is relinked ([`install_shims`] removes it last): while
+        // it exists, no old shim link is the last link of the previous binary, so a running
+        // copy of it never blocks their deletion.
+    } else if let Err(e) = retry_if_shared(|| fs::rename(&staging, dest)) {
         let _ = fs::remove_file(&staging);
         return Err(e).at(dest).map_err(Into::into);
     }
@@ -176,22 +208,46 @@ fn aside_path(path: &Path, unique: bool) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`: another program (an antivirus
+/// scanner, the search indexer, a backup tool) holds the file open without delete sharing.
+fn is_sharing_violation(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// Run `op` again while it fails with a sharing violation (scanners hold a freshly written
+/// executable for a moment): up to `SHARING_RETRIES` more times, `SHARING_BACKOFF` apart.
+fn retry_if_shared<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const SHARING_RETRIES: u32 = 20;
+    const SHARING_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Err(e) if is_sharing_violation(&e) && attempt < SHARING_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(SHARING_BACKOFF);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Delete `path`; if Windows refuses because the executable is running
-/// (`PermissionDenied`), rename it to `<name>.old` / `<name>.old-<pid>` instead
-/// (a running image can be renamed, not deleted). Returns the set-aside path.
+/// (`PermissionDenied`) or another program keeps it open (a persistent sharing violation),
+/// rename it to `<name>.old` / `<name>.old-<pid>` instead (a running image can be renamed,
+/// not deleted). Returns the set-aside path.
 fn remove_or_set_aside(path: &Path) -> Result<Option<PathBuf>> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(None);
     }
-    match fs::remove_file(path) {
+    match retry_if_shared(|| fs::remove_file(path)) {
         Ok(()) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || is_sharing_violation(&e) => {
             let mut aside = aside_path(path, false);
             if fs::symlink_metadata(&aside).is_ok() && fs::remove_file(&aside).is_err() {
                 // An older set-aside copy is itself still running.
                 aside = aside_path(path, true);
             }
-            fs::rename(path, &aside).at(path)?;
+            retry_if_shared(|| fs::rename(path, &aside)).at(path)?;
             Ok(Some(aside))
         }
         Err(e) => Err(e).at(path).map_err(Into::into),

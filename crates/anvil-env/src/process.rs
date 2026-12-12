@@ -207,16 +207,21 @@ impl Capture {
     }
 
     fn text(&self) -> String {
-        let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len() + 64);
-        bytes.extend_from_slice(&self.head);
         let mut tail = self.tail.as_slice();
         let omitted = self.omitted + tail.len().saturating_sub(self.tail_limit) as u64;
-        if omitted > 0 {
-            tail = &tail[tail.len().saturating_sub(self.tail_limit)..];
-            bytes.extend_from_slice(format!("\n...[anvil: {omitted} bytes of output omitted]...\n").as_bytes());
+        if omitted == 0 {
+            let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len());
+            bytes.extend_from_slice(&self.head);
+            bytes.extend_from_slice(tail);
+            return decode_output(&bytes);
         }
-        bytes.extend_from_slice(tail);
-        String::from_utf8_lossy(&bytes).into_owned()
+        tail = &tail[tail.len().saturating_sub(self.tail_limit)..];
+        // The cut may split a UTF-8 sequence: drop its continuation bytes.
+        let skip = tail.iter().take(3).take_while(|b| (0x80..0xC0).contains(*b)).count();
+        let mut text = decode_output(&self.head);
+        text.push_str(&format!("\n...[anvil: {omitted} bytes of output omitted]...\n"));
+        text.push_str(&decode_output(&tail[skip..]));
+        text
     }
 
     /// The last `max` bytes (for progress ticks, without copying everything).
@@ -227,6 +232,57 @@ impl Capture {
 }
 
 type SharedBuf = Arc<Mutex<Capture>>;
+
+/// Program output as text: UTF-8 when it is valid UTF-8 (a sequence cut at the end is
+/// tolerated), otherwise the system ANSI code page that programs without a UTF-8
+/// manifest print in (narrow `argv`, localized CRT and OS messages).
+fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(bytes).into_owned(),
+        Err(_) => system_ansi_code_page()
+            .and_then(|cp| decode_code_page(bytes, cp))
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+/// ANSI code page of the system locale. `GetACP()` is not used: `anvil.exe` has a UTF-8
+/// `activeCodePage` manifest, so its own ANSI code page is 65001 whatever the system's.
+/// `None` for UTF-8 and Unicode-only locales.
+fn system_ansi_code_page() -> Option<u32> {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoEx, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER,
+    };
+    let mut cp: u32 = 0;
+    // SAFETY: with LOCALE_RETURN_NUMBER the buffer receives one u32, i.e. two UTF-16 units.
+    let n = unsafe {
+        GetLocaleInfoEx(
+            LOCALE_NAME_SYSTEM_DEFAULT,
+            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+            std::ptr::from_mut(&mut cp).cast(),
+            2,
+        )
+    };
+    (n > 0 && cp != 0 && cp != 65001).then_some(cp)
+}
+
+/// `bytes` decoded with Windows code page `cp` (`MultiByteToWideChar`).
+fn decode_code_page(bytes: &[u8], cp: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes` is valid for `len` bytes; a null output buffer queries the length.
+    let units = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if units <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; units as usize];
+    // SAFETY: `wide` holds exactly `units` UTF-16 units.
+    let written = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), units) };
+    (written > 0).then(|| String::from_utf16_lossy(&wide[..written as usize]))
+}
 
 /// Drain `pipe` on a background thread into a shared buffer; `done` fires at EOF.
 fn pump(pipe: Option<Box<dyn Read + Send>>, done: mpsc::Sender<()>) -> SharedBuf {
@@ -413,6 +469,34 @@ mod tests {
     fn tail_keeps_last_lines() {
         assert_eq!(tail_lines("a\n\nb\nc\n", 2), "b | c");
         assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn non_utf8_output_is_decoded_with_the_ansi_code_page() {
+        // "ação" in Windows-1252, as a program without a UTF-8 manifest prints its argv.
+        let cp1252 = b"<a\xe7\xe3o>";
+        assert_eq!(decode_code_page(cp1252, 1252).as_deref(), Some("<a\u{e7}\u{e3}o>"));
+        assert_eq!(decode_code_page(b"", 1252).as_deref(), Some(""));
+        if system_ansi_code_page() == Some(1252) {
+            assert_eq!(decode_output(cp1252), "<a\u{e7}\u{e3}o>");
+        }
+        assert!(!decode_output(cp1252).contains('\u{fffd}') || system_ansi_code_page().is_none());
+
+        // Valid UTF-8 is kept, and so is a UTF-8 sequence cut at the end.
+        assert_eq!(decode_output("a\u{e7}\u{e3}o".as_bytes()), "a\u{e7}\u{e3}o");
+        assert_eq!(decode_output(b"ok \xc3"), "ok \u{fffd}");
+
+        // Head/tail cuts in the middle of a UTF-8 sequence do not switch to the code page.
+        let mut c = Capture::new(3, 5);
+        c.push("\u{e3}\u{e3}".as_bytes()); // 4 bytes: head keeps 3, cutting the second char
+        for _ in 0..10 {
+            c.push("\u{e7}\u{e7}\u{e7}".as_bytes());
+        }
+        // The tail keeps the last 5 bytes, starting with a continuation byte.
+        let text = c.text();
+        assert!(text.starts_with('\u{e3}'), "{text}");
+        assert!(text.ends_with("\u{e7}\u{e7}"), "{text}");
+        assert!(!text.contains('\u{c3}'), "decoded as a code page: {text}");
     }
 
     #[test]

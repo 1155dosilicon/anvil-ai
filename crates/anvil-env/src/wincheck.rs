@@ -146,6 +146,40 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     (ok != 0).then_some(free_to_caller)
 }
 
+/// Executable extensions in `PATHEXT` order (`.COM;.EXE;.BAT;.CMD` when unset), lower-cased.
+fn path_extensions() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").unwrap_or_default();
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| e.starts_with('.') && e.len() > 1)
+        .collect();
+    if exts.is_empty() {
+        exts = [".com", ".exe", ".bat", ".cmd"].map(String::from).to_vec();
+    }
+    exts
+}
+
+/// Whether rustup's `.cargo\bin` comes before `ANVIL_HOME\bin` in `path_var`, so plain
+/// `cargo`/`rustc` run rustup's proxies instead of Anvil's shims.
+pub fn rustup_shadows_anvil(layout: &InstallLayout, rustup_bin: &Path, path_var: Option<&OsStr>) -> bool {
+    let Some(raw) = path_var else {
+        return false;
+    };
+    let bin = layout.bin_dir().to_string_lossy().into_owned();
+    let rustup = rustup_bin.to_string_lossy().into_owned();
+    for entry in std::env::split_paths(raw) {
+        let entry = entry.to_string_lossy();
+        if winpath::entries_equal(&entry, &bin) {
+            return false;
+        }
+        if winpath::entries_equal(&entry, &rustup) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Inspect `path_var` for tools that shadow `ANVIL_HOME\bin`, GNU coreutils `link.exe`,
 /// or competing MinGW/MSYS2/Cygwin/Strawberry Perl `gcc.exe` installations.
 pub fn detect_path_conflicts(layout: &InstallLayout, path_var: Option<&OsStr>) -> Vec<PathConflict> {
@@ -176,9 +210,13 @@ pub fn detect_path_conflicts(layout: &InstallLayout, path_var: Option<&OsStr>) -
         if is_under(&key, &anvil_root_key) {
             continue;
         }
-        if rustup_bin
-            .as_ref()
-            .is_some_and(|r| winpath::entries_equal(&dir.to_string_lossy(), &r.to_string_lossy()))
+        let before_anvil = anvil_index.is_some_and(|anvil_pos| idx < anvil_pos);
+        // rustup's `.cargo\bin` after Anvil is expected (`cargo +toolchain` is routed to it);
+        // before Anvil its proxies replace Anvil's cargo/rustc and it is checked like any other dir.
+        if !before_anvil
+            && rustup_bin
+                .as_ref()
+                .is_some_and(|r| winpath::entries_equal(&dir.to_string_lossy(), &r.to_string_lossy()))
         {
             continue;
         }
@@ -186,12 +224,16 @@ pub fn detect_path_conflicts(layout: &InstallLayout, path_var: Option<&OsStr>) -
             continue;
         }
 
-        // 1. Tools on PATH *before* ANVIL_HOME\bin shadow Anvil's shims.
+        // 1. Tools on PATH *before* ANVIL_HOME\bin shadow Anvil's shims (`.cmd`/`.bat`
+        //    wrappers too: PATHEXT resolves them the same way).
         let mut shadowed_here = false;
-        if anvil_index.is_some_and(|anvil_pos| idx < anvil_pos) {
+        if before_anvil {
             for &tool in SHADOW_CHECK_TOOLS {
-                let candidate = dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
-                if candidate.is_file() {
+                let candidate = path_extensions()
+                    .iter()
+                    .map(|ext| dir.join(format!("{tool}{ext}")))
+                    .find(|c| c.is_file());
+                if let Some(candidate) = candidate {
                     shadowed_here = true;
                     conflicts.push(PathConflict {
                         tool: tool.to_string(),

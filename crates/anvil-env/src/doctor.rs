@@ -151,12 +151,22 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let windows = check_windows_env(layout, &opts.env_mode, &mut warnings);
     warnings.extend(crate::toolchain_config::check(layout));
     if let Some(dir) = crate::rustup::find_rustup_bin(layout) {
-        warnings.push(format!(
-            "rustup found in {}: Anvil's cargo/rustc come first on PATH; `cargo +<toolchain>` and \
-             projects with a rust-toolchain file are routed to rustup (set {}=1 to keep Anvil's)",
-            dir.display(),
-            crate::rustup::IGNORE_TOOLCHAIN_FILE_VAR
-        ));
+        if crate::wincheck::rustup_shadows_anvil(layout, &dir, std::env::var_os("PATH").as_deref()) {
+            warnings.push(format!(
+                "rustup's {} comes before {} on PATH: `cargo`/`rustc` run rustup's toolchain, not Anvil's \
+                 (move {} to the front of the user Path, or run `anvil env | Invoke-Expression` in this session)",
+                dir.display(),
+                layout.bin_dir().display(),
+                layout.bin_dir().display()
+            ));
+        } else {
+            warnings.push(format!(
+                "rustup found in {}: Anvil's cargo/rustc come first on PATH; `cargo +<toolchain>` and \
+                 projects with a rust-toolchain file are routed to rustup (set {}=1 to keep Anvil's)",
+                dir.display(),
+                crate::rustup::IGNORE_TOOLCHAIN_FILE_VAR
+            ));
+        }
     }
 
     let tools: Vec<ToolCheck> = loaded
@@ -440,7 +450,11 @@ extern "C" {
     fn anvil_crt_probe(path: *const c_char, out: *mut c_char, len: c_int) -> c_int;
 }
 fn main() {
-    let me = CString::new(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    // The ASCII file name, relative to the working directory (the smoke directory): narrow
+    // `stat` decodes its argument with the ANSI code page, so a full path under a non-ASCII
+    // %TEMP% would not be found.
+    let exe = std::env::current_exe().unwrap();
+    let me = CString::new(exe.file_name().unwrap().to_str().unwrap()).unwrap();
     let mut buf = vec![0u8; 128];
     let n = unsafe { anvil_crt_probe(me.as_ptr(), buf.as_mut_ptr().cast(), buf.len() as c_int) };
     let text = String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned();

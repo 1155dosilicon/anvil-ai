@@ -38,11 +38,16 @@ fn invoked_tool(argv0: &OsStr) -> Option<&'static ManagedTool> {
     tool_from_argv0(argv0)
 }
 
-/// `ANVIL_HOME` for a running shim: the `ANVIL_HOME` variable if set,
-/// otherwise `current_exe()/../..` (`ANVIL_HOME/bin/<tool>` → `ANVIL_HOME`).
+/// `ANVIL_HOME` for a running shim: the `ANVIL_HOME` variable if set (made absolute, since
+/// it is passed on to tools that change directory), otherwise `current_exe()/../..`
+/// (`ANVIL_HOME/bin/<tool>` → `ANVIL_HOME`).
 pub fn resolve_home_from_exe(env_home: Option<OsString>, current_exe: &Path) -> Result<PathBuf> {
     if let Some(home) = env_home.filter(|h| !h.is_empty()) {
-        return Ok(PathBuf::from(home));
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            return Ok(home);
+        }
+        return Ok(std::path::absolute(&home).unwrap_or(home));
     }
     current_exe
         .parent()
@@ -103,6 +108,13 @@ pub fn prepare_command(
         cmd.args(rustc_crt_static_args(layout, args));
         cmd.args(rustc_gnu_self_contained_args(layout, args));
     }
+    // Doctests are linked by rustdoc, which needs the same `windows-gnu` handling as rustc:
+    // `CARGO_TARGET_*_RUSTFLAGS` do not reach them (rustdoc accepts `-C` and forwards it).
+    let gnu_linker_tool = matches!(tool.name, "rustc" | "rustdoc");
+    if tool.name == "rustdoc" {
+        cmd.args(rustc_dlltool_args(layout, args));
+        cmd.args(rustc_gnu_self_contained_args(layout, args));
+    }
     if tool.name == "cargo" {
         if let Some((k, v)) = crate::net::cargo_offline_env(layout, args) {
             eprintln!("anvil: crates.io is unreachable, running cargo offline (Anvil offline crates cache)");
@@ -116,7 +128,7 @@ pub fn prepare_command(
     // fails looking for `-lgcc_eh`. Removing `llvm/bin` from `rustc`'s PATH for that
     // target only lets `rustc` use its bundled self-contained linker; `gnullvm` (the
     // default target since 0.4) links with llvm-mingw's `clang` and keeps it.
-    if tool.name == "rustc" && has_windows_gnu_self_contained(layout) && compiles_for_gnu(layout, args) {
+    if gnu_linker_tool && has_windows_gnu_self_contained(layout) && compiles_for_gnu(layout, args) {
         env.strip_dir_from_path(&layout.toolchain_dir("llvm").join("bin"));
         // rustc only puts its *host*'s self-contained tools on the linker's PATH: with a
         // gnullvm host, `x86_64-w64-mingw32-gcc` (and the `ld` it runs) must be found here.
@@ -141,9 +153,87 @@ fn exec(mut cmd: Command) -> Result<i32> {
         SetConsoleCtrlHandler(Some(ignore_ctrl), 1);
     }
 
+    // Joined before the spawn, so the child inherits the job (no window in which it runs
+    // outside it).
+    let job = ShimJob::enter();
     let program = PathBuf::from(cmd.get_program());
-    let status = cmd.status().map_err(|source| EnvError::Spawn { program, source })?;
-    Ok(status.code().unwrap_or(1))
+    let status = cmd.status().map_err(|source| EnvError::Spawn { program, source });
+    if let Some(job) = job {
+        job.release();
+    }
+    Ok(status?.code().unwrap_or(1))
+}
+
+/// A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holding the shim itself, and so
+/// the real tool and everything it starts.
+///
+/// Callers often stop a build or a language server by terminating only their direct child
+/// (`Child::kill`, Node's `child.kill()`, an IDE's stop button), which is the shim. The
+/// kernel then closes the shim's job handle and kills the real tool with it, instead of
+/// leaving an orphaned `cargo` holding the `target` lock. After a normal exit the limit is
+/// lifted ([`ShimJob::release`]) so servers a tool starts on purpose (an `sccache` server,
+/// for example) keep running.
+///
+/// The job allows breakaway, so `CREATE_BREAKAWAY_FROM_JOB` keeps working as it did
+/// without it. Nested jobs need Windows 8; when the shim cannot join (a parent job that
+/// forbids it), the tool runs without one.
+struct ShimJob(windows_sys::Win32::Foundation::HANDLE);
+
+impl ShimJob {
+    fn set_limits(job: windows_sys::Win32::Foundation::HANDLE, flags: u32) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid (plain integers);
+        // the pointer and size describe that local for the duration of the call.
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = flags;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        }
+    }
+
+    fn enter() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: plain Win32 calls with valid arguments. The handle is owned by `ShimJob`;
+        // on failure it is closed while no process is in the job yet.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            if !Self::set_limits(job, flags) || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    /// Lift the kill-on-close limit and close the job: whatever the tool left running
+    /// survives the shim's exit.
+    fn release(self) {
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        if Self::set_limits(self.0, JOB_OBJECT_LIMIT_BREAKAWAY_OK) {
+            // SAFETY: `self.0` is a job handle owned by `self`, closed exactly once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+        // Otherwise the handle stays open until exit: closing it now would kill the shim
+        // before it forwards the exit code.
+    }
 }
 
 /// Environment injected into every tool launched through a shim.
@@ -160,6 +250,8 @@ impl ToolEnv {
     /// * `RUSTC` = `bin\rustc.exe` shim when installed alongside self-contained MinGW
     ///   (so host `build.rs` / proc-macro builds under `--target x86_64-pc-windows-gnullvm`
     ///   strip `llvm\bin` automatically), falling back to `toolchains\rust\bin\rustc.exe`;
+    /// * `RUSTDOC` = `bin\rustdoc.exe` shim under the same condition (doctests for
+    ///   `--target x86_64-pc-windows-gnu` get the same linker handling as `rustc`);
     /// * `RUST_SRC_PATH` = `toolchains\rust\lib\rustlib\src\rust\library` (lets
     ///   `rust-analyzer` resolve `std`/`core` offline without `rustup`);
     /// * `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-self-contained=yes`
@@ -201,6 +293,11 @@ impl ToolEnv {
                 rustc
             };
             vars.push(("RUSTC".to_string(), selected.into_os_string()));
+        }
+        // Same for rustdoc, which links doctests (see `prepare_command`).
+        let rustdoc_shim = layout.shim_path("rustdoc");
+        if self_contained_gnu && rust.join("bin").join(exe_name("rustdoc")).is_file() && rustdoc_shim.is_file() {
+            vars.push(("RUSTDOC".to_string(), rustdoc_shim.into_os_string()));
         }
         let rust_src = rust
             .join("lib")
@@ -581,9 +678,13 @@ mod tests {
             PathBuf::from("/opt/anvil")
         );
         assert_eq!(
-            resolve_home_from_exe(Some("/custom".into()), exe).unwrap(),
-            PathBuf::from("/custom")
+            resolve_home_from_exe(Some(r"D:\custom".into()), exe).unwrap(),
+            PathBuf::from(r"D:\custom")
         );
+        // A relative ANVIL_HOME is resolved once, against the shim's working directory.
+        let relative = resolve_home_from_exe(Some("home".into()), exe).unwrap();
+        assert!(relative.is_absolute(), "{}", relative.display());
+        assert_eq!(relative, std::env::current_dir().unwrap().join("home"));
     }
 
     #[test]
@@ -643,6 +744,58 @@ mod tests {
         std::fs::write(&shim, b"shim").unwrap();
         let env = ToolEnv::with_base_path(&layout, None);
         assert_eq!(env.get("RUSTC"), Some(shim.as_os_str()));
+        assert_eq!(env.get("RUSTDOC"), None, "no rustdoc installed");
+
+        // rustdoc (doctests) is routed through its shim the same way.
+        std::fs::write(rust.join("bin").join(exe_name("rustdoc")), b"x").unwrap();
+        assert_eq!(
+            ToolEnv::with_base_path(&layout, None).get("RUSTDOC"),
+            None,
+            "no shim yet"
+        );
+        let rustdoc_shim = layout.shim_path("rustdoc");
+        std::fs::write(&rustdoc_shim, b"shim").unwrap();
+        let env = ToolEnv::with_base_path(&layout, None);
+        assert_eq!(env.get("RUSTDOC"), Some(rustdoc_shim.as_os_str()));
+    }
+
+    #[test]
+    fn rustdoc_gets_the_gnu_linker_handling_for_doctests() {
+        let (_d, layout) = rust_layout(GNULLVM_TRIPLE);
+        let llvm_bin = layout.toolchain_dir("llvm").join("bin");
+        std::fs::create_dir_all(&llvm_bin).unwrap();
+        let rustdoc = layout.toolchain_dir("rust").join("bin").join(exe_name("rustdoc"));
+        std::fs::create_dir_all(rustdoc.parent().unwrap()).unwrap();
+        std::fs::write(&rustdoc, b"x").unwrap();
+        let tool = managed_tool("rustdoc").unwrap();
+        let run = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let cmd = prepare_command(&layout, tool, &args, None).unwrap();
+            let path = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "PATH")
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+                .unwrap_or_default();
+            let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            (dirs, args)
+        };
+        let (dirs, args) = run(&["--test", "src/lib.rs", "--target", GNU_TRIPLE]);
+        assert!(!dirs.contains(&llvm_bin), "{dirs:?}");
+        assert_eq!(dirs.first(), Some(&gnu_self_contained_bin(&layout)));
+        assert!(
+            args.windows(2).any(|w| w == ["-C", "link-self-contained=yes"]),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("crt-static")),
+            "crt-static is rustc-only: {args:?}"
+        );
+
+        let (dirs, args) = run(&["--test", "src/lib.rs"]);
+        assert!(dirs.contains(&llvm_bin), "gnullvm doctests keep clang: {dirs:?}");
+        assert_eq!(args, ["--test", "src/lib.rs"]);
+        assert_eq!(run(&["-vV"]).1, ["-vV"], "version probes stay untouched");
     }
 
     #[test]
