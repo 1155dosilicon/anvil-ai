@@ -123,11 +123,26 @@ pub struct ToolRegistry {
     params: OnceLock<BTreeMap<String, ToolParams>>,
 }
 
-/// Parameter names declared in a tool's `inputSchema`, in schema order.
+/// Parameters declared in a tool's `inputSchema`, in schema order.
 struct ToolParams {
     names: Vec<String>,
     required: Vec<String>,
+    /// Each declared property's schema (`type`, `enum`, `minimum`, `items`, ...).
+    properties: serde_json::Map<String, Value>,
 }
+
+/// Array parameters whose items are whole values: a single string is accepted as a one-item
+/// list (README documents it). `args` and `extra_args` stay strict because a string such as
+/// `"--release -p app"` cannot be split safely.
+const SINGLE_STRING_LISTS: &[&str] = &["files", "breakpoints", "commands", "sanitizers"];
+
+/// Enum parameters whose handlers also accept aliases (`callers`, `c++`, `Rust`) and reject
+/// unknown values themselves, so `check_params` does not enforce their `enum`.
+const ENUM_WITH_ALIASES: &[&str] = &["direction", "language"];
+
+/// Integer parameters the tools clamp, with the accepted range. A clamped value is reported
+/// in the payload `warnings`.
+const CLAMPED_INTEGERS: &[(&str, i64, i64)] = &[("timeout_secs", 1, 1800), ("wait_ms", 50, 120_000)];
 
 /// MCP tool annotations (spec 2025-03-26+): hints for clients deciding what needs confirmation.
 fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool) -> Value {
@@ -214,8 +229,9 @@ impl ToolRegistry {
     /// with other read-only calls on the MCP transport.
     pub fn is_concurrent_read_only(&self, name: &str, args: &Value) -> bool {
         match name {
-            "anvil_doctor"
-            | "lsp_diagnostics"
+            // Smoke tests compile and run programs: a FIFO barrier like the build tools.
+            "anvil_doctor" => bool_arg(args, "smoke_test") != Some(true),
+            "lsp_diagnostics"
             | "lsp_hover"
             | "lsp_definition"
             | "lsp_implementation"
@@ -251,7 +267,7 @@ impl ToolRegistry {
             json!({
                 "name": "rust_cargo",
                 "description": "Run Cargo (offline gnullvm/UCRT). Returns summary, diagnostics (errors first, notes/fixes), tests, output/executables, CRT-mix/lock/linker hints.",
-                "annotations": annotations("Cargo", false, false, false),
+                "annotations": annotations("Cargo", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -287,7 +303,7 @@ impl ToolRegistry {
                         "build_dir": { "type": "string", "description": "CMake build dir ('build', or 'build-san' with sanitizers)." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
                         "target": { "type": "string", "description": "CMake/Make target." },
-                        "static_link": { "type": "boolean", "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = dynamic libc++)." },
+                        "static_link": { "type": "boolean", "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = no -static, dynamic libc++ for files builds)." },
                         "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
                         "env": env_prop(),
@@ -320,8 +336,8 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_lint",
-                "description": "Find likely bugs, bad practices and modernization issues in C/C++ with clang-tidy (mode=fix applies fixes). Default checks without .clang-tidy; auto-finds compile_commands.json.",
-                "annotations": annotations("Lint C/C++ (clang-tidy)", false, false, true),
+                "description": "Find likely bugs and bad practices in C/C++ with clang-tidy (mode=fix applies fixes). Default checks (analyzer, bugprone, performance, portability) without .clang-tidy; auto-finds compile_commands.json.",
+                "annotations": annotations("Lint C/C++ (clang-tidy)", false, true, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -339,7 +355,7 @@ impl ToolRegistry {
             json!({
                 "name": "cc_format",
                 "description": "Check or fix C/C++ formatting (indentation, spacing, line breaks) with clang-format; mode=fix reformats.",
-                "annotations": annotations("Format C/C++ (clang-format)", false, false, true),
+                "annotations": annotations("Format C/C++ (clang-format)", false, true, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -479,7 +495,7 @@ impl ToolRegistry {
             json!({
                 "name": "lsp_rename",
                 "description": "Semantic rename at 1-based (line, col or symbol) across project (apply=false previews). Refuses edits outside project or while indexing.",
-                "annotations": annotations("LSP rename", false, false, false),
+                "annotations": annotations("LSP rename", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
@@ -493,7 +509,7 @@ impl ToolRegistry {
             json!({
                 "name": "lsp_code_actions",
                 "description": "Automatic quick fixes/refactorings for an error, warning or code at 1-based (line, col or symbol) / range; apply one with `apply` (index) or `title`.",
-                "annotations": annotations("LSP code actions", false, false, false),
+                "annotations": annotations("LSP code actions", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
@@ -541,7 +557,20 @@ impl ToolRegistry {
         }
         let mut ctx = ctx.clone();
         ctx.verbose = bool_arg(args, "verbose").unwrap_or(false);
-        let ctx = &ctx;
+        let mut outcome = self.dispatch_tool(name, args, &ctx);
+        let clamped = clamp_warnings(args);
+        if let (false, Some(payload)) = (clamped.is_empty(), outcome.payload.as_object_mut()) {
+            match payload.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(list) => list.extend(clamped.into_iter().map(Value::String)),
+                None => {
+                    payload.insert("warnings".into(), json!(clamped));
+                }
+            }
+        }
+        outcome
+    }
+
+    fn dispatch_tool(&self, name: &str, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         match name {
             "anvil_doctor" => self.call_doctor(args, ctx),
             "rust_cargo" => self.call_rust_cargo(args, ctx),
@@ -573,24 +602,65 @@ impl ToolRegistry {
                 .iter()
                 .filter_map(|tool| {
                     let schema = &tool["inputSchema"];
-                    let names = schema["properties"].as_object()?.keys().cloned().collect();
+                    let properties = schema["properties"].as_object()?.clone();
+                    let names = properties.keys().cloned().collect();
                     let required = schema["required"]
                         .as_array()
                         .map(|r| r.iter().filter_map(Value::as_str).map(str::to_string).collect())
                         .unwrap_or_default();
-                    Some((tool["name"].as_str()?.to_string(), ToolParams { names, required }))
+                    let params = ToolParams {
+                        names,
+                        required,
+                        properties,
+                    };
+                    Some((tool["name"].as_str()?.to_string(), params))
                 })
                 .collect()
         })
     }
 
-    /// Reject argument names the tool's `inputSchema` does not declare. Without this, a guessed
-    /// name (`path` instead of `workspace`) was silently ignored and the tool ran on the default
-    /// workspace. `null` values count as absent; unknown tools are reported by the dispatcher.
+    /// True when `name` is one of the tools in `tools/list`.
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tool_params().contains_key(name)
+    }
+
+    /// Reject argument names the tool's `inputSchema` does not declare, then values whose JSON
+    /// type, `enum` or `minimum` does not match the schema. Without this, a guessed name (`path`
+    /// instead of `workspace`) or a stringified value (`"apply": "false"`) was silently replaced
+    /// by the default. `null` values count as absent; unknown tools are reported by the dispatcher.
     fn check_params(&self, tool: &str, args: &Value) -> Result<(), String> {
-        let (Some(params), Some(obj)) = (self.tool_params().get(tool), args.as_object()) else {
+        let Some(params) = self.tool_params().get(tool) else {
             return Ok(());
         };
+        let obj = match args {
+            Value::Object(obj) => obj,
+            Value::Null => return Ok(()),
+            other => {
+                return Err(format!(
+                    "invalid arguments for tool `{tool}`: expected an object, got {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        self.check_param_names(tool, params, obj)?;
+        let errors: Vec<String> = obj
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .filter_map(|(k, v)| check_param_value(k, &params.properties[k], v).err())
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("invalid parameters for tool `{tool}`: {}", errors.join("; ")))
+        }
+    }
+
+    fn check_param_names(
+        &self,
+        tool: &str,
+        params: &ToolParams,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Result<(), String> {
         let unknown: Vec<String> = obj
             .iter()
             .filter(|(k, v)| !v.is_null() && !params.names.contains(k))
@@ -734,7 +804,8 @@ impl ToolRegistry {
         Ok(CcBuildRequest {
             workspace: self.workspace_near(args, files.first().map(PathBuf::as_path)),
             files,
-            output: str_arg(args, "output").map(PathBuf::from),
+            // Like `files`: relative to `workspace` when given, else to the MCP roots.
+            output: str_arg(args, "output").map(|o| self.absolute_if(o, args)),
             build_dir: explicit_dir.unwrap_or("build").to_string(),
             build_dir_explicit: explicit_dir.is_some(),
             build_type: str_arg(args, "build_type").unwrap_or("Debug").to_string(),
@@ -984,10 +1055,7 @@ impl ToolRegistry {
     }
 
     fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
-        let wait = args
-            .get("wait_ms")
-            .and_then(Value::as_u64)
-            .map(|ms| Duration::from_millis(ms.clamp(50, 120_000)));
+        let wait = clamped_arg(args, "wait_ms").map(Duration::from_millis);
         let raw_files = match string_list_lenient(args, "files") {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
@@ -1389,8 +1457,8 @@ impl ToolRegistry {
         };
         let index = match args.get("apply") {
             None | Some(Value::Null) => None,
-            Some(v) => match v.as_u64() {
-                Some(i) => Some(i as usize),
+            Some(v) => match int_value(v).and_then(|i| usize::try_from(i).ok()) {
+                Some(i) => Some(i),
                 None => {
                     return ToolCallOutcome::err(
                         "invalid parameter `apply`: expected a 0-based action index integer (omit `apply` to list actions)",
@@ -1482,9 +1550,11 @@ impl ToolRegistry {
                 skill.body.to_string(),
             ));
         }
-        if agent_skills::is_valid_skill_name(name) {
+        if agent_skills::is_valid_skill_name(name) && !is_reserved_device_name(name) {
             let local = self.layout.skills_dir().join(format!("{name}.md"));
-            if let Ok(text) = std::fs::read_to_string(&local) {
+            // Only a regular file: opening a device or a FIFO can block the server forever.
+            let regular = std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_file());
+            if let Some(text) = regular.then(|| std::fs::read_to_string(&local).ok()).flatten() {
                 return Some((name.to_string(), String::new(), text));
             }
         }
@@ -1537,6 +1607,17 @@ fn compact_doctor(r: &Value) -> Value {
     out
 }
 
+/// Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`), in
+/// any case and with or without an extension: `con.md` opens the console, and reading it blocks.
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    match stem.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => d.is_ascii_digit(),
+        _ => false,
+    }
+}
+
 /// Lexically normalize `.` and `..` segments without touching the filesystem.
 fn clean_path(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -1565,24 +1646,136 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
 }
 
+/// The arg helpers below read values `check_params` already validated against the schema.
 fn bool_arg(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
 }
 
+/// JSON Schema `integer`: a JSON integer, or a number with a zero fraction such as `1.0`.
+fn int_value(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.fract() == 0.0 && (i64::MIN as f64..=i64::MAX as f64).contains(f))
+            .map(|f| f as i64)
+    })
+}
+
+fn int_arg(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(int_value)
+}
+
 fn u32_arg(args: &Value, key: &str) -> Option<u32> {
-    args.get(key)
-        .and_then(Value::as_u64)
+    int_arg(args, key)
         .filter(|&n| n >= 1)
         .and_then(|n| u32::try_from(n).ok())
 }
 
+/// An integer clamped to the range in [`CLAMPED_INTEGERS`] (the clamp is reported by
+/// [`clamp_warnings`]).
+fn clamped_arg(args: &Value, key: &str) -> Option<u64> {
+    let (_, lo, hi) = CLAMPED_INTEGERS.iter().find(|(k, ..)| *k == key)?;
+    int_arg(args, key).map(|n| n.clamp(*lo, *hi).unsigned_abs())
+}
+
 fn timeout_arg(args: &Value, default_secs: u64) -> Duration {
-    Duration::from_secs(
-        args.get("timeout_secs")
-            .and_then(Value::as_u64)
-            .unwrap_or(default_secs)
-            .clamp(1, 1800),
-    )
+    Duration::from_secs(clamped_arg(args, "timeout_secs").unwrap_or(default_secs))
+}
+
+/// One warning per integer argument outside its [`CLAMPED_INTEGERS`] range.
+fn clamp_warnings(args: &Value) -> Vec<String> {
+    CLAMPED_INTEGERS
+        .iter()
+        .filter_map(|&(key, lo, hi)| {
+            let n = int_arg(args, key)?;
+            let used = n.clamp(lo, hi);
+            (used != n).then(|| format!("`{key}` {n} is outside {lo}..={hi}; used {used}"))
+        })
+        .collect()
+}
+
+/// A value's JSON type for error messages, with a short excerpt of scalars.
+fn describe_value(v: &Value) -> String {
+    let excerpt = |s: String| {
+        if s.chars().count() > 40 {
+            format!("{}...", s.chars().take(40).collect::<String>())
+        } else {
+            s
+        }
+    };
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("boolean {b}"),
+        Value::Number(n) if n.is_i64() || n.is_u64() => format!("integer {n}"),
+        Value::Number(n) => format!("number {n}"),
+        Value::String(s) => format!("string {}", excerpt(Value::String(s.clone()).to_string())),
+        Value::Array(_) => "an array".to_string(),
+        Value::Object(_) => "an object".to_string(),
+    }
+}
+
+/// Check one non-null argument against its property schema (`type`, `enum`, `minimum`,
+/// array `items`, object `additionalProperties`).
+fn check_param_value(key: &str, schema: &Value, v: &Value) -> Result<(), String> {
+    let mismatch = |expected: &str| Err(format!("`{key}` must be {expected}, got {}", describe_value(v)));
+    match schema["type"].as_str() {
+        Some("string") => {
+            let Some(s) = v.as_str() else {
+                return mismatch("a string");
+            };
+            let allowed: Vec<&str> = schema["enum"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !allowed.is_empty() && !ENUM_WITH_ALIASES.contains(&key) && !allowed.contains(&s) {
+                return mismatch(&format!("one of {}", allowed.join(", ")));
+            }
+        }
+        Some("boolean") if !v.is_boolean() => return mismatch("a boolean (true or false)"),
+        Some("integer") => {
+            let minimum = schema["minimum"].as_i64();
+            let expected = match minimum {
+                Some(min) => format!("an integer >= {min}"),
+                None => "an integer".to_string(),
+            };
+            match int_value(v) {
+                Some(n) if minimum.is_none_or(|min| n >= min) => {}
+                _ => return mismatch(&expected),
+            }
+        }
+        Some("array") => {
+            let lenient = SINGLE_STRING_LISTS.contains(&key);
+            match v {
+                Value::String(_) if lenient => {}
+                Value::Array(items) => {
+                    if let Some(bad) = items.iter().find(|i| !i.is_string()) {
+                        return Err(format!(
+                            "every item of `{key}` must be a string, got {}",
+                            describe_value(bad)
+                        ));
+                    }
+                }
+                _ if lenient => return mismatch("an array of strings (or one string)"),
+                _ => return mismatch("an array of strings"),
+            }
+        }
+        Some("object") => {
+            let Some(map) = v.as_object() else {
+                return mismatch("an object");
+            };
+            if schema.pointer("/additionalProperties/type").and_then(Value::as_str) == Some("string") {
+                if let Some((k, bad)) = map.iter().find(|(_, x)| !x.is_string()) {
+                    return Err(format!(
+                        "every value of `{key}` must be a string, got {} for `{k}`",
+                        describe_value(bad)
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn env_map_checked(args: &Value, key: &str) -> Result<BTreeMap<String, String>, String> {
@@ -1787,7 +1980,8 @@ mod tests {
             &json!({ "file": "main.rs", "line": 1, "col": 1, "apply": true }),
         );
         assert!(bad_apply.is_error);
-        assert!(bad_apply.payload["error"].as_str().unwrap().contains("index integer"));
+        let err = bad_apply.payload["error"].as_str().unwrap();
+        assert!(err.contains("`apply`") && err.contains("integer"), "{err}");
 
         let bad_extra = registry.call_tool("rust_cargo", &json!({ "action": "check", "extra_args": "--all" }));
         assert!(bad_extra.is_error);

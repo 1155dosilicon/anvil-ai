@@ -1,7 +1,10 @@
 //! Integration tests for `anvil-mcp` stdio JSON-RPC server.
 
-use std::io::Cursor;
+use std::collections::VecDeque;
+use std::io::{self, BufReader, Cursor, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::paths::default_install_dir;
@@ -25,22 +28,114 @@ fn skip_real(test: &str, reason: &str) {
     eprintln!("skipping {test}: {reason}");
 }
 
-fn run_session(registry: &ToolRegistry, requests: &[Value]) -> Vec<Value> {
-    let mut input = String::new();
-    for req in requests {
-        input.push_str(&serde_json::to_string(req).unwrap());
-        input.push('\n');
-    }
-    let mut reader = Cursor::new(input.into_bytes());
-    let mut output = Vec::new();
-    serve_stdio(&mut reader, &mut output, registry).unwrap();
+/// The server's stdout in a test, shared with [`ScriptedStdin`] so the client can wait for replies.
+#[derive(Clone, Default)]
+struct SharedOut(Arc<Mutex<Vec<u8>>>);
 
-    String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON line"))
-        .collect()
+impl Write for SharedOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SharedOut {
+    fn messages(&self) -> Vec<Value> {
+        let bytes = self.0.lock().unwrap().clone();
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON line"))
+            .collect()
+    }
+}
+
+type Until = Box<dyn Fn(&[Value]) -> bool + Send>;
+
+/// One step of a scripted MCP client.
+enum Step {
+    Send(Value),
+    /// Wait until the server's output satisfies the predicate.
+    Until(Until),
+    Sleep(Duration),
+}
+
+fn until(done: impl Fn(&[Value]) -> bool + Send + 'static) -> Step {
+    Step::Until(Box::new(done))
+}
+
+/// True when `msgs` holds the response (not a request or notification) for `id`.
+fn answered(msgs: &[Value], id: &Value) -> bool {
+    msgs.iter().any(|m| m.get("method").is_none() && &m["id"] == id)
+}
+
+/// The client's side of stdin. It reaches EOF only after its last step: EOF means the client
+/// left, and the server then cancels and drops mutating tool calls.
+struct ScriptedStdin {
+    steps: VecDeque<Step>,
+    pending: Cursor<Vec<u8>>,
+    out: SharedOut,
+}
+
+impl Read for ScriptedStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.pending.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.steps.pop_front() {
+                None => return Ok(0),
+                Some(Step::Send(msg)) => self.pending = Cursor::new(format!("{msg}\n").into_bytes()),
+                Some(Step::Sleep(d)) => thread::sleep(d),
+                Some(Step::Until(done)) => {
+                    let deadline = Instant::now() + Duration::from_secs(600);
+                    while !done(&self.out.messages()) {
+                        if Instant::now() > deadline {
+                            return Err(io::Error::other(format!(
+                                "scripted client timed out; server output: {:?}",
+                                self.out.messages()
+                            )));
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_script(registry: &ToolRegistry, steps: Vec<Step>) -> Vec<Value> {
+    let out = SharedOut::default();
+    let stdin = ScriptedStdin {
+        steps: steps.into(),
+        pending: Cursor::new(Vec::new()),
+        out: out.clone(),
+    };
+    serve_stdio(BufReader::new(stdin), &mut out.clone(), registry).unwrap();
+    out.messages()
+}
+
+/// Send `requests`, then keep stdin open until every request that was not cancelled is answered.
+fn run_session(registry: &ToolRegistry, requests: &[Value]) -> Vec<Value> {
+    let cancelled: Vec<Value> = requests
+        .iter()
+        .filter(|r| r["method"] == "notifications/cancelled")
+        .map(|r| r["params"]["requestId"].clone())
+        .collect();
+    let expected: Vec<Value> = requests
+        .iter()
+        .filter(|r| r.get("method").is_some() && r.get("id").is_some() && !cancelled.contains(&r["id"]))
+        .map(|r| r["id"].clone())
+        .collect();
+    let mut steps: Vec<Step> = requests.iter().cloned().map(Step::Send).collect();
+    steps.push(until(move |msgs| expected.iter().all(|id| answered(msgs, id))));
+    run_script(registry, steps)
 }
 
 #[test]
@@ -55,7 +150,7 @@ fn invalid_utf8_line_gets_a_parse_error_and_the_session_continues() {
     input.extend_from_slice(b"\xff\xfe garbage\n");
     input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
     let mut output = Vec::new();
-    serve_stdio(&mut Cursor::new(input), &mut output, &registry).unwrap();
+    serve_stdio(Cursor::new(input), &mut output, &registry).unwrap();
     let responses: Vec<Value> = String::from_utf8(output)
         .unwrap()
         .lines()
@@ -157,9 +252,9 @@ fn handshake_tools_list_skills_doctor_and_errors() {
 
     assert_eq!(by_id(7)["error"]["code"], -32601);
 
-    let (unknown_tool, err) = parse_tool_payload(by_id(8));
-    assert!(err);
-    assert_eq!(unknown_tool["ok"], false);
+    // MCP 2025-06-18: an unknown tool is a protocol error, not a tool result.
+    assert_eq!(by_id(8)["error"]["code"], -32602, "{:?}", by_id(8));
+    assert!(by_id(8)["error"]["message"].as_str().unwrap().contains("no_such_tool"));
 }
 
 #[test]
@@ -769,18 +864,28 @@ fn tool_calls_can_be_cancelled_and_report_progress() {
         EnvMode::Sandbox(tmp.path().join("sandbox")),
     );
     let started = Instant::now();
-    let r = run_session(
+    let r = run_script(
         &registry,
-        &[
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("PING.EXE"), "args":["-n","60","127.0.0.1"]}}}),
-            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"user"}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_program","_meta":{"progressToken":"tok"},"arguments":{"program": system32("PING.EXE"), "args":["-n","4","127.0.0.1"]}}}),
+        vec![
+            Step::Send(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","_meta":{"progressToken":"long"},"arguments":{"program": system32("PING.EXE"), "args":["-n","60","127.0.0.1"]}}}),
+            ),
+            // Cancel only once the child is running and has reported progress, so the in-flight
+            // path (cancel flag, process-tree kill) is what stops it.
+            until(|msgs| msgs.iter().any(|m| m["params"]["progressToken"] == "long")),
+            Step::Send(
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"user"}}),
+            ),
+            Step::Send(json!({"jsonrpc":"2.0","id":2,"method":"ping"})),
+            Step::Send(
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_program","_meta":{"progressToken":"tok"},"arguments":{"program": system32("PING.EXE"), "args":["-n","4","127.0.0.1"]}}}),
+            ),
+            until(|msgs| answered(msgs, &json!(2)) && answered(msgs, &json!(3))),
         ],
     );
     assert!(
         started.elapsed() < Duration::from_secs(30),
-        "cancel did not stop the 60 s run"
+        "cancel did not stop the running 60 s child"
     );
     assert!(
         r.iter().all(|m| m["id"] != 1),
@@ -788,14 +893,130 @@ fn tool_calls_can_be_cancelled_and_report_progress() {
     );
     assert!(r.iter().any(|m| m["id"] == 2), "{r:?}");
     let progress: Vec<&Value> = r.iter().filter(|m| m["method"] == "notifications/progress").collect();
-    assert!(!progress.is_empty(), "{r:?}");
-    assert!(progress.iter().all(|m| m["params"]["progressToken"] == "tok"));
+    assert!(progress.iter().any(|m| m["params"]["progressToken"] == "tok"), "{r:?}");
+    assert!(progress
+        .iter()
+        .all(|m| m["params"]["progressToken"] == "tok" || m["params"]["progressToken"] == "long"));
     let last = r.last().unwrap();
     assert_eq!(last["id"], 3, "result comes after its progress notifications: {r:?}");
     let (payload, is_error) = parse_tool_payload(last);
     assert!(!is_error, "{payload}");
     assert_eq!(payload["exit_code"], 0);
     assert!(payload["stdout"].as_str().unwrap().contains("127.0.0.1"), "{payload}");
+}
+
+#[test]
+fn stdin_eof_drops_queued_mutating_calls_and_still_answers_read_only_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("written_after_eof.txt");
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let input: String = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("PING.EXE"), "args":["-n","10","127.0.0.1"]}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_program","arguments":{"program": system32("cmd.exe"), "args":["/C", format!("echo boom > \"{}\"", marker.display())]}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"guide_list","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"ping"}),
+    ]
+    .iter()
+    .map(|m| format!("{m}\n"))
+    .collect();
+    let started = Instant::now();
+    let mut output = Vec::new();
+    // A `Cursor` reaches EOF right after the last line: the client has gone away.
+    serve_stdio(Cursor::new(input.into_bytes()), &mut output, &registry).unwrap();
+    let r: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "the 10 s run was not cancelled on EOF"
+    );
+    assert!(r.iter().all(|m| m["id"] != 1 && m["id"] != 2), "{r:?}");
+    let guides = r.iter().find(|m| m["id"] == 3).unwrap_or_else(|| panic!("{r:?}"));
+    assert_eq!(guides["result"]["isError"], false, "{r:?}");
+    assert!(r.iter().any(|m| m["id"] == 4), "{r:?}");
+    thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "a queued mutating call started after stdin EOF");
+}
+
+#[test]
+fn catalogue_requests_are_answered_while_tool_calls_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        tmp.path().to_path_buf(),
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let ping = |n: &str| json!({"program": system32("PING.EXE"), "args":["-n", n, "127.0.0.1"]});
+    let r = run_session(
+        &registry,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_program","arguments":ping("3")}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_program","arguments":ping("2")}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":4,"method":"prompts/list"}),
+            json!({"jsonrpc":"2.0","id":5,"method":"resources/list"}),
+            json!({"jsonrpc":"2.0","id":6,"method":"ping"}),
+            // A reserved device name must not open (and block on) the console.
+            json!({"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"con"}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"anvil://skills/CON"}}),
+        ],
+    );
+    let pos = |id: i64| {
+        r.iter()
+            .position(|m| m.get("method").is_none() && m["id"] == id)
+            .unwrap_or_else(|| panic!("no response for {id}: {r:?}"))
+    };
+    for id in 3..=8 {
+        assert!(pos(id) < pos(1), "id {id} waited behind a queued tool call: {r:?}");
+    }
+    assert_eq!(r[pos(7)]["error"]["code"], -32602, "{r:?}");
+    assert_eq!(r[pos(8)]["error"]["code"], -32002, "{r:?}");
+    assert!(pos(1) < pos(2), "mutating calls stay FIFO: {r:?}");
+}
+
+#[test]
+fn first_tool_call_waits_for_a_late_roots_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let initial = tmp.path().join("initial");
+    let late_root = tmp.path().join("late_root");
+    std::fs::create_dir_all(&initial).unwrap();
+    std::fs::create_dir_all(&late_root).unwrap();
+    let registry = ToolRegistry::new(
+        InstallLayout::new(tmp.path().join("anvil")),
+        initial,
+        EnvMode::Sandbox(tmp.path().join("sandbox")),
+    );
+    let root_uri = anvil_lsp::path_to_uri(&late_root).unwrap();
+    let r = run_script(
+        &registry,
+        vec![
+            Step::Send(
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{}}}}),
+            ),
+            Step::Send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            Step::Send(
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rust_cargo","arguments":{"action":"check"}}}),
+            ),
+            until(|msgs| msgs.iter().any(|m| m["method"] == "roots/list")),
+            // Later than the old 250 ms budget, well within the current one.
+            Step::Sleep(Duration::from_millis(700)),
+            Step::Send(json!({"jsonrpc":"2.0","id":"anvil-roots-1","result":{"roots":[{"uri": root_uri}]}})),
+            until(|msgs| answered(msgs, &json!(2))),
+        ],
+    );
+    let reply = r.iter().find(|m| m["id"] == 2).unwrap();
+    let (payload, is_error) = parse_tool_payload(reply);
+    assert!(is_error, "{payload}");
+    assert!(
+        payload["error"].as_str().unwrap().contains("late_root"),
+        "the call ran before the roots answer: {payload}"
+    );
 }
 
 #[test]
