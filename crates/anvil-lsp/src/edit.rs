@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -177,8 +178,14 @@ fn line_starts(text: &str) -> Vec<usize> {
 /// relative to the text after it; a BOM present on disk is kept.
 pub fn apply_text_edits(text: &str, edits: &[RawEdit]) -> Result<String> {
     if let Some(rest) = text.strip_prefix('\u{feff}') {
-        return Ok(format!("\u{feff}{}", apply_text_edits(rest, edits)?));
+        return Ok(format!("\u{feff}{}", apply_text_edits_counting_bom(rest, edits)?));
     }
+    apply_text_edits_counting_bom(text, edits)
+}
+
+/// Apply `edits` to `text` as is: a leading BOM is one UTF-16 unit of line 0. That is how
+/// a server sees a file it read from disk (one anvil did not open with `didOpen`).
+fn apply_text_edits_counting_bom(text: &str, edits: &[RawEdit]) -> Result<String> {
     let starts = line_starts(text);
     let mut spans: Vec<(usize, usize, &str)> = edits
         .iter()
@@ -270,7 +277,7 @@ fn is_non_empty_dir(path: &Path) -> bool {
 }
 
 /// Where a workspace edit may write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct EditPolicy {
     /// Every file the edit creates, changes, renames or deletes must be inside one of
     /// these directories (see [`project_roots`]). Empty: nothing is allowed.
@@ -278,6 +285,19 @@ pub struct EditPolicy {
     /// Allow deleting non-empty directories when the edit asks for it (`recursive`).
     /// Off for edits the server pushes on its own (`workspace/applyEdit`).
     pub allow_recursive_delete: bool,
+    /// Documents the server holds without their BOM (see [`BomFreeDocs`]). `None`: every
+    /// file is treated that way.
+    pub bom_free: Option<BomFreeDocs>,
+}
+
+/// Keys ([`doc_key`]) of the documents anvil opened with `didOpen`, whose text it sends
+/// without the UTF-8 BOM. A server reads every other file from disk, where a BOM counts
+/// as one UTF-16 unit on line 0, so its edit positions on that line are one unit further.
+pub type BomFreeDocs = Arc<Mutex<HashSet<String>>>;
+
+/// Case-insensitive key of `path` for [`BomFreeDocs`].
+pub fn doc_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
 impl EditPolicy {
@@ -286,6 +306,27 @@ impl EditPolicy {
         Self {
             roots,
             allow_recursive_delete: true,
+            bom_free: None,
+        }
+    }
+
+    /// Positions on line 0 of files outside `docs` count a BOM (see [`BomFreeDocs`]).
+    pub fn with_bom_free(mut self, docs: BomFreeDocs) -> Self {
+        self.bom_free = Some(docs);
+        self
+    }
+
+    fn strips_bom(&self, file: &Path) -> bool {
+        self.bom_free
+            .as_ref()
+            .is_none_or(|docs| docs.lock().unwrap_or_else(|e| e.into_inner()).contains(&doc_key(file)))
+    }
+
+    fn apply_text(&self, file: &Path, text: &str, edits: &[RawEdit]) -> Result<String> {
+        if self.strips_bom(file) {
+            apply_text_edits(text, edits)
+        } else {
+            apply_text_edits_counting_bom(text, edits)
         }
     }
 
@@ -294,6 +335,7 @@ impl EditPolicy {
         Self {
             roots,
             allow_recursive_delete: false,
+            bom_free: None,
         }
     }
 
@@ -402,8 +444,10 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
-                if let Ok(text) = std::fs::read_to_string(file) {
-                    apply_text_edits(&text, edits)?;
+                // Every edited file is checked before anything is written, so one bad file
+                // (not UTF-8, unreadable, overlapping edits) leaves the whole edit unapplied.
+                if let Some(text) = read_edit_target(file)? {
+                    policy.apply_text(file, &text, edits)?;
                 }
             }
             Change::Create { file, .. } => {
@@ -449,11 +493,59 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
             }
         }
     }
+    let mut written: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let result = write_changes(changes, policy, &mut written);
+    if result.is_err() {
+        // Put back the files already rewritten, so a failure leaves no half-applied edit.
+        for (file, original) in written.iter().rev() {
+            let _ = write_file_atomic(file, original);
+        }
+    }
+    result?;
+    Ok(describe_changes(changes))
+}
+
+/// Text of a file an edit changes: `None` if it does not exist (yet), an error if it
+/// cannot be read or is not UTF-8.
+fn read_edit_target(file: &Path) -> Result<Option<String>> {
+    match std::fs::read(file) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
+            LspError::Edit(format!(
+                "{} is not valid UTF-8 text; nothing was changed",
+                file.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(LspError::Edit(format!(
+            "cannot read {} ({e}); nothing was changed",
+            file.display()
+        ))),
+    }
+}
+
+/// Replace `file` with `contents` through a temp file in the same directory.
+fn write_file_atomic(file: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::Builder::new().prefix(".anvil-edit-").tempfile_in(dir)?;
+    std::io::Write::write_all(&mut tmp, contents)?;
+    tmp.persist(file).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn io_edit(action: &str, path: &Path, e: std::io::Error) -> LspError {
+    LspError::Edit(format!("cannot {action} {}: {e}", path.display()))
+}
+
+fn write_changes(changes: &[Change], policy: &EditPolicy, written: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
-                let text = std::fs::read_to_string(file)?;
-                std::fs::write(file, apply_text_edits(&text, edits)?)?;
+                let original = std::fs::read(file).map_err(|e| io_edit("read", file, e))?;
+                let text = String::from_utf8(original.clone())
+                    .map_err(|_| LspError::Edit(format!("{} is not valid UTF-8 text", file.display())))?;
+                let new = policy.apply_text(file, &text, edits)?;
+                write_file_atomic(file, new.as_bytes()).map_err(|e| io_edit("write", file, e))?;
+                written.push((file.clone(), original));
             }
             Change::Create { file, overwrite } => {
                 if *overwrite || !file.exists() {
@@ -489,7 +581,7 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
             }
         }
     }
-    Ok(describe_changes(changes))
+    Ok(())
 }
 
 /// Plan + apply a raw `WorkspaceEdit`.

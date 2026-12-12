@@ -916,7 +916,9 @@ fn resolve_file(file: &Path, default_workspace: Option<&Path>) -> Result<PathBuf
             candidate.display()
         )));
     }
-    Ok(candidate)
+    // rust-analyzer's VFS is case-sensitive: `SRC\MAIN.RS` would be a detached copy of
+    // `src\main.rs` for the whole session, so the on-disk spelling is used.
+    Ok(crate::uri::on_disk_path(&candidate))
 }
 
 fn detect_workspace_language(root: &Path) -> Option<LanguageKind> {

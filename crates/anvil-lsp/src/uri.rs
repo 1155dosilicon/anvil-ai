@@ -1,6 +1,6 @@
 //! Conversion between local Windows filesystem paths and `file://` URIs.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{LspError, Result};
 
@@ -61,7 +61,13 @@ pub fn path_to_uri(path: &Path) -> Result<String> {
 /// Convert a `file://` URI back into a local [`PathBuf`].
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let path_part = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+    // Compare bytes: slicing the `str` would panic inside a multi-byte character (`ç`).
+    let path_part = if rest
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"localhost/"))
+    {
+        // The 10 bytes matched ASCII, so byte 10 is a character boundary.
         format!("/{}", &rest[10..])
     } else if rest.starts_with('/') {
         rest.to_string()
@@ -94,6 +100,58 @@ pub fn normalize_uri(uri: &str) -> String {
         return path.to_string_lossy().replace('/', "\\").to_lowercase();
     }
     uri.to_string()
+}
+
+/// `path` (absolute) spelled as it is on disk: the letter case of every existing
+/// component comes from the file system, so `SRC\MAIN.RS` becomes `src\main.rs`.
+///
+/// rust-analyzer's VFS is case-sensitive: a document opened under another spelling
+/// is a detached copy. Junctions, symlinks and `subst` drives are kept (only the case
+/// changes); a path that cannot be read is returned unchanged.
+pub(crate) fn on_disk_path(path: &Path) -> PathBuf {
+    // Fast path: `canonicalize` returns the on-disk case; use it when it only differs
+    // from `path` in case (no link, `subst` or 8.3 name resolved along the way).
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let canon = strip_verbatim(&canon);
+        if canon.to_string_lossy().to_lowercase() == path.to_string_lossy().replace('/', "\\").to_lowercase() {
+            return canon;
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(name) => {
+                let found = std::fs::read_dir(if out.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    &out
+                })
+                .ok()
+                .and_then(|entries| {
+                    let want = name.to_string_lossy().to_lowercase();
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name())
+                        .find(|n| *n == *name || n.to_string_lossy().to_lowercase() == want)
+                });
+                out.push(found.as_deref().unwrap_or(name));
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `\\?\C:\x` -> `C:\x`, `\\?\UNC\server\share` -> `\\server\share`.
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn percent_encode_path(path: &str) -> String {
@@ -193,5 +251,37 @@ mod tests {
         assert_eq!(uri_to_path("file:///C:/dev/a%00.rs"), None);
         let drive_rel = path_to_uri(Path::new("C:foo.rs")).unwrap();
         assert!(drive_rel.starts_with("file:///C:/"), "{drive_rel}");
+    }
+
+    #[test]
+    fn non_ascii_uris_do_not_panic() {
+        // `ç` straddles byte 10, where the `localhost/` check used to slice the string.
+        assert_eq!(
+            uri_to_path("file:///C:/Proje\u{e7}\u{e3}o"),
+            Some(PathBuf::from("C:\\Proje\u{e7}\u{e3}o"))
+        );
+        assert_eq!(uri_to_path("file://\u{e7}\u{e7}\u{e7}\u{e7}\u{e7}\u{e7}"), None);
+        assert_eq!(uri_to_path("file://LOCALHOST/C:/x"), Some(PathBuf::from("C:\\x")));
+    }
+
+    #[test]
+    fn on_disk_path_restores_the_letter_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Src");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Main.rs"), "").unwrap();
+        let wrong = PathBuf::from(tmp.path().to_string_lossy().to_uppercase())
+            .join("SRC")
+            .join("MAIN.RS");
+        let fixed = on_disk_path(&wrong);
+        assert!(fixed.ends_with(Path::new("Src").join("Main.rs")), "{}", fixed.display());
+        assert!(fixed.is_file());
+        // A missing tail keeps the caller's spelling.
+        let missing = on_disk_path(&tmp.path().join("SRC").join("New.rs"));
+        assert!(
+            missing.ends_with(Path::new("Src").join("New.rs")),
+            "{}",
+            missing.display()
+        );
     }
 }

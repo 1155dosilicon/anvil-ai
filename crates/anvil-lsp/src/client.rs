@@ -87,8 +87,13 @@ struct DiagStore {
     applied_changes: Vec<FileChange>,
     /// Last error from a refused/failed server-initiated `workspace/applyEdit`.
     last_apply_edit_error: Option<String>,
-    /// Number of `rust-analyzer/flycheck/*` progress runs currently in flight.
+    /// Number of `rust-analyzer/flycheck/*` progress runs currently in flight
+    /// (`flycheck_tokens.len()`: a repeated `begin` for the same token counts once).
     flycheck_active: usize,
+    flycheck_tokens: std::collections::HashSet<String>,
+    /// Last flycheck trigger (`didSave`) or `$/progress` event: once nothing has happened for
+    /// [`FLYCHECK_IDLE`] and the server is quiescent, waiting longer cannot produce new results.
+    flycheck_last_event: Option<Instant>,
     /// Incremented each time a `rust-analyzer/flycheck/*` progress run finishes.
     flycheck_completed: u64,
     /// Highest flycheck generation triggered by a `didSave` across any thread,
@@ -104,6 +109,9 @@ struct DiagStore {
 }
 
 const MAX_STDERR_TAIL_BYTES: usize = 4096;
+
+/// See `DiagStore::flycheck_last_event`.
+const FLYCHECK_IDLE: Duration = Duration::from_secs(2);
 
 struct SharedState {
     pending: Mutex<HashMap<i64, Sender<Result<Value>>>>,
@@ -139,7 +147,8 @@ impl SharedState {
 pub struct LspClient {
     kind: LanguageKind,
     workspace_root: PathBuf,
-    stdin: Arc<Mutex<ChildStdin>>,
+    /// Messages for the server, written by a dedicated thread (see [`writer_loop`]).
+    outbox: mpsc::Sender<Value>,
     child: Mutex<Child>,
     next_id: AtomicI64,
     shared: Arc<SharedState>,
@@ -189,9 +198,7 @@ impl LspClient {
             source,
         })?;
 
-        let stdin = Arc::new(Mutex::new(
-            child.stdin.take().ok_or(LspError::Disconnected { detail: None })?,
-        ));
+        let stdin = child.stdin.take().ok_or(LspError::Disconnected { detail: None })?;
         let stdout = child.stdout.take().ok_or(LspError::Disconnected { detail: None })?;
         let stderr = child.stderr.take();
 
@@ -203,10 +210,12 @@ impl LspClient {
             stderr_tail: Mutex::new(Vec::new()),
         });
 
+        let (outbox, outbox_rx) = mpsc::channel::<Value>();
+        thread::spawn(move || writer_loop(stdin, outbox_rx));
         let reader_shared = Arc::clone(&shared);
-        let reader_stdin = Arc::clone(&stdin);
+        let reader_outbox = outbox.clone();
         let reader = thread::spawn(move || {
-            reader_loop(stdout, reader_shared, reader_stdin);
+            reader_loop(stdout, reader_shared, reader_outbox);
         });
         let expects_status = Arc::new(AtomicBool::new(false));
 
@@ -239,7 +248,7 @@ impl LspClient {
         let mut client = Self {
             kind,
             workspace_root: workspace_root.clone(),
-            stdin,
+            outbox,
             child: Mutex::new(child),
             next_id: AtomicI64::new(1),
             shared,
@@ -446,7 +455,19 @@ impl LspClient {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The server process runs and its output is still being read. A reader that hit a
+    /// framing error or EOF means no reply can arrive any more: the pool must restart the
+    /// server instead of letting every request wait out its timeout.
     pub fn is_alive(&self) -> bool {
+        if self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disconnected
+        {
+            return false;
+        }
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         matches!(child.try_wait(), Ok(None))
     }
@@ -491,6 +512,7 @@ impl LspClient {
             if store.flycheck_expected < next {
                 store.flycheck_expected = next;
             }
+            store.flycheck_last_event = Some(Instant::now());
         }
     }
 
@@ -780,11 +802,14 @@ impl LspClient {
             )
         };
         let (uri, state, ws) = self.sync_document_state_with_cancel(file, cancel)?;
+        // rust-analyzer runs no `cargo check` for a file outside every Cargo package, so
+        // waiting for one would always use the whole budget.
+        let flycheck = self.uses_flycheck && in_cargo_package(file);
 
         // When rust-analyzer has already finished its initial workspace flycheck and we open
         // a newly-touched file (or another open doc/manifest changed without firing didSave),
         // emit `didSave` so checkOnSave triggers a fresh cargo check.
-        if self.uses_flycheck
+        if flycheck
             && ((state == SyncState::Opened && prev_flycheck > 0)
                 || (state == SyncState::Unchanged && ws.any_changed && !ws.triggered_flycheck))
         {
@@ -827,7 +852,20 @@ impl LspClient {
                 drop(store);
                 return Err(self.shared.disconnected_error());
             }
-            if self.uses_flycheck {
+            if flycheck {
+                // rust-analyzer coalesces and cancels runs, so the predicted count of `end`
+                // events can overshoot: when no flycheck runs, the server is quiescent and
+                // nothing happened for a while, the diagnostics are as fresh as they will get.
+                let idle = store.flycheck_active == 0
+                    && (!store.status_seen || store.quiescent)
+                    && store.flycheck_last_event.is_some_and(|t| t.elapsed() >= FLYCHECK_IDLE)
+                    && store.flycheck_completed > 0;
+                if idle && store.flycheck_completed < target_flycheck {
+                    return Ok(DiagnosticsResult {
+                        items: items_of(&store, &key),
+                        complete: true,
+                    });
+                }
                 if store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
                     let cur_seq = store.by_uri.get(&key).map(|(s, _, _)| *s).unwrap_or(0);
                     // rust-analyzer may flush the final `publishDiagnostics` (especially when
@@ -1465,9 +1503,21 @@ impl LspClient {
         self.send_raw(&msg)
     }
 
+    /// Queue `msg` for the writer thread. Never blocks on the pipe, so a thread holding a
+    /// lock (`open_docs`) cannot stall the server, and the queue keeps the send order.
     fn send_raw(&self, msg: &Value) -> Result<()> {
-        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        write_message(&mut *stdin, msg)
+        if self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disconnected
+        {
+            return Err(self.shared.disconnected_error());
+        }
+        self.outbox
+            .send(msg.clone())
+            .map_err(|_| self.shared.disconnected_error())
     }
 
     /// Gracefully shut down the language server (idempotent).
@@ -1496,7 +1546,28 @@ impl Drop for LspClient {
     }
 }
 
-fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<ChildStdin>>) {
+/// Write queued messages to the server's stdin until the pipe breaks or every sender is
+/// gone. Only this thread writes, so the reader (which must keep draining the server's
+/// stdout) never waits for the pipe: a server blocked writing to us while we block writing
+/// to it would otherwise deadlock both sides for good.
+fn writer_loop(mut stdin: ChildStdin, rx: mpsc::Receiver<Value>) {
+    while let Ok(msg) = rx.recv() {
+        if write_message(&mut stdin, &msg).is_err() {
+            break;
+        }
+    }
+}
+
+/// Server requests whose `null` result is correct; any other unhandled request gets
+/// "method not found" rather than a `null` that may violate its result type.
+fn null_result_request(method: &str) -> bool {
+    matches!(
+        method,
+        "window/workDoneProgress/create" | "client/registerCapability" | "client/unregisterCapability"
+    ) || method.ends_with("/refresh")
+}
+
+fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, outbox: mpsc::Sender<Value>) {
     let mut reader = BufReader::new(stdout);
     loop {
         let msg = match read_message(&mut reader) {
@@ -1569,12 +1640,19 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
                             json!({ "applied": false, "failureReason": "missing edit" })
                         }
                     },
-                    _ => Value::Null,
+                    m if null_result_request(m) => Value::Null,
+                    _ => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("method not found: {req_method}") },
+                        });
+                        let _ = outbox.send(reply);
+                        continue;
+                    }
                 };
                 let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                if let Ok(mut guard) = stdin.lock() {
-                    let _ = write_message(&mut *guard, &reply);
-                }
+                let _ = outbox.send(reply);
             }
             // Server notification.
             (false, Some("textDocument/publishDiagnostics")) => {
@@ -1640,12 +1718,16 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
                             let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
                             match kind {
                                 "begin" => {
-                                    store.flycheck_active += 1;
+                                    store.flycheck_tokens.insert(token.clone());
+                                    store.flycheck_active = store.flycheck_tokens.len();
                                     store.flycheck_begin_seq = store.seq;
+                                    store.flycheck_last_event = Some(Instant::now());
                                 }
                                 "end" => {
-                                    store.flycheck_active = store.flycheck_active.saturating_sub(1);
+                                    store.flycheck_tokens.remove(&token);
+                                    store.flycheck_active = store.flycheck_tokens.len();
                                     store.flycheck_completed += 1;
+                                    store.flycheck_last_event = Some(Instant::now());
                                     shared.diag_cv.notify_all();
                                 }
                                 _ => {}
@@ -1671,6 +1753,11 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<Ch
         let _ = tx.send(Err(shared.disconnected_error()));
     }
     shared.diag_cv.notify_all();
+}
+
+/// Whether `file` lies in a Cargo package (a `Cargo.toml` in its directory or above).
+fn in_cargo_package(file: &Path) -> bool {
+    file.ancestors().skip(1).any(|dir| dir.join("Cargo.toml").is_file())
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
