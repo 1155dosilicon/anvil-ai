@@ -7,9 +7,10 @@
 //! * [`envmode`] – real vs. sandboxed user environment (registry, `%USERPROFILE%`, agent configs).
 //! * [`archive`] – single-pass streaming `.tar.zst` extraction with SHA-256 verification.
 //! * [`hash`] / [`progress`] – helpers used by the extractor.
+//! * [`text`] – decoding of hand-edited text files (BOM, UTF-16).
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-compile_error!("Anvil supports only Windows x86_64 (build with --target x86_64-pc-windows-gnu or -msvc)");
+compile_error!("Anvil supports only Windows x86_64 (build with --target x86_64-pc-windows-gnullvm, -gnu or -msvc)");
 
 pub mod archive;
 pub mod envmode;
@@ -20,6 +21,7 @@ pub mod paths;
 pub mod platform;
 pub mod progress;
 pub mod state;
+pub mod text;
 
 pub use archive::{extract_bundle_streaming, pack_dir_tar_zst, ArchiveInfo, ExtractReport, ExtractRequest};
 pub use envmode::{EnvMode, ENV_SANDBOX_VAR};

@@ -44,6 +44,18 @@ pub enum CoreError {
     #[error("unsafe entry '{entry}' in bundle '{id}': {reason}")]
     UnsafeEntry { id: String, entry: String, reason: String },
 
+    #[error(
+        "cannot pack link '{}' -> '{}': {reason} (bundles may only contain relative links that stay inside \
+         the source directory; replace it with a relative symlink or a copy)",
+        path.display(),
+        target.display()
+    )]
+    UnsafeLink {
+        path: PathBuf,
+        target: PathBuf,
+        reason: String,
+    },
+
     #[error("corrupt or unreadable archive for bundle '{id}': {source}")]
     Archive {
         id: String,

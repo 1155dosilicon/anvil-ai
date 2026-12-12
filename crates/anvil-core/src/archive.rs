@@ -76,6 +76,17 @@ pub fn extract_bundle_streaming(req: &ExtractRequest<'_>, progress: &mut dyn Pro
     if !is_safe_component(req.id) {
         return Err(CoreError::InvalidManifest(format!("invalid bundle id '{}'", req.id)));
     }
+    // A truncated copy (interrupted USB write) is caught before minutes of decompression.
+    if let Some(expected) = req.expected_size {
+        let actual = fs::metadata(req.archive).at(req.archive)?.len();
+        if actual != expected {
+            return Err(CoreError::SizeMismatch {
+                id: req.id.to_string(),
+                expected,
+                actual,
+            });
+        }
+    }
     let parent = req
         .dest
         .parent()
@@ -403,10 +414,13 @@ fn create_symlink(id: &str, root: &Path, rel: &Path, target: &Path, warnings: &m
 
     let resolved = link.parent().unwrap_or(root).join(target);
     let is_dir = resolved.is_dir();
+    // Tar link names always use `/`, which Windows does not accept as a separator
+    // inside a symlink target: the link would be created but never resolve.
+    let native: PathBuf = target.components().collect();
     let created = if is_dir {
-        std::os::windows::fs::symlink_dir(target, &link)
+        std::os::windows::fs::symlink_dir(&native, &link)
     } else {
-        std::os::windows::fs::symlink_file(target, &link)
+        std::os::windows::fs::symlink_file(&native, &link)
     };
     if created.is_ok() {
         return Ok(());
@@ -514,7 +528,9 @@ pub fn remove_path_if_exists(path: &Path) -> Result<()> {
 /// Pack the contents of `src_dir` into a deterministic `.tar.zst` at `out`.
 ///
 /// Used by tests and by bundle-building tooling. Entries are sorted, symlinks
-/// are stored as symlinks, ownership and timestamps are normalised.
+/// are stored as symlinks, ownership and timestamps are normalised. Links
+/// (symlinks and junctions) must pass [`check_symlink_target`], the check the
+/// extractor applies, so a bundle that could never be installed is refused here.
 pub fn pack_dir_tar_zst(src_dir: &Path, out: &Path, level: i32) -> Result<ArchiveInfo> {
     if let Some(dir) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir).at(dir)?;
@@ -564,6 +580,17 @@ fn append_tree<W: io::Write>(builder: &mut tar::Builder<W>, root: &Path, rel: &P
             builder.append_dir(&name, &path).at(&path)?;
             append_tree(builder, root, &name)?;
         } else {
+            // `is_symlink` is also true for junctions, whose targets are absolute.
+            if file_type.is_symlink() {
+                let target = fs::read_link(&path).at(&path)?;
+                if let Err(reason) = check_symlink_target(&name, &target) {
+                    return Err(CoreError::UnsafeLink {
+                        path,
+                        target,
+                        reason: reason.to_string(),
+                    });
+                }
+            }
             builder.append_path_with_name(&path, &name).at(&path)?;
         }
     }

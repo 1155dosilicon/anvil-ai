@@ -1,7 +1,10 @@
 //! Install directory / source root resolution and the on-disk install layout.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::error::{CoreError, IoContext, Result};
 use crate::manifest::MANIFEST_FILE;
@@ -39,7 +42,7 @@ pub fn default_install_dir_with(get: impl Fn(&str) -> Option<OsString>) -> Resul
 /// `--dest` if given (made absolute), otherwise [`default_install_dir`].
 pub fn resolve_install_dir(dest: Option<&Path>) -> Result<PathBuf> {
     match dest {
-        Some(dest) => absolutize(dest),
+        Some(dest) => absolutize_dir(dest),
         None => default_install_dir().and_then(|p| absolutize(&p)),
     }
 }
@@ -61,7 +64,7 @@ pub fn resolve_existing_install_dir_with(
     get: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf> {
     if let Some(dest) = dest {
-        return absolutize(dest);
+        return absolutize_dir(dest);
     }
     if let Some(home) = get(ANVIL_HOME_ENV).filter(|v| !v.is_empty()) {
         return absolutize(&PathBuf::from(home));
@@ -79,7 +82,7 @@ pub fn resolve_existing_install_dir_with(
 /// (or its parent, if the executable lives in a `bin/`-style subfolder of the USB drive).
 pub fn detect_source_root(from: Option<&Path>) -> Result<PathBuf> {
     if let Some(from) = from {
-        return absolutize(from);
+        return absolutize_dir(from);
     }
     let exe = std::env::current_exe().at("current executable")?;
     let exe_dir = exe
@@ -98,6 +101,64 @@ pub fn detect_source_root(from: Option<&Path>) -> Result<PathBuf> {
 /// Make a path absolute without touching the filesystem (no symlink resolution).
 pub fn absolutize(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).at(path)
+}
+
+/// [`absolutize`] for directory arguments (`--usb`, `--from`, `--dest`): a bare drive
+/// (`E:`) means the root of that drive (`E:\`), not the drive's current directory.
+pub fn absolutize_dir(path: &Path) -> Result<PathBuf> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Prefix(prefix)), None) if matches!(prefix.kind(), Prefix::Disk(_)) => {
+            let mut root = path.as_os_str().to_os_string();
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            absolutize(Path::new(&root))
+        }
+        _ => absolutize(path),
+    }
+}
+
+/// `true` if one path contains the other (or both are the same directory).
+///
+/// The deepest existing ancestor of each path is canonicalized (resolving `subst`
+/// drives, junctions, symlinks and 8.3 names), and components are compared
+/// case-insensitively, as NTFS does.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let (a, b) = (comparison_key(a), comparison_key(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+fn comparison_key(path: &Path) -> Vec<String> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    let mut full = loop {
+        if let Ok(canonical) = fs::canonicalize(existing) {
+            break canonical;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break existing.to_path_buf(),
+        }
+    };
+    full.extend(missing.iter().rev());
+    full.components()
+        .filter_map(|c| match c {
+            // `\\?\C:` (canonical) and `C:` (lexical) name the same drive.
+            Component::Prefix(p) => Some(match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", char::from(d).to_ascii_lowercase()),
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                    r"\\{}\{}",
+                    server.to_string_lossy().to_lowercase(),
+                    share.to_string_lossy().to_lowercase()
+                ),
+                _ => p.as_os_str().to_string_lossy().to_lowercase(),
+            }),
+            Component::RootDir | Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().to_lowercase()),
+        })
+        .collect()
 }
 
 /// `true` if `path` is a non-empty relative path made only of normal components
@@ -126,6 +187,62 @@ pub fn is_safe_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
 }
 
+/// Directory of `ANVIL_HOME` that holds every bundle (`toolchains/<name>`).
+pub const TOOLCHAINS_DIR: &str = "toolchains";
+
+/// Check a bundle `target_subdir` and return its directory name.
+///
+/// It must be exactly `toolchains/<name>` (either separator): any other target
+/// could replace one of the layout's own directories (`toolchains`, `backups`,
+/// `cargo-home`, ...) or another bundle when the bundle is installed. `<name>`
+/// must be a plain component that does not start with `.` (reserved for the
+/// extractor's `.tmp-<id>` / `.old-<id>` directories) and does not end with a dot
+/// or a space (Windows would strip them and alias another name).
+pub fn check_target_subdir(target_subdir: &str) -> std::result::Result<&str, String> {
+    let parts: Vec<&str> = target_subdir
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let invalid = |why: &str| Err(format!("target_subdir '{target_subdir}' {why}"));
+    match parts.as_slice() {
+        [dir, name] if dir.eq_ignore_ascii_case(TOOLCHAINS_DIR) => {
+            let bad_char = name.chars().any(|c| c.is_control() || "<>\"|?*".contains(c));
+            if !is_safe_component(name) || bad_char || name.starts_with('.') || name.ends_with(['.', ' ']) {
+                return invalid("must name a plain directory under toolchains/");
+            }
+            if target_subdir.starts_with(['/', '\\']) {
+                return invalid("must be relative");
+            }
+            Ok(name)
+        }
+        _ => invalid("must be toolchains/<name>"),
+    }
+}
+
+/// Check the `(id, target_subdir)` pairs of bundles that are installed together:
+/// every target is valid ([`check_target_subdir`]), and no two bundles share an id
+/// or a target directory. Both comparisons ignore case, like NTFS.
+pub fn check_bundle_targets<'a>(
+    bundles: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> std::result::Result<(), String> {
+    let mut ids: HashMap<String, &str> = HashMap::new();
+    let mut targets: HashMap<String, &str> = HashMap::new();
+    for (id, target) in bundles {
+        let name = check_target_subdir(target).map_err(|e| format!("bundle '{id}': {e}"))?;
+        if let Some(other) = ids.insert(id.to_lowercase(), id) {
+            return Err(format!(
+                "bundle ids '{other}' and '{id}' name the same directory (ids are case-insensitive)"
+            ));
+        }
+        if let Some(other) = targets.insert(name.to_lowercase(), id) {
+            return Err(format!(
+                "bundles '{other}' and '{id}' would be installed into the same directory ('{target}')"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Layout of an Anvil installation (`ANVIL_HOME`).
 ///
 /// ```text
@@ -135,6 +252,7 @@ pub fn is_safe_component(name: &str) -> bool {
 /// ├── cargo-home/     CARGO_HOME used by the shims
 /// ├── skills/         canonical agent skills (`<name>.md`)
 /// ├── backups/        copies of agent config files taken before every change
+/// ├── cache/          small runtime caches (e.g. `net-status`)
 /// └── state.json
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +261,19 @@ pub struct InstallLayout {
 }
 
 impl InstallLayout {
+    /// Top-level entries Anvil creates in `ANVIL_HOME` (including the temp file
+    /// written by [`crate::InstallState::save`]). Anything else belongs to the user.
+    pub const MANAGED_ENTRIES: &'static [&'static str] = &[
+        "bin",
+        TOOLCHAINS_DIR,
+        "cargo-home",
+        "skills",
+        "backups",
+        "cache",
+        STATE_FILE,
+        "state.json.tmp",
+    ];
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
@@ -151,12 +282,36 @@ impl InstallLayout {
         &self.root
     }
 
+    /// [`Self::MANAGED_ENTRIES`] joined to the root.
+    pub fn managed_entries(&self) -> Vec<PathBuf> {
+        Self::MANAGED_ENTRIES.iter().map(|name| self.root.join(name)).collect()
+    }
+
+    /// Names of the root's entries that are not part of the layout (compared
+    /// case-insensitively, like NTFS), sorted. A missing root has none.
+    pub fn foreign_entries(&self) -> io::Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut foreign = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !Self::MANAGED_ENTRIES.iter().any(|m| m.eq_ignore_ascii_case(&name)) {
+                foreign.push(name);
+            }
+        }
+        foreign.sort();
+        Ok(foreign)
+    }
+
     pub fn bin_dir(&self) -> PathBuf {
         self.root.join("bin")
     }
 
     pub fn toolchains_dir(&self) -> PathBuf {
-        self.root.join("toolchains")
+        self.root.join(TOOLCHAINS_DIR)
     }
 
     /// `toolchains/<name>`.
@@ -260,6 +415,115 @@ mod tests {
         assert!(!is_safe_component(".."));
         assert!(!is_safe_component("a/b"));
         assert!(!is_safe_component(r"a\b"));
+    }
+
+    #[test]
+    fn target_subdir_must_be_a_single_toolchains_entry() {
+        // Every layout shipped today.
+        for ok in [
+            "toolchains/llvm",
+            "toolchains/rust",
+            "toolchains/build-tools",
+            "toolchains/crates",
+            r"toolchains\llvm",
+            "./toolchains/llvm",
+            "toolchains/llvm/",
+            "Toolchains/llvm",
+        ] {
+            assert!(check_target_subdir(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(check_target_subdir("toolchains/build-tools"), Ok("build-tools"));
+        for bad in [
+            "",
+            "toolchains",
+            "backups",
+            "cargo-home",
+            "bin",
+            "skills",
+            "state.json",
+            "llvm",
+            "cargo-home/registry",
+            "toolchains/a/b",
+            "toolchains/..",
+            "toolchains/...",
+            "toolchains/x.",
+            "toolchains/x ",
+            "toolchains/.tmp-llvm",
+            "toolchains/.old-llvm",
+            "toolchains/a:b",
+            "toolchains/a*b",
+            "/toolchains/llvm",
+            r"\toolchains\llvm",
+            "C:toolchains/llvm",
+            "../toolchains/llvm",
+        ] {
+            assert!(check_target_subdir(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn bundle_targets_cannot_collide() {
+        let builtin = [
+            ("llvm", "toolchains/llvm"),
+            ("rust", "toolchains/rust"),
+            ("build-tools", "toolchains/build-tools"),
+            ("crates", "toolchains/crates"),
+        ];
+        check_bundle_targets(builtin).unwrap();
+
+        let err = check_bundle_targets([("a", "toolchains/x"), ("b", "toolchains/x")]).unwrap_err();
+        assert!(err.contains("same directory"), "{err}");
+        let err = check_bundle_targets([("a", "toolchains/x"), ("b", r"Toolchains\X")]).unwrap_err();
+        assert!(err.contains("same directory"), "{err}");
+        let err = check_bundle_targets([("llvm", "toolchains/llvm"), ("LLVM", "toolchains/llvm2")]).unwrap_err();
+        assert!(err.contains("case-insensitive"), "{err}");
+        let err = check_bundle_targets([("a", "toolchains/a"), ("b", "toolchains")]).unwrap_err();
+        assert!(err.contains("bundle 'b'"), "{err}");
+    }
+
+    #[test]
+    fn bare_drive_means_drive_root() {
+        assert_eq!(absolutize_dir(Path::new("C:")).unwrap(), PathBuf::from(r"C:\"));
+        assert_eq!(absolutize_dir(Path::new("e:")).unwrap(), PathBuf::from(r"e:\"));
+        assert_eq!(absolutize_dir(Path::new(r"C:\x")).unwrap(), PathBuf::from(r"C:\x"));
+        // Anything else behaves like `absolutize`.
+        assert_eq!(
+            absolutize_dir(Path::new("rel")).unwrap(),
+            absolutize(Path::new("rel")).unwrap()
+        );
+        let from_dest = resolve_existing_install_dir_with(Some(Path::new("D:")), None, env(&[])).unwrap();
+        assert_eq!(from_dest, PathBuf::from(r"D:\"));
+    }
+
+    #[test]
+    fn overlap_ignores_case_and_follows_existing_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb = tmp.path().join("Overlap").join("usb");
+        std::fs::create_dir_all(&usb).unwrap();
+        let upper = PathBuf::from(usb.display().to_string().to_uppercase());
+        assert!(paths_overlap(&usb, &upper.join("INNER")));
+        assert!(paths_overlap(&upper.join("inner").join("deeper"), &usb));
+        assert!(paths_overlap(&usb, &usb));
+        assert!(!paths_overlap(&usb, &tmp.path().join("overlap").join("usb2")));
+        assert!(!paths_overlap(&usb, &tmp.path().join("other")));
+    }
+
+    #[test]
+    fn foreign_entries_ignore_the_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(tmp.path().join("home"));
+        assert!(layout.foreign_entries().unwrap().is_empty(), "missing root");
+        for dir in ["toolchains", "Cargo-Home", "cache"] {
+            std::fs::create_dir_all(layout.root().join(dir)).unwrap();
+        }
+        std::fs::write(layout.state_file(), "{}").unwrap();
+        assert!(layout.foreign_entries().unwrap().is_empty());
+        std::fs::write(layout.root().join("notes.txt"), "mine").unwrap();
+        std::fs::create_dir_all(layout.root().join("Projects")).unwrap();
+        assert_eq!(layout.foreign_entries().unwrap(), vec!["Projects", "notes.txt"]);
+        assert_eq!(layout.managed_entries().len(), InstallLayout::MANAGED_ENTRIES.len());
+        assert!(layout.managed_entries().contains(&layout.state_file()));
+        assert!(layout.managed_entries().contains(&layout.backups_dir()));
     }
 
     #[test]

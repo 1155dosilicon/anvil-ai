@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, IoContext, Result};
+use crate::text::strip_bom;
 use crate::SCHEMA_VERSION;
 
 pub const STATE_FILE: &str = "state.json";
@@ -55,14 +56,14 @@ impl InstallState {
         }
     }
 
-    /// Load a state file; `Ok(None)` if it does not exist.
+    /// Load a state file; `Ok(None)` if it does not exist. A leading UTF-8 BOM is ignored.
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).at(path),
         };
-        let state: InstallState = serde_json::from_str(&text).map_err(|source| CoreError::Json {
+        let state: InstallState = serde_json::from_str(strip_bom(&text)).map_err(|source| CoreError::Json {
             path: path.to_path_buf(),
             source,
         })?;
@@ -160,6 +161,11 @@ mod tests {
         assert_eq!(loaded.bundles.len(), 1);
         assert_eq!(loaded.bundle("llvm").unwrap().version, "2");
         assert!(!path.with_extension("json.tmp").exists());
+
+        // Hand-edited with Windows PowerShell 5.1 (`Set-Content -Encoding UTF8` adds a BOM).
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(InstallState::load(&path).unwrap().unwrap(), state);
     }
 
     #[test]

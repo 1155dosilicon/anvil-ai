@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, IoContext, Result};
 use crate::hash::is_sha256_hex;
-use crate::paths::{is_safe_component, is_safe_relative_path};
+use crate::paths::{check_bundle_targets, check_target_subdir, is_safe_component, is_safe_relative_path};
 use crate::platform::Platform;
+use crate::text::strip_bom;
 use crate::SCHEMA_VERSION;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -82,13 +83,13 @@ impl Manifest {
         })
     }
 
-    /// Parse and validate manifest JSON (see [`Manifest::load`]).
+    /// Parse and validate manifest JSON (see [`Manifest::load`]). A leading UTF-8 BOM is ignored.
     pub fn from_json_str(text: &str) -> Result<Self> {
         let json_err = |source| CoreError::Json {
             path: PathBuf::from(MANIFEST_FILE),
             source,
         };
-        let mut value: serde_json::Value = serde_json::from_str(text).map_err(json_err)?;
+        let mut value: serde_json::Value = serde_json::from_str(strip_bom(text)).map_err(json_err)?;
         let unsupported = take_unsupported_bundles(&mut value);
         let mut manifest: Manifest = serde_json::from_value(value).map_err(json_err)?;
         manifest.unsupported = unsupported;
@@ -100,7 +101,8 @@ impl Manifest {
         serde_json::to_string_pretty(self).expect("manifest serialization cannot fail")
     }
 
-    /// Structural validation: schema, unique ids per platform, hashes and safe paths.
+    /// Structural validation: schema, unique ids per platform, hashes, safe paths, and
+    /// one `toolchains/<name>` directory per bundle ([`check_bundle_targets`]).
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CoreError::UnsupportedSchema {
@@ -124,12 +126,19 @@ impl Manifest {
             if !is_safe_relative_path(&b.archive) {
                 return bad(format!("bundle '{}': unsafe archive path '{}'", b.id, b.archive));
             }
-            if !is_safe_relative_path(&b.target_subdir) {
-                return bad(format!("bundle '{}': unsafe target_subdir '{}'", b.id, b.target_subdir));
+            if let Err(e) = check_target_subdir(&b.target_subdir) {
+                return bad(format!("bundle '{}': {e}", b.id));
             }
             if let Some(tool) = b.tools.iter().find(|t| !is_safe_component(t)) {
                 return bad(format!("bundle '{}': invalid tool name '{tool}'", b.id));
             }
+        }
+        for platform in Platform::ALL {
+            check_bundle_targets(
+                self.bundles_for(platform)
+                    .map(|b| (b.id.as_str(), b.target_subdir.as_str())),
+            )
+            .map_err(CoreError::InvalidManifest)?;
         }
         Ok(())
     }
@@ -262,6 +271,49 @@ mod tests {
         let mut hash = m.clone();
         hash.bundles[0].sha256 = "xyz".into();
         assert!(hash.validate().is_err());
+    }
+
+    /// A bundle installed into `toolchains`, `backups` or another bundle's directory
+    /// would delete that directory on install.
+    #[test]
+    fn rejects_targets_outside_their_own_toolchains_dir() {
+        let m = Manifest::new(vec![
+            bundle("llvm", Platform::WindowsX86_64),
+            bundle("rust", Platform::WindowsX86_64),
+        ]);
+        m.validate().unwrap();
+        for target in [
+            "toolchains",
+            "backups",
+            "cargo-home",
+            "toolchains/llvm/sub",
+            "toolchains/.tmp-llvm",
+        ] {
+            let mut bad = m.clone();
+            bad.bundles[1].target_subdir = target.into();
+            let err = bad.validate().unwrap_err();
+            assert!(matches!(err, CoreError::InvalidManifest(_)), "{target}: {err}");
+        }
+        let mut shared = m.clone();
+        shared.bundles[1].target_subdir = r"Toolchains\LLVM".into();
+        let err = shared.validate().unwrap_err();
+        assert!(err.to_string().contains("same directory"), "{err}");
+
+        let mut case = m.clone();
+        case.bundles[1].id = "LLVM".into();
+        let err = case.validate().unwrap_err();
+        assert!(err.to_string().contains("case-insensitive"), "{err}");
+    }
+
+    #[test]
+    fn accepts_a_utf8_bom() {
+        let m = Manifest::new(vec![bundle("llvm", Platform::WindowsX86_64)]);
+        let parsed = Manifest::from_json_str(&format!("\u{feff}{}", m.to_json_pretty())).unwrap();
+        assert_eq!(parsed, m);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANIFEST_FILE);
+        std::fs::write(&path, format!("\u{feff}{}", m.to_json_pretty())).unwrap();
+        assert_eq!(Manifest::load(&path).unwrap(), m);
     }
 
     #[test]

@@ -190,6 +190,38 @@ fn truncated_archive_is_rejected() {
     assert!(entries(&tmp.path().join("home/toolchains")).is_empty());
 }
 
+/// With the manifest size known, an interrupted copy fails before decompression
+/// with a clear size mismatch, and nothing is created at the destination.
+#[test]
+fn truncated_archive_fails_fast_with_size_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (archive, sha, size) = sample_bundle(tmp.path());
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+    let dest = tmp.path().join("home/toolchains/sample");
+    let mut rec = Recorder::default();
+    let err = extract_bundle_streaming(
+        &ExtractRequest {
+            id: "sample",
+            archive: &archive,
+            expected_sha256: &sha,
+            expected_size: Some(size),
+            dest: &dest,
+        },
+        &mut rec,
+    )
+    .unwrap_err();
+    match err {
+        CoreError::SizeMismatch { expected, actual, .. } => {
+            assert_eq!(expected, size);
+            assert_eq!(actual, (bytes.len() / 2) as u64);
+        }
+        other => panic!("expected SizeMismatch, got {other}"),
+    }
+    assert!(rec.begins.is_empty(), "nothing was read");
+    assert!(!tmp.path().join("home").exists());
+}
+
 #[derive(Default)]
 struct Recorder {
     begins: Vec<(String, u64)>,
@@ -389,4 +421,118 @@ fn symlink_chains_in_any_archive_order() {
         "{:?}",
         report.warnings
     );
+}
+
+/// Tar stores link targets with `/`. When symlinks can be created (Developer Mode
+/// or admin), they must use `\` or Windows cannot resolve them; without that
+/// privilege the extractor copies the target instead. Either way the files read back.
+#[test]
+fn relative_symlinks_with_separators_resolve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("links.tar.zst");
+    let sha = hostile_tar_zst(
+        &archive,
+        &[
+            Raw::File(b"lib/real.txt", b"real"),
+            Raw::Symlink(b"bin/link.txt", b"../lib/real.txt"),
+            Raw::Symlink(b"bin/libdir", b"../lib"),
+        ],
+    );
+    let dest = tmp.path().join("home/toolchains/links");
+    extract_bundle_streaming(
+        &ExtractRequest {
+            id: "links",
+            archive: &archive,
+            expected_sha256: &sha,
+            expected_size: None,
+            dest: &dest,
+        },
+        &mut SilentProgress,
+    )
+    .unwrap();
+    assert_reads_through_links(&dest);
+}
+
+fn assert_reads_through_links(dest: &Path) {
+    assert_eq!(fs::read_to_string(dest.join("bin/link.txt")).unwrap(), "real");
+    assert_eq!(fs::read_to_string(dest.join("bin/libdir/real.txt")).unwrap(), "real");
+    assert_eq!(entries(&dest.join("bin/libdir")), vec!["real.txt"]);
+    for link in ["bin/link.txt", "bin/libdir"] {
+        let path = dest.join(link);
+        if fs::symlink_metadata(&path).unwrap().file_type().is_symlink() {
+            let target = fs::read_link(&path).unwrap();
+            assert!(
+                !target.to_string_lossy().contains('/'),
+                "{link} -> {}",
+                target.display()
+            );
+        }
+    }
+}
+
+/// End to end through the packer: links created with native `\` targets in the
+/// source tree survive pack + extract (only when this machine allows symlinks).
+#[test]
+fn packed_relative_symlinks_resolve_after_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    write(&src.join("lib/real.txt"), "real");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    let file_link = std::os::windows::fs::symlink_file(r"..\lib\real.txt", src.join("bin/link.txt"));
+    let dir_link = std::os::windows::fs::symlink_dir(r"..\lib", src.join("bin/libdir"));
+    if file_link.is_err() || dir_link.is_err() {
+        eprintln!("skipped: creating symlinks needs Developer Mode or admin rights");
+        return;
+    }
+    let archive = tmp.path().join("links.tar.zst");
+    let info = pack_dir_tar_zst(&src, &archive, 3).unwrap();
+    let dest = tmp.path().join("home/toolchains/links");
+    let report = extract_bundle_streaming(
+        &ExtractRequest {
+            id: "links",
+            archive: &archive,
+            expected_sha256: &info.sha256,
+            expected_size: Some(info.size_bytes),
+            dest: &dest,
+        },
+        &mut SilentProgress,
+    )
+    .unwrap();
+    assert_eq!(report.links, 2, "{report:?}");
+    assert_reads_through_links(&dest);
+}
+
+/// A junction (always absolute) or an escaping symlink would pass `pack` and
+/// `verify` but fail every install: the packer refuses it up front.
+#[test]
+fn pack_refuses_links_the_extractor_would_reject() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    write(&src.join("lib/real.txt"), "real");
+    // Junctions need no privilege.
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(src.join("libj"))
+        .arg(src.join("lib"))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed");
+    let archive = tmp.path().join("out/junction.tar.zst");
+    let err = pack_dir_tar_zst(&src, &archive, 3).unwrap_err();
+    assert!(matches!(err, CoreError::UnsafeLink { .. }), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("libj") && msg.contains("absolute"), "{msg}");
+    assert!(
+        entries(&tmp.path().join("out")).is_empty(),
+        "no archive or temp file left"
+    );
+
+    // An escaping relative symlink, when this machine allows creating one.
+    fs::remove_dir(src.join("libj")).unwrap();
+    if std::os::windows::fs::symlink_file(r"..\..\outside.txt", src.join("lib/escape.txt")).is_ok() {
+        let err = pack_dir_tar_zst(&src, &archive, 3).unwrap_err();
+        assert!(matches!(err, CoreError::UnsafeLink { .. }), "{err}");
+        assert!(err.to_string().contains("escape.txt"), "{err}");
+    }
 }
