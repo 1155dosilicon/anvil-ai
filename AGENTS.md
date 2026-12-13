@@ -51,7 +51,7 @@ $env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps; Remove-Item En
 
 ## Contexto e escopo
 
-O repositório inteiro passa de ~470 mil tokens (sem `.git` e `target/`); só `crates/` soma ~387 mil. Não varra o repo nem leia arquivos grandes inteiros sem necessidade — localize com `git grep -n`/glob, leia só os trechos relevantes e mantenha cada alteração escopada.
+O repositório inteiro tem ~420 mil tokens (sem `.git` e `target/`); só `crates/` soma ~387 mil. Não varra o repo nem leia arquivos grandes inteiros sem necessidade — localize com `git grep -n`/glob, leia só os trechos relevantes e mantenha cada alteração escopada.
 
 Ordem de grandeza por crate (linhas / ~tokens):
 
@@ -64,7 +64,7 @@ Ordem de grandeza por crate (linhas / ~tokens):
 | `anvil-agents` | ~3,9k linhas (~37k tok) | compacta |
 | `anvil-bundle` | ~2,9k linhas (~28k tok) | compacta |
 | `anvil-core` | ~2,9k linhas (~27k tok) | compacta |
-| `eval/` | ~6,7k linhas (~54k tok) | só quando a tarefa for o eval; nunca como contexto de código |
+| `eval/` | ~900 linhas (~11k tok) | harness reutilizável do eval de tools MCP; não roda no CI |
 
 Boas práticas para alterações:
 
