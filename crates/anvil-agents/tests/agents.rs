@@ -469,7 +469,7 @@ fn cursor_vscode_gemini_cli_windsurf_and_opencode_adapters() {
     let opencode_cfg = env.home().join(".config/opencode/opencode.json");
     write(
         &opencode_cfg,
-        r#"{"$schema":"https://opencode.ai/config.json","mcp":{"other":{"type":"local","command":["x"]}}}"#,
+        r#"{"$schema":"https://opencode.ai/config.json","mcp":{"servers":{"other":{"type":"local","command":["x"]}}}}"#,
     );
 
     // Antigravity must NOT be falsely detected by Gemini CLI's settings.json.
@@ -511,9 +511,12 @@ fn cursor_vscode_gemini_cli_windsurf_and_opencode_adapters() {
 
     let oc = read_json(&opencode_cfg);
     assert_eq!(oc["$schema"], "https://opencode.ai/config.json");
-    assert_eq!(oc["mcp"]["anvil"]["type"], "local");
-    assert_eq!(oc["mcp"]["anvil"]["command"], json!([env.exe(), "mcp"]));
-    assert_eq!(oc["mcp"]["anvil"]["environment"]["ANVIL_HOME"], env.install_dir());
+    assert_eq!(oc["mcp"]["servers"]["anvil"]["type"], "local");
+    assert_eq!(oc["mcp"]["servers"]["anvil"]["command"], json!([env.exe(), "mcp"]));
+    assert_eq!(
+        oc["mcp"]["servers"]["anvil"]["environment"]["ANVIL_HOME"],
+        env.install_dir()
+    );
 
     // Surgical removal leaves other servers & settings untouched.
     for id in [
@@ -537,8 +540,70 @@ fn cursor_vscode_gemini_cli_windsurf_and_opencode_adapters() {
     assert!(read_json(&vscode_mcp)["servers"].get("anvil").is_none());
     assert_eq!(read_json(&vscode_mcp)["servers"]["gh"]["command"], "gh");
     assert_eq!(read_json(&gemini_settings)["selectedAuthType"], "oauth");
-    assert!(read_json(&opencode_cfg)["mcp"].get("anvil").is_none());
-    assert_eq!(read_json(&opencode_cfg)["mcp"]["other"]["command"], json!(["x"]));
+    assert!(read_json(&opencode_cfg)["mcp"]["servers"].get("anvil").is_none());
+    assert_eq!(
+        read_json(&opencode_cfg)["mcp"]["servers"]["other"]["command"],
+        json!(["x"])
+    );
+}
+
+#[test]
+fn uninstalled_vscode_with_leftover_copilot_skills_is_not_detected() {
+    let env = Env::new();
+    let user_dir = env.ctx.paths.vscode_user_dir();
+    fs::create_dir_all(&user_dir).unwrap();
+    let rep = setup_agent(&env.ctx, AgentId::VsCode, DEFAULT);
+    assert!(rep.ok, "{:?}", rep.errors);
+    assert!(env.home().join(".copilot/skills/anvil-toolkit/SKILL.md").is_file());
+    assert!(!env.home().join(".copilot/mcp-config.json").exists());
+
+    // User uninstalls VS Code (removes %APPDATA%\Code\User); Anvil's ~/.copilot/skills/ remains.
+    fs::remove_dir_all(&user_dir).unwrap();
+    assert!(
+        !env.ctx.is_detected(AgentId::VsCode),
+        "leftover ~/.copilot/skills alone must not detect VS Code / Copilot CLI"
+    );
+}
+
+#[test]
+fn opencode_v2_adapter_detect_setup_and_remove() {
+    let env = Env::new();
+    write(&env.ctx.anvil_exe().unwrap(), "stub");
+    let opencode_cfg = env.home().join(".config/opencode/opencode.json");
+    write(
+        &opencode_cfg,
+        r#"{"$schema":"https://opencode.ai/config.json","mcp":{"servers":{"brave":{"type":"local","command":["npx"]}}}}"#,
+    );
+
+    assert!(env.ctx.is_detected(AgentId::OpenCode));
+    let rep = setup_agent(&env.ctx, AgentId::OpenCode, DEFAULT);
+    assert!(rep.ok, "{:?}", rep.errors);
+    let status = detect_agent(&env.ctx, AgentId::OpenCode);
+    assert!(status.configured, "{status:?}");
+    assert!(status.problems().is_empty(), "{:?}", status.problems());
+    assert!(!setup_agent(&env.ctx, AgentId::OpenCode, DEFAULT).changed());
+
+    let oc = read_json(&opencode_cfg);
+    assert!(oc["mcp"].get("anvil").is_none());
+    assert_eq!(oc["mcp"]["servers"]["brave"]["command"], json!(["npx"]));
+    assert_eq!(oc["mcp"]["servers"]["anvil"]["type"], "local");
+    assert_eq!(oc["mcp"]["servers"]["anvil"]["command"], json!([env.exe(), "mcp"]));
+    assert_eq!(
+        oc["mcp"]["servers"]["anvil"]["environment"]["ANVIL_HOME"],
+        env.install_dir()
+    );
+
+    let rem = remove_agent(
+        &env.ctx,
+        AgentId::OpenCode,
+        RemoveOptions {
+            only_this_install: true,
+        },
+    );
+    assert!(rem.ok, "{:?}", rem.errors);
+    let after = read_json(&opencode_cfg);
+    assert!(after["mcp"]["servers"].get("anvil").is_none());
+    assert_eq!(after["mcp"]["servers"]["brave"]["command"], json!(["npx"]));
 }
 
 #[test]

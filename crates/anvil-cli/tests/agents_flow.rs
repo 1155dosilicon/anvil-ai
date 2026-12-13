@@ -283,9 +283,15 @@ fn install_configures_agents_and_uninstall_cleans_up_surgically() {
         .args(["agents", "print-config", "--format", "opencode", "--dest"])
         .arg(&home));
     let snippet: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(snippet["mcp"]["anvil"]["type"], "local");
-    assert_eq!(snippet["mcp"]["anvil"]["command"], json!([exe.as_str(), "mcp"]));
-    assert_eq!(snippet["mcp"]["anvil"]["environment"]["ANVIL_HOME"], home_str.as_str());
+    assert_eq!(snippet["mcp"]["servers"]["anvil"]["type"], "local");
+    assert_eq!(
+        snippet["mcp"]["servers"]["anvil"]["command"],
+        json!([exe.as_str(), "mcp"])
+    );
+    assert_eq!(
+        snippet["mcp"]["servers"]["anvil"]["environment"]["ANVIL_HOME"],
+        home_str.as_str()
+    );
 
     // --- idempotent re-install ---------------------------------------------------
     let before = fs::read_to_string(&agents.codex_config).unwrap();
@@ -476,4 +482,68 @@ fn corrupt_agent_config_does_not_break_install() {
     let doc = json(&out);
     assert!(doc["agents"].is_null());
     assert_eq!(fs::read_to_string(&config).unwrap(), "{ this is not json");
+}
+
+#[test]
+fn uninstalled_recorded_agent_is_pruned_and_silent_in_doctor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let usb = fake_usb(tmp.path());
+    let home = tmp.path().join("home");
+    let sandbox = tmp.path().join("sandbox");
+    let kiro_dir = sandbox.join("home/.kiro");
+    let codex_cfg = sandbox.join("home/.codex/config.toml");
+    fs::create_dir_all(&kiro_dir).unwrap();
+    write(&codex_cfg, "model = \"o3\"\n");
+
+    let out = run(anvil(&sandbox)
+        .arg("install")
+        .arg("--from")
+        .arg(&usb.root)
+        .arg("--dest")
+        .arg(&home)
+        .args(["--yes", "--json", "--skip-env"]));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["configured_agents"], json!(["codex", "kiro-cli"]));
+
+    // User uninstalls Kiro CLI (removes ~/.kiro). Doctor must not warn about it.
+    fs::remove_dir_all(&kiro_dir).unwrap();
+    let doc = json(&run(anvil(&sandbox).args(["doctor", "--json", "--dest"]).arg(&home)));
+    assert!(
+        !doc["warnings"].to_string().contains("kiro-cli"),
+        "undetected kiro-cli must not produce a warning: {doc:#}"
+    );
+
+    // Subsequent `agents setup` prunes the vanished agent from state.json.
+    let out = run(anvil(&sandbox)
+        .args(["agents", "setup", "--yes", "--json", "--dest"])
+        .arg(&home));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["configured_agents"], json!(["codex"]));
+
+    // `--only` setup must not prune unrelated agents configured under another env override.
+    let cursor_dir = sandbox.join("home/.cursor");
+    fs::create_dir_all(&cursor_dir).unwrap();
+    fs::remove_dir_all(sandbox.join("home/.codex")).unwrap();
+    let out = run(anvil(&sandbox)
+        .args(["agents", "setup", "--only", "cursor", "--yes", "--json", "--dest"])
+        .arg(&home));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["configured_agents"], json!(["codex", "cursor"]));
+
+    // Removing an agent with `--dest` forgets it from this install's state.json even when
+    // another installation owns the current entry on disk.
+    let other = tmp.path().join("other");
+    let out = run(anvil(&sandbox)
+        .arg("install")
+        .arg("--from")
+        .arg(&usb.root)
+        .arg("--dest")
+        .arg(&other)
+        .args(["--yes", "--json", "--skip-env"]));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(anvil(&sandbox)
+        .args(["agents", "remove", "--only", "cursor", "--yes", "--json", "--dest"])
+        .arg(&home));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["configured_agents"], json!(["codex"]));
 }

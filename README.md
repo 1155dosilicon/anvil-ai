@@ -102,7 +102,7 @@ templates/          # AGENTS.md, START_HERE.md, install.ps1 para a raiz do USB
 | **VS Code / GitHub Copilot** | `%APPDATA%\Code\User\mcp.json` (`servers`, `type: "stdio"`) + `%USERPROFILE%\.copilot\mcp-config.json` (se existir) | Pasta em `%USERPROFILE%\.copilot\skills\<nome>\SKILL.md` (+ `%USERPROFILE%\.agents\skills\` se existir) | Suporta o esquema nativo `servers` do VS Code e `$COPILOT_HOME`. |
 | **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | Pasta em `%USERPROFILE%\.gemini\skills\<nome>\SKILL.md` | Detectado por `settings.json`/`skills` (não confunde com Antigravity). |
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | Pasta em `%USERPROFILE%\.codeium\windsurf\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.codeium\windsurf`. |
-| **OpenCode** | `%USERPROFILE%\.config\opencode\opencode.json` (`mcp`, `type: "local"`, `environment`) | Pasta em `%USERPROFILE%\.config\opencode\skills\<nome>\SKILL.md` | Suporta `$XDG_CONFIG_HOME` e preserva `$schema`/demais chaves. |
+| **OpenCode** | `%USERPROFILE%\.config\opencode\opencode.json` (`mcp.servers`, `type: "local"`, `environment`) | Pasta em `%USERPROFILE%\.config\opencode\skills\<nome>\SKILL.md` | Suporta `$XDG_CONFIG_HOME` e preserva `$schema`/demais chaves. |
 | **Kiro CLI** | `%USERPROFILE%\.kiro\settings\mcp.json` | Pasta em `%USERPROFILE%\.kiro\skills\<nome>\SKILL.md` | Detectado por `%USERPROFILE%\.kiro` (pasta compartilhada pelo Kiro CLI e pela Kiro IDE: os dois leem este `mcp.json` e estas skills); preserva os demais MCPs e chaves. |
 | **Qualquer outro cliente / modelo aberto** | `anvil agents print-config --format json\|toml\|vscode\|opencode` | `anvil skills list/read` ou tools MCP `guide_list`/`guide_read` | Basta ler `AGENTS.md` na raiz do USB. |
 

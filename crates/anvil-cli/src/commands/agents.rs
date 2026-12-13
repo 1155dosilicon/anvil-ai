@@ -91,25 +91,34 @@ pub fn run_setup(ctx: &AgentContext, selection: Selection, opts: SetupOptions) -
 }
 
 /// Record successfully configured agents in `state.configured_agents`.
-/// Ids of agents this version no longer supports (e.g. `siliconflower`) are dropped.
-pub fn record_setup(state: &mut InstallState, reports: &[AgentReport]) {
+/// Drops agents this version no longer supports (e.g. `siliconflower`).
+/// When `prune_undetected` is true (full/auto setup), also drops previously
+/// recorded agents that are no longer detected on disk.
+pub fn record_setup(state: &mut InstallState, ctx: &AgentContext, reports: &[AgentReport], prune_undetected: bool) {
     for r in reports.iter().filter(|r| r.ok && r.mcp_configured()) {
         let id = r.id.as_str().to_string();
         if !state.configured_agents.contains(&id) {
             state.configured_agents.push(id);
         }
     }
-    state.configured_agents.retain(|a| is_known_agent(a));
+    state.configured_agents.retain(|a| {
+        if !is_known_agent(a) {
+            return false;
+        }
+        if !prune_undetected {
+            return true;
+        }
+        a.parse::<AgentId>()
+            .is_ok_and(|id| ctx.is_detected(id) || reports.iter().any(|r| r.id == id && r.ok && r.mcp_configured()))
+    });
     state.configured_agents.sort();
 }
 
-/// Forget agents from which anvil was cleanly removed (an entry of another
-/// installation that was kept means anvil is still registered there).
+/// Forget agents from which this installation was cleanly removed (including when
+/// another installation owns the current entry, since this installation is no longer
+/// registered there).
 pub fn record_removal(state: &mut InstallState, reports: &[AgentReport]) {
-    for r in reports
-        .iter()
-        .filter(|r| r.ok && r.mcp.iter().all(|m| !(m.action == Action::Kept && m.other_install)))
-    {
+    for r in reports.iter().filter(|r| r.ok) {
         state.configured_agents.retain(|a| a != r.id.as_str());
     }
     state.configured_agents.retain(|a| is_known_agent(a));
@@ -218,8 +227,9 @@ fn setup(args: &AgentsSetupArgs) -> Result<Outcome> {
         skip_skills: args.skip_skills,
         skip_mcp: false,
     };
+    let prune_undetected = !matches!(selection, Selection::Only(_));
     let run = run_setup(&ctx, selection, opts);
-    let configured = update_state(&ctx.layout, |s| record_setup(s, &run.reports))?;
+    let configured = update_state(&ctx.layout, |s| record_setup(s, &ctx, &run.reports, prune_undetected))?;
     let human = render_reports(&run);
     let mut doc = json!({
         "ok": run.ok(),

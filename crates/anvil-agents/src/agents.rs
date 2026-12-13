@@ -126,6 +126,26 @@ enum Condition {
     DirExists,
 }
 
+/// True when `~/.copilot` indicates Copilot CLI is installed: either an empty
+/// `~/.copilot` dir, or one containing files/dirs other than `skills/` (which
+/// VS Code shares and Anvil creates even on VS Code-only machines).
+fn copilot_dir_detected(copilot: &Path) -> bool {
+    if copilot.join("mcp-config.json").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(copilot) else {
+        return false;
+    };
+    let mut any = false;
+    for e in entries.flatten() {
+        any = true;
+        if !e.file_name().to_string_lossy().eq_ignore_ascii_case("skills") {
+            return true;
+        }
+    }
+    !any
+}
+
 /// True when `~/.copilot` contains Copilot CLI state (not just `skills/`, which VS Code
 /// shares and Anvil creates even on VS Code-only machines).
 fn copilot_cli_present(copilot: &Path) -> bool {
@@ -269,7 +289,8 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
             let user = paths.vscode_user_dir();
             let copilot = paths.copilot_dir();
             let shared = paths.shared_agents_dir();
-            let copilot_only = !user.is_dir() && copilot.is_dir();
+            let has_copilot = copilot_dir_detected(&copilot);
+            let copilot_only = !user.is_dir() && has_copilot;
             let copilot_mcp_cond = if copilot_only {
                 Condition::Always
             } else if copilot_cli_present(&copilot) {
@@ -277,8 +298,12 @@ fn spec(paths: &AgentPaths, id: AgentId) -> AgentSpec {
             } else {
                 Condition::FileExistsOrForced
             };
+            let mut detect = vec![user.clone()];
+            if has_copilot {
+                detect.push(copilot.clone());
+            }
             AgentSpec {
-                detect: vec![user.clone(), copilot.clone()],
+                detect,
                 mcp: vec![
                     json_with(
                         "user",

@@ -253,7 +253,7 @@ pub fn run(args: &InstallArgs) -> Result<Outcome> {
                         ..SetupOptions::default()
                     },
                 );
-                agents::record_setup(&mut state, &run.reports);
+                agents::record_setup(&mut state, &ctx, &run.reports, true);
                 warnings.extend(run.warnings.iter().cloned());
                 Some(run)
             }

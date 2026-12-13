@@ -18,6 +18,7 @@ pub const SERVER_KEY: &str = "anvil";
 pub const JSON_SERVERS_KEY: &str = "mcpServers";
 pub const VSCODE_SERVERS_KEY: &str = "servers";
 pub const OPENCODE_SERVERS_KEY: &str = "mcp";
+pub const OPENCODE_NESTED_SERVERS_KEY: &str = "servers";
 pub const TOML_SERVERS_KEY: &str = "mcp_servers";
 
 /// Shape of a JSON MCP configuration document.
@@ -28,7 +29,7 @@ pub enum JsonLayout {
     McpServers,
     /// VS Code `{ "servers": { "anvil": { "type": "stdio", "command": "...", "args": [...], "env": {...} } } }`.
     Servers,
-    /// OpenCode `{ "mcp": { "anvil": { "type": "local", "command": ["...", "mcp"], "environment": {...} } } }`.
+    /// OpenCode `{ "mcp": { "servers": { "anvil": { "type": "local", "command": ["...", "mcp"], "environment": {...} } } } }`.
     OpenCode,
     /// GitHub Copilot CLI `~/.copilot/mcp-config.json`:
     /// `{ "mcpServers": { "anvil": { "type": "local", "command": "...", "args": [...], "env": {...}, "tools": ["*"] } } }`.
@@ -224,17 +225,15 @@ pub fn json_upsert(path: &Path, text: Option<&str>, entry: &McpEntry) -> Result<
     json_upsert_with_layout(path, text, entry, JsonLayout::McpServers)
 }
 
-/// Insert or update `<servers_key>.anvil` using the given [`JsonLayout`].
-pub fn json_upsert_with_layout(path: &Path, text: Option<&str>, entry: &McpEntry, layout: JsonLayout) -> Result<Edit> {
-    let servers_key = layout.servers_key();
-    let env_key = layout.env_key();
-    let original = parse_json_root(path, text, layout)?;
-    let mut root = original.clone();
-    let servers = root.entry(servers_key).or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(servers) = servers else {
-        return Err(structure(path, format!("`{servers_key}` is not an object")));
-    };
-    let desired = entry.to_layout_json(layout);
+fn extract_command(entry: &Value) -> String {
+    match entry.get("command") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr.first().and_then(Value::as_str).unwrap_or_default().to_string(),
+        _ => String::new(),
+    }
+}
+
+fn upsert_server_entry(servers: &mut Map<String, Value>, desired: Value, env_key: &str, layout: JsonLayout) {
     match servers.get_mut(SERVER_KEY) {
         Some(Value::Object(existing)) => {
             for (k, v) in desired.as_object().expect("entry is an object") {
@@ -268,6 +267,39 @@ pub fn json_upsert_with_layout(path: &Path, text: Option<&str>, entry: &McpEntry
             servers.insert(SERVER_KEY.into(), desired);
         }
     }
+}
+
+/// Insert or update `<servers_key>.anvil` using the given [`JsonLayout`].
+pub fn json_upsert_with_layout(path: &Path, text: Option<&str>, entry: &McpEntry, layout: JsonLayout) -> Result<Edit> {
+    let servers_key = layout.servers_key();
+    let env_key = layout.env_key();
+    let original = parse_json_root(path, text, layout)?;
+    let mut root = original.clone();
+    let desired = entry.to_layout_json(layout);
+    if layout == JsonLayout::OpenCode {
+        let mcp = root
+            .entry(OPENCODE_SERVERS_KEY)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(mcp) = mcp else {
+            return Err(structure(path, format!("`{OPENCODE_SERVERS_KEY}` is not an object")));
+        };
+        let servers = mcp
+            .entry(OPENCODE_NESTED_SERVERS_KEY)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(servers) = servers else {
+            return Err(structure(
+                path,
+                format!("`{OPENCODE_SERVERS_KEY}.{OPENCODE_NESTED_SERVERS_KEY}` is not an object"),
+            ));
+        };
+        upsert_server_entry(servers, desired, env_key, layout);
+    } else {
+        let servers = root.entry(servers_key).or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(servers) = servers else {
+            return Err(structure(path, format!("`{servers_key}` is not an object")));
+        };
+        upsert_server_entry(servers, desired, env_key, layout);
+    }
     let changed = text.is_none_or(|t| t.trim().is_empty()) || root != original;
     Ok(changed.then(|| render_json(root)))
 }
@@ -281,10 +313,27 @@ pub fn json_remove(path: &Path, text: &str) -> Result<Edit> {
 pub fn json_remove_with_layout(path: &Path, text: &str, layout: JsonLayout) -> Result<Edit> {
     let servers_key = layout.servers_key();
     let mut root = parse_json_root(path, Some(text), layout)?;
-    let removed = match root.get_mut(servers_key) {
-        Some(Value::Object(servers)) => servers.shift_remove(SERVER_KEY).is_some(),
-        Some(_) => return Err(structure(path, format!("`{servers_key}` is not an object"))),
-        None => false,
+    let removed = if layout == JsonLayout::OpenCode {
+        match root.get_mut(OPENCODE_SERVERS_KEY) {
+            Some(Value::Object(mcp)) => match mcp.get_mut(OPENCODE_NESTED_SERVERS_KEY) {
+                Some(Value::Object(servers)) => servers.shift_remove(SERVER_KEY).is_some(),
+                Some(_) => {
+                    return Err(structure(
+                        path,
+                        format!("`{OPENCODE_SERVERS_KEY}.{OPENCODE_NESTED_SERVERS_KEY}` is not an object"),
+                    ))
+                }
+                None => false,
+            },
+            Some(_) => return Err(structure(path, format!("`{OPENCODE_SERVERS_KEY}` is not an object"))),
+            None => false,
+        }
+    } else {
+        match root.get_mut(servers_key) {
+            Some(Value::Object(servers)) => servers.shift_remove(SERVER_KEY).is_some(),
+            Some(_) => return Err(structure(path, format!("`{servers_key}` is not an object"))),
+            None => false,
+        }
     };
     Ok(removed.then(|| render_json(root)))
 }
@@ -298,16 +347,30 @@ pub fn json_inspect(path: &Path, text: &str) -> Result<Option<String>> {
 pub fn json_inspect_with_layout(path: &Path, text: &str, layout: JsonLayout) -> Result<Option<String>> {
     let servers_key = layout.servers_key();
     let root = parse_json_root(path, Some(text), layout)?;
+    if layout == JsonLayout::OpenCode {
+        let mcp = match root.get(OPENCODE_SERVERS_KEY) {
+            None => return Ok(None),
+            Some(Value::Object(mcp)) => mcp,
+            Some(_) => return Err(structure(path, format!("`{OPENCODE_SERVERS_KEY}` is not an object"))),
+        };
+        let servers = match mcp.get(OPENCODE_NESTED_SERVERS_KEY) {
+            None => return Ok(None),
+            Some(Value::Object(servers)) => servers,
+            Some(_) => {
+                return Err(structure(
+                    path,
+                    format!("`{OPENCODE_SERVERS_KEY}.{OPENCODE_NESTED_SERVERS_KEY}` is not an object"),
+                ))
+            }
+        };
+        return Ok(servers.get(SERVER_KEY).map(extract_command));
+    }
     let servers = match root.get(servers_key) {
         None => return Ok(None),
         Some(Value::Object(servers)) => servers,
         Some(_) => return Err(structure(path, format!("`{servers_key}` is not an object"))),
     };
-    Ok(servers.get(SERVER_KEY).map(|e| match e.get("command") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(arr)) => arr.first().and_then(Value::as_str).unwrap_or_default().to_string(),
-        _ => String::new(),
-    }))
+    Ok(servers.get(SERVER_KEY).map(extract_command))
 }
 
 // ---------------------------------------------------------------------------
@@ -471,7 +534,7 @@ pub fn generic_snippet(format: ConfigFormat, entry: &McpEntry) -> String {
     generic_snippet_with_layout(format, JsonLayout::McpServers, entry)
 }
 
-/// Stand-alone snippet using a specific [`JsonLayout`] (e.g. VS Code `servers` or OpenCode `mcp`).
+/// Stand-alone snippet using a specific [`JsonLayout`] (e.g. VS Code `servers` or OpenCode `mcp.servers`).
 pub fn generic_snippet_with_layout(format: ConfigFormat, layout: JsonLayout, entry: &McpEntry) -> String {
     match format {
         ConfigFormat::Json => {
@@ -483,7 +546,13 @@ pub fn generic_snippet_with_layout(format: ConfigFormat, layout: JsonLayout, ent
             };
             servers.insert(SERVER_KEY.into(), rendered);
             let mut root = Map::new();
-            root.insert(layout.servers_key().into(), Value::Object(servers));
+            if layout == JsonLayout::OpenCode {
+                let mut mcp = Map::new();
+                mcp.insert(OPENCODE_NESTED_SERVERS_KEY.into(), Value::Object(servers));
+                root.insert(OPENCODE_SERVERS_KEY.into(), Value::Object(mcp));
+            } else {
+                root.insert(layout.servers_key().into(), Value::Object(servers));
+            }
             render_json(root)
         }
         ConfigFormat::Toml => toml_upsert(Path::new("snippet.toml"), None, entry)
@@ -742,18 +811,19 @@ model = "mini"
         assert!(v["servers"].get("anvil").is_none());
         assert_eq!(v["servers"]["other"]["command"], "x");
 
-        // OpenCode uses `mcp` + `type: "local"` + `command: [...]` + `environment`.
-        let orig_oc = r#"{"$schema": "https://opencode.ai/config.json", "mcp": {"anvil": {"type": "local", "command": ["/old", "mcp"], "enabled": false, "environment": {"EXTRA": "1"}}}}"#;
+        // OpenCode uses `mcp.servers` + `type: "local"` + `command: [...]` + `environment`.
+        let orig_oc = r#"{"$schema": "https://opencode.ai/config.json", "mcp": {"enabled": true, "servers": {"anvil": {"type": "local", "command": ["/old", "mcp"], "enabled": false, "environment": {"EXTRA": "1"}}}}}"#;
         let updated_oc = json_upsert_with_layout(p(), Some(orig_oc), &entry, JsonLayout::OpenCode)
             .unwrap()
             .unwrap();
         let v: Value = serde_json::from_str(&updated_oc).unwrap();
         assert_eq!(v["$schema"], "https://opencode.ai/config.json");
-        assert_eq!(v["mcp"]["anvil"]["type"], "local");
-        assert_eq!(v["mcp"]["anvil"]["enabled"], false);
-        assert_eq!(v["mcp"]["anvil"]["command"], serde_json::json!([EXE, "mcp"]));
-        assert_eq!(v["mcp"]["anvil"]["environment"]["EXTRA"], "1");
-        assert_eq!(v["mcp"]["anvil"]["environment"]["ANVIL_HOME"], r"C:\anvil");
+        assert_eq!(v["mcp"]["enabled"], true);
+        assert_eq!(v["mcp"]["servers"]["anvil"]["type"], "local");
+        assert_eq!(v["mcp"]["servers"]["anvil"]["enabled"], false);
+        assert_eq!(v["mcp"]["servers"]["anvil"]["command"], serde_json::json!([EXE, "mcp"]));
+        assert_eq!(v["mcp"]["servers"]["anvil"]["environment"]["EXTRA"], "1");
+        assert_eq!(v["mcp"]["servers"]["anvil"]["environment"]["ANVIL_HOME"], r"C:\anvil");
         assert_eq!(
             json_inspect_with_layout(p(), &updated_oc, JsonLayout::OpenCode)
                 .unwrap()
@@ -768,8 +838,76 @@ model = "mini"
             .unwrap()
             .unwrap();
         let v: Value = serde_json::from_str(&removed_oc).unwrap();
-        assert!(v["mcp"].get("anvil").is_none());
+        assert!(v["mcp"]["servers"].get("anvil").is_none());
+        assert_eq!(v["mcp"]["enabled"], true);
         assert_eq!(v["$schema"], "https://opencode.ai/config.json");
+    }
+
+    #[test]
+    fn opencode_servers_round_trip() {
+        let entry = McpEntry::new(EXE).with_env("ANVIL_HOME", r"C:\anvil");
+
+        // Fresh document and print-config emit OpenCode `mcp.servers.anvil`.
+        let fresh = json_upsert_with_layout(p(), None, &entry, JsonLayout::OpenCode)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(v["mcp"]["servers"]["anvil"]["type"], "local");
+        assert_eq!(v["mcp"]["servers"]["anvil"]["command"], serde_json::json!([EXE, "mcp"]));
+        assert_eq!(v["mcp"]["servers"]["anvil"]["environment"]["ANVIL_HOME"], r"C:\anvil");
+        assert!(v["mcp"].get("anvil").is_none());
+        assert_eq!(
+            json_inspect_with_layout(p(), &fresh, JsonLayout::OpenCode)
+                .unwrap()
+                .as_deref(),
+            Some(EXE)
+        );
+        assert_eq!(
+            json_upsert_with_layout(p(), Some(&fresh), &entry, JsonLayout::OpenCode).unwrap(),
+            None
+        );
+
+        let snippet: Value = serde_json::from_str(&generic_snippet_with_layout(
+            ConfigFormat::Json,
+            JsonLayout::OpenCode,
+            &entry,
+        ))
+        .unwrap();
+        assert_eq!(snippet["mcp"]["servers"]["anvil"]["type"], "local");
+        assert_eq!(
+            snippet["mcp"]["servers"]["anvil"]["command"],
+            serde_json::json!([EXE, "mcp"])
+        );
+
+        // Existing `mcp.servers` keeps sibling servers, top-level keys, and extra fields on `anvil`.
+        let orig = r#"{"$schema": "https://opencode.ai/config.json", "mcp": {"timeout": 5000, "servers": {"brave": {"type": "local", "command": ["npx"]}, "anvil": {"type": "local", "command": ["/old", "mcp"], "disabled": true, "environment": {"EXTRA": "1"}}}}}"#;
+        let updated = json_upsert_with_layout(p(), Some(orig), &entry, JsonLayout::OpenCode)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(v["mcp"]["timeout"], 5000);
+        assert_eq!(v["mcp"]["servers"]["brave"]["command"], serde_json::json!(["npx"]));
+        assert_eq!(v["mcp"]["servers"]["anvil"]["disabled"], true);
+        assert_eq!(v["mcp"]["servers"]["anvil"]["command"], serde_json::json!([EXE, "mcp"]));
+        assert_eq!(v["mcp"]["servers"]["anvil"]["environment"]["EXTRA"], "1");
+        assert_eq!(v["mcp"]["servers"]["anvil"]["environment"]["ANVIL_HOME"], r"C:\anvil");
+
+        // Removal removes `mcp.servers.anvil` only.
+        let removed = json_remove_with_layout(p(), &updated, JsonLayout::OpenCode)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&removed).unwrap();
+        assert!(v["mcp"]["servers"].get("anvil").is_none());
+        assert_eq!(v["mcp"]["servers"]["brave"]["command"], serde_json::json!(["npx"]));
+
+        // Scalar keys under `mcp` (like `enabled: true`) still create `mcp.servers.anvil`.
+        let scalar = r#"{"mcp": {"enabled": true}}"#;
+        let with_servers = json_upsert_with_layout(p(), Some(scalar), &entry, JsonLayout::OpenCode)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&with_servers).unwrap();
+        assert_eq!(v["mcp"]["enabled"], true);
+        assert_eq!(v["mcp"]["servers"]["anvil"]["command"], serde_json::json!([EXE, "mcp"]));
     }
 
     #[test]

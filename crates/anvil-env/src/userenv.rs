@@ -117,9 +117,25 @@ pub fn register_uninstall_entry(mode: &EnvMode, layout: &InstallLayout, version:
     Ok(())
 }
 
-/// Remove Anvil from Windows "Programs and Features" / "Installed Apps" (HKCU).
+fn normalize_install_location(path: &str) -> String {
+    let s = path.trim().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if stripped.len() == 3 && stripped.as_bytes()[1] == b':' && stripped.ends_with('\\') {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    }
+}
+
+fn uninstall_entry_matches(recorded: &str, layout: &InstallLayout) -> bool {
+    let want = layout.root().display().to_string();
+    normalize_install_location(recorded) == normalize_install_location(&want)
+}
+
+/// Remove Anvil from Windows "Programs and Features" / "Installed Apps" (HKCU)
+/// only when it points to `layout` (or has no `InstallLocation`).
 /// No-op in [`EnvMode::Sandbox`].
-pub fn unregister_uninstall_entry(mode: &EnvMode) -> Result<()> {
+pub fn unregister_uninstall_entry(mode: &EnvMode, layout: &InstallLayout) -> Result<()> {
     if mode.is_sandbox() {
         return Ok(());
     }
@@ -130,6 +146,22 @@ pub fn unregister_uninstall_entry(mode: &EnvMode) -> Result<()> {
         use winreg::RegKey;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        match hkcu.open_subkey(UNINSTALL_SUBKEY) {
+            Ok(key) => {
+                if let Ok(recorded) = key.get_value::<String, _>("InstallLocation") {
+                    if !recorded.trim().is_empty() && !uninstall_entry_matches(&recorded, layout) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(EnvError::Registry {
+                    context: "open HKCU Uninstall\\Anvil".to_string(),
+                    source: e,
+                });
+            }
+        }
         if let Err(e) = hkcu.delete_subkey_all(UNINSTALL_SUBKEY) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(EnvError::Registry {
@@ -138,6 +170,10 @@ pub fn unregister_uninstall_entry(mode: &EnvMode) -> Result<()> {
                 });
             }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = layout;
     }
     Ok(())
 }
@@ -587,5 +623,20 @@ mod tests {
     fn sandbox_mode_from_env_var_value() {
         assert!(EnvMode::Sandbox(PathBuf::from("x")).is_sandbox());
         assert!(!EnvMode::Real.is_sandbox());
+    }
+
+    #[test]
+    fn uninstall_entry_matching_ignores_case_and_trailing_slash() {
+        let primary = InstallLayout::new(PathBuf::from(r"C:\Users\Eli\AppData\Local\anvil"));
+        let secondary = InstallLayout::new(PathBuf::from(r"D:\anvil-test"));
+        assert!(uninstall_entry_matches(r"c:\users\eli\appdata\local\anvil\", &primary));
+        assert!(uninstall_entry_matches(
+            r"\\?\C:\Users\Eli\AppData\Local\anvil",
+            &primary
+        ));
+        assert!(!uninstall_entry_matches(
+            r"C:\Users\Eli\AppData\Local\anvil",
+            &secondary
+        ));
     }
 }

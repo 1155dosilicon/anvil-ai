@@ -48,7 +48,7 @@ pub fn run(args: &UninstallArgs) -> Result<Outcome> {
     let env_change = if args.keep_env {
         None
     } else {
-        if let Err(e) = unregister_uninstall_entry(&env_mode) {
+        if let Err(e) = unregister_uninstall_entry(&env_mode, &layout) {
             warnings.push(format!("could not remove Programs and Features entry: {e}"));
         }
         Some(remove_user_env(&env_mode, &layout)?)
@@ -75,7 +75,7 @@ pub fn run(args: &UninstallArgs) -> Result<Outcome> {
         "agents": agents.as_ref().map(|reports| json!({
             "ok": agents_ok,
             "agents": reports,
-            "backups_dir": &backups_dir,
+            "backups_dir": backups_present.then_some(&backups_dir),
         })),
         "backups_dir": backups_present.then_some(&backups_dir),
         "install_backups": kept_backups,

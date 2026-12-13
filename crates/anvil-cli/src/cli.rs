@@ -261,7 +261,7 @@ pub struct PrintConfigArgs {
     /// Install directory whose `bin/anvil` the snippet should use.
     #[arg(long, value_name = "DIR")]
     pub dest: Option<PathBuf>,
-    /// `json` (`mcpServers`), `toml` (`mcp_servers`, Codex), `vscode` (`servers`), or `opencode` (`mcp`).
+    /// `json` (`mcpServers`), `toml` (`mcp_servers`, Codex), `vscode` (`servers`), or `opencode` (`mcp.servers`).
     #[arg(long, value_enum, default_value_t = ConfigFormatArg::Json)]
     pub format: ConfigFormatArg,
 }

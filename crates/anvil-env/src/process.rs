@@ -99,57 +99,108 @@ pub fn kill_tree(child: &mut Child) -> io::Result<()> {
     }
 }
 
-/// A Job Object holding a child and every process it starts.
+/// A Windows Job Object holding a child and every process it starts.
 ///
 /// `taskkill /T` only follows live parent links: a grandchild whose parent already
 /// exited (an orphan) survives it, and agents running programs in a loop pile them up.
-/// Terminating the job reaches the orphans too. The job has no kill-on-close limit, so
-/// processes a program deliberately leaves running after a *normal* exit are kept.
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+/// Terminating the job reaches the orphans too. The job starts with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`:
+/// - `BREAKAWAY_OK` keeps `CREATE_BREAKAWAY_FROM_JOB` working for tools that spawn
+///   detached helpers;
+/// - `KILL_ON_JOB_CLOSE` kills the whole tree if Anvil itself is forcefully terminated;
+/// - [`ChildJob::release`] lifts `KILL_ON_JOB_CLOSE` after a *normal* exit so processes
+///   a program deliberately left running survive.
+pub struct ChildJob(windows_sys::Win32::Foundation::HANDLE);
 
-impl Job {
+// SAFETY: Win32 kernel object handles are process-wide and safe to move or share across
+// threads; `CloseHandle` is called at most once when `ChildJob` is consumed or dropped.
+unsafe impl Send for ChildJob {}
+unsafe impl Sync for ChildJob {}
+
+impl ChildJob {
+    fn set_limits(job: windows_sys::Win32::Foundation::HANDLE, flags: u32) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid (plain integers);
+        // the pointer and size describe that local for the duration of the call.
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = flags;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        }
+    }
+
     /// `None` if the job cannot be created or the child cannot join it (the caller then
-    /// falls back to [`kill_tree`]). The child is assigned right after `spawn`, before
-    /// its loader has finished, so nothing it starts escapes in practice.
-    fn for_child(child: &Child) -> Option<Self> {
+    /// falls back to [`kill_tree`]).
+    pub fn for_child(child: &Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-        // SAFETY: plain Win32 calls with valid arguments; the job handle is owned by `Job`
-        // (closed in `Drop`) and the process handle is borrowed from the live `Child`.
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // SAFETY: plain Win32 calls with valid arguments; the job handle is owned by `ChildJob`
+        // (closed in `release`/`Drop`) and the process handle is borrowed from the live `Child`.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
                 return None;
             }
-            if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            if !Self::set_limits(job, flags) || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
                 CloseHandle(job);
                 return None;
             }
-            Some(Job(job))
+            Some(ChildJob(job))
         }
     }
 
     /// Kill every process in the job; `true` on success.
-    fn terminate(&self) -> bool {
-        // SAFETY: `self.0` is a job handle owned by `self`.
+    pub fn terminate(&self) -> bool {
+        if self.0.is_null() {
+            return false;
+        }
+        // SAFETY: `self.0` is a live job handle owned by `self`.
         unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) != 0 }
     }
-}
 
-impl Drop for Job {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a job handle owned by `self`, closed exactly once.
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
+    /// Lift `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and close the handle so processes
+    /// intentionally left running after a normal exit survive.
+    pub fn release(mut self) {
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        if !self.0.is_null() {
+            let _ = Self::set_limits(self.0, JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+            // SAFETY: `self.0` is owned by `self`, closed once, and nulled so `Drop` is a no-op.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
         }
     }
 }
 
-/// Stop `child` with everything it started: the whole [`Job`] when there is one,
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a job handle owned by `self`, closed exactly once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Stop `child` with everything it started: the whole [`ChildJob`] when there is one,
 /// [`kill_tree`] otherwise (or if terminating the job failed).
-fn stop(child: &mut Child, job: Option<&Job>) {
-    if job.is_some_and(Job::terminate) {
+fn stop(child: &mut Child, job: Option<&ChildJob>) {
+    if job.is_some_and(ChildJob::terminate) {
         let _ = child.kill();
     } else {
         let _ = kill_tree(child);
@@ -366,7 +417,7 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    let job = Job::for_child(&child);
+    let job = ChildJob::for_child(&child);
 
     if let (Some(input), Some(mut pipe)) = (opts.stdin, child.stdin.take()) {
         let input = input.to_vec();
@@ -427,6 +478,13 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
         let left = readers_deadline.saturating_duration_since(Instant::now());
         if done_rx.recv_timeout(left).is_err() {
             break;
+        }
+    }
+
+    // On a normal exit, lift KILL_ON_JOB_CLOSE so intentionally detached processes survive.
+    if status.is_some() {
+        if let Some(job) = job {
+            job.release();
         }
     }
 

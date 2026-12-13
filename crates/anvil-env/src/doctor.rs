@@ -257,7 +257,7 @@ fn check_agents(opts: &DoctorOptions, state: Option<&InstallState>, warnings: &m
         }
         if status.detected || is_recorded {
             let problems = status.problems();
-            if problems.is_empty() && is_recorded && !status.configured {
+            if status.detected && problems.is_empty() && is_recorded && !status.configured {
                 warnings.push(format!(
                     "{id}: configured by anvil earlier but its MCP entry is missing (run `anvil agents setup --only {id}`)"
                 ));
@@ -781,8 +781,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = InstallLayout::new(dir.path());
         let mut state = InstallState::new(dir.path());
-        state.configured_agents = vec!["claude".into()];
+        // `claude` is detected on disk but missing its MCP entry -> warning;
+        // `kiro-cli` is recorded in state.json but no longer installed/detected -> no false warning.
+        state.configured_agents = vec!["claude".into(), "kiro-cli".into()];
         state.save(&layout.state_file()).unwrap();
+        std::fs::create_dir_all(dir.path().join("sandbox/home/.claude")).unwrap();
         // Sandboxed Antigravity whose anvil entry points to a deleted installation.
         let config = dir.path().join("sandbox/home/.gemini/antigravity/mcp_config.json");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -795,9 +798,9 @@ mod tests {
         let report = run_doctor(&opts(dir.path(), false));
         assert!(report.ok, "agent problems never fail doctor: {:?}", report.errors);
         let agents = report.agents.as_ref().unwrap();
-        assert_eq!(agents.detected, vec!["antigravity"]);
+        assert_eq!(agents.detected, vec!["claude", "antigravity"]);
         assert!(agents.configured.is_empty());
-        assert_eq!(agents.recorded, vec!["claude"]);
+        assert_eq!(agents.recorded, vec!["claude", "kiro-cli"]);
         assert!(
             report.warnings.iter().any(|w| w.contains("missing executable")),
             "{:?}",
@@ -806,6 +809,11 @@ mod tests {
         assert!(
             report.warnings.iter().any(|w| w.starts_with("claude:")),
             "{:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.starts_with("kiro-cli:")),
+            "undetected recorded agent must not emit missing-entry warning: {:?}",
             report.warnings
         );
         let json = serde_json::to_value(&report).unwrap();
