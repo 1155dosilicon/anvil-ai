@@ -1,6 +1,7 @@
 //! Pure, string-in/string-out edits of agent MCP configuration files.
 //!
-//! Only `mcpServers.anvil` (JSON) / `mcp_servers.anvil` (TOML) is ever
+//! Only the `anvil` server entry (`mcpServers.anvil`, `servers.anvil`,
+//! `mcp.servers.anvil` in JSON, or `mcp_servers.anvil` in TOML) is ever
 //! touched: every other key, server, setting and (TOML) comment is preserved.
 //! A document that cannot be parsed is reported as an error and never rewritten.
 

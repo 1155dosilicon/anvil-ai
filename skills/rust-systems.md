@@ -17,8 +17,8 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
 3. Use `lsp_hover(expand_macro: true)` to expand Rust macros/derives offline via
    `rust-analyzer` (`RUST_SRC_PATH` is preconfigured without `rustup`), plus
    `lsp_implementation`, `lsp_type_definition`, `lsp_call_hierarchy` — pass
-   `symbol` on `line` instead of counting `col`, and batch read-only `lsp_*`
-   calls in parallel.
+   `symbol` on `line` (skips strings/comments) instead of counting `col`, and
+   batch read-only `lsp_*` calls in parallel.
 4. Shell fallback (for `cargo new`, `cargo add`, `cargo bench`):
    shims in `ANVIL_HOME\bin` set `CC=clang.exe`, `CXX=clang++.exe`, `CARGO_HOME`,
    `RUSTC` and linker flags automatically. `cargo install` places binaries in

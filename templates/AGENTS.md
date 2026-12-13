@@ -34,7 +34,7 @@ Otherwise report `errors[]` to the user.
 - No internet? `cargo` uses Anvil's offline crates cache automatically; prefer
   crates that are already cached (serde, tokio, clap, anyhow, windows-sys,
   regex, rusqlite, egui/eframe, ...) - an uncached crate fails to resolve.
-- Guides: `anvil skills list` then `anvil skills read <name>`.
+- Guides: `anvil skills list` / `anvil skills read <name>` (or MCP `guide_list`/`guide_read`).
 - Agents (Claude, Codex, Antigravity, Cursor, VS Code/Copilot,
   Gemini CLI, Windsurf, OpenCode, Kiro CLI/IDE) are configured by step 1 automatically (MCP
   server `anvil mcp` + skills). Through MCP, build with `rust_cargo`

@@ -9,7 +9,8 @@ description: Build, lint, sanitize and debug C11/C17/C23 on Windows x86_64 with 
 1. **Single file(s) & NASM**: `cc_build(files: ["main.c"], extra_args: ["-std=c17"])`
    (or `-std=c23`, or `.asm`/`.nasm` assembled with `nasm -f win64 -g` and linked
    with Clang — standalone or mixed with C/C++). Adds `-Wall -Wextra -g` and
-   fix-its automatically, writes `<stem>.exe` alongside the source, and returns
+   fix-its automatically, writes `<stem>.exe` alongside the source (creating
+   missing parent dirs for custom `output`), and returns
    `output`. For multi-file projects use CMake (`cmake-ninja-debug` skill).
 2. **Lint / format**: `cc_lint(mode: "check" | "fix", files: [...])` runs clang-tidy;
    `cc_format(mode: "check" | "fix", files: [...])` runs clang-format. `mode` is required.

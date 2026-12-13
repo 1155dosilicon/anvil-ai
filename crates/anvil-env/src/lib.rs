@@ -3,6 +3,8 @@
 //! * [`tools`] – catalogue of managed tools and real-binary lookup.
 //! * [`shim`] – creation of multicall shims in `ANVIL_HOME\bin`.
 //! * [`dispatch`] – runtime resolution when `anvil.exe` is invoked as a tool name.
+//! * [`net`] – connectivity probe used for automatic offline Cargo detection.
+//! * [`process`] – child process timeouts and Windows Job Object lifecycle.
 //! * [`rustup`] – `+toolchain` and `rust-toolchain.toml` routed to rustup's proxies.
 //! * [`toolchain_config`] – Anvil's defaults written into the installed toolchains.
 //! * [`userenv`] – persistent user PATH (`HKCU\Environment`).
