@@ -375,33 +375,483 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn find_symbol_byte_offsets(line_text: &str, symbol: &str) -> Vec<usize> {
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceLexLang {
+    Rust,
+    C,
+    Cpp,
+}
+
+impl SourceLexLang {
+    fn from_path(path: &Path) -> Self {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("rs") => Self::Rust,
+            Some("c") => Self::C,
+            _ => Self::Cpp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LexState {
+    Code,
+    /// C/C++ `//` comment continued to the next line via a trailing `\`.
+    LineComment,
+    /// `/* ... */` block comment with nesting depth (Rust nests; C/C++ stays at 1).
+    BlockComment(usize),
+    /// Double-quoted string literal (`"..."`), multi-line in Rust or `\`-continued in C/C++.
+    String,
+    /// Rust raw string literal (`[b|c]r#*"..."#*`) with its `#` count.
+    RustRawString(usize),
+    /// C++ raw string literal (`[u8|u|U|L]R"delim(...)delim"`) with its delimiter bytes.
+    CppRawString(Vec<u8>),
+}
+
+fn set_mask_false(mask: &mut Option<&mut [bool]>, range: std::ops::Range<usize>) {
+    if let Some(m) = mask.as_deref_mut() {
+        m[range].fill(false);
+    }
+}
+
+/// True when `line` ends with an unescaped trailing `\` (odd number of trailing backslashes).
+fn has_trailing_backslash(b: &[u8]) -> bool {
+    b.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
+}
+
+/// Prefix length for a C++ raw string (`R"`, `uR"`, `UR"`, `LR"`, `u8R"`) starting at `i`,
+/// returning the byte index of `R`.
+fn cpp_raw_string_r_offset(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_ident_byte(b[i - 1]) {
+        return None;
+    }
+    let r = if b[i] == b'R' {
+        i
+    } else if matches!(b[i], b'u' | b'U' | b'L') && i + 1 < b.len() && b[i + 1] == b'R' {
+        i + 1
+    } else if b[i] == b'u' && i + 2 < b.len() && b[i + 1] == b'8' && b[i + 2] == b'R' {
+        i + 2
+    } else {
+        return None;
+    };
+    (r + 1 < b.len() && b[r + 1] == b'"').then_some(r)
+}
+
+fn find_cpp_raw_string_open(b: &[u8], start: usize) -> Option<usize> {
+    let limit = (start + 17).min(b.len());
+    for (offset, &ch) in b[start..limit].iter().enumerate() {
+        if ch == b'(' {
+            return Some(start + offset);
+        }
+        if ch.is_ascii_whitespace() || ch.is_ascii_control() || matches!(ch, b')' | b'\\' | b'"') {
+            return None;
+        }
+    }
+    None
+}
+
+/// Prefix length for a Rust raw string (`r`, `br`, `cr`) starting at `i`,
+/// returning the byte index of `r`.
+fn rust_raw_string_r_offset(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_ident_byte(b[i - 1]) {
+        return None;
+    }
+    if b[i] == b'r' {
+        Some(i)
+    } else if matches!(b[i], b'b' | b'c') && i + 1 < b.len() && b[i + 1] == b'r' {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+/// Length of a string/char literal prefix (`b`/`c` in Rust; `u8`/`u`/`U`/`L` in C/C++)
+/// immediately followed by `delim` (`"` or `'`) at byte index `i`.
+fn literal_prefix_len(b: &[u8], i: usize, lang: SourceLexLang, delim: u8) -> Option<usize> {
+    if i > 0 && is_ident_byte(b[i - 1]) {
+        return None;
+    }
+    match lang {
+        SourceLexLang::Rust => {
+            let ok = if delim == b'"' {
+                matches!(b[i], b'b' | b'c')
+            } else {
+                b[i] == b'b'
+            };
+            (ok && i + 1 < b.len() && b[i + 1] == delim).then_some(1)
+        }
+        SourceLexLang::C | SourceLexLang::Cpp => {
+            if b[i] == b'u' && i + 2 < b.len() && b[i + 1] == b'8' && b[i + 2] == delim {
+                Some(2)
+            } else if matches!(b[i], b'u' | b'U' | b'L') && i + 1 < b.len() && b[i + 1] == delim {
+                Some(1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// If `line[quote..]` starts a Rust char/byte literal (never a lifetime like `'a` or
+/// loop label `'outer:`), returns the exclusive end byte offset right after the closing `'`.
+fn match_rust_char_literal(line: &str, quote: usize) -> Option<usize> {
+    let b = line.as_bytes();
+    let next = quote + 1;
+    if next >= b.len() || b[next] == b'\'' {
+        return None;
+    }
+    if b[next] == b'\\' {
+        let esc = next + 1;
+        if esc >= b.len() {
+            return None;
+        }
+        // Unicode escape `\u{...}` (allows arbitrary underscores in Rust).
+        if b[esc] == b'u' && b.get(esc + 1) == Some(&b'{') {
+            let mut j = esc + 2;
+            while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == b'_') {
+                j += 1;
+            }
+            return (b.get(j) == Some(&b'}') && b.get(j + 1) == Some(&b'\'')).then_some(j + 2);
+        }
+        // Single-char or hex escape (`\'`, `\\`, `\n`, `\0`, `\x7f`).
+        let mut j = esc + 1;
+        let limit = (esc + 5).min(b.len());
+        while j < limit {
+            if b[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if b[j] == b'\\' || b[j].is_ascii_whitespace() {
+                return None;
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let ch = line[next..].chars().next()?;
+    let close = next + ch.len_utf8();
+    (b.get(close) == Some(&b'\'')).then_some(close + 1)
+}
+
+/// If `b[quote..]` starts a C/C++ char literal (single-char, multi-char like `'RIFF'`/`'//'`,
+/// or escaped like `'\''`, `'\x41\x42'`, `'\N{LATIN SMALL LETTER A}'`), returns the exclusive
+/// end byte offset right after the closing `'`.
+fn match_cpp_char_literal(b: &[u8], quote: usize) -> Option<usize> {
+    let mut j = quote + 1;
+    if j >= b.len() || b[j] == b'\'' {
+        return None;
+    }
+    while j < b.len() {
+        if b[j] == b'\\' {
+            if j + 1 >= b.len() {
+                return None;
+            }
+            j += 2;
+            continue;
+        }
+        if b[j] == b'\'' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Advance lexer `state` across a single source line (without trailing `\r`/`\n`),
+/// optionally populating `mask` (`true` = code, `false` = comment/string/char/numeric literal).
+fn scan_source_line(line: &str, lang: SourceLexLang, state: &mut LexState, mut mask: Option<&mut [bool]>) {
+    let b = line.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+
+    while i < n {
+        match state {
+            LexState::LineComment => {
+                set_mask_false(&mut mask, i..n);
+                if lang == SourceLexLang::Rust || !has_trailing_backslash(b) {
+                    *state = LexState::Code;
+                }
+                return;
+            }
+            LexState::BlockComment(depth) => {
+                let start = i;
+                while i < n {
+                    if lang == SourceLexLang::Rust && i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+                        *depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' {
+                        i += 2;
+                        *depth -= 1;
+                        if *depth == 0 {
+                            set_mask_false(&mut mask, start..i);
+                            *state = LexState::Code;
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if matches!(state, LexState::BlockComment(_)) {
+                    set_mask_false(&mut mask, start..n);
+                    return;
+                }
+            }
+            LexState::String => {
+                let start = i;
+                let mut closed = false;
+                while i < n {
+                    if b[i] == b'\\' {
+                        if i + 1 < n {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    let done = b[i] == b'"';
+                    i += 1;
+                    if done {
+                        closed = true;
+                        break;
+                    }
+                }
+                set_mask_false(&mut mask, start..i);
+                if closed {
+                    *state = LexState::Code;
+                } else {
+                    if lang != SourceLexLang::Rust && !has_trailing_backslash(b) {
+                        *state = LexState::Code;
+                    }
+                    return;
+                }
+            }
+            LexState::RustRawString(hashes) => {
+                let hashes = *hashes;
+                let start = i;
+                let mut closed = false;
+                while i < n {
+                    if b[i] == b'"' && i + hashes < n && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#') {
+                        i += 1 + hashes;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                set_mask_false(&mut mask, start..i);
+                if closed {
+                    *state = LexState::Code;
+                } else {
+                    return;
+                }
+            }
+            LexState::CppRawString(delim) => {
+                let start = i;
+                let mut closed = false;
+                while i < n {
+                    if b[i] == b')'
+                        && i + 1 + delim.len() < n
+                        && &b[i + 1..i + 1 + delim.len()] == delim.as_slice()
+                        && b[i + 1 + delim.len()] == b'"'
+                    {
+                        i += 2 + delim.len();
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                set_mask_false(&mut mask, start..i);
+                if closed {
+                    *state = LexState::Code;
+                } else {
+                    return;
+                }
+            }
+            LexState::Code => {
+                // Line comment `// ...`
+                if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+                    set_mask_false(&mut mask, i..n);
+                    if lang != SourceLexLang::Rust && has_trailing_backslash(b) {
+                        *state = LexState::LineComment;
+                    }
+                    return;
+                }
+                // Block comment `/* ... */`
+                if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+                    set_mask_false(&mut mask, i..i + 2);
+                    i += 2;
+                    *state = LexState::BlockComment(1);
+                    continue;
+                }
+                // C++ raw string literal: `[u8|u|U|L]R"delim(...)delim"`
+                if lang == SourceLexLang::Cpp {
+                    if let Some(r_off) = cpp_raw_string_r_offset(b, i) {
+                        if let Some(open_paren) = find_cpp_raw_string_open(b, r_off + 2) {
+                            let delim = b[r_off + 2..open_paren].to_vec();
+                            set_mask_false(&mut mask, i..open_paren + 1);
+                            i = open_paren + 1;
+                            *state = LexState::CppRawString(delim);
+                            continue;
+                        }
+                    }
+                }
+                // Rust raw string literal: `[b|c]r#*"..."#*`
+                if lang == SourceLexLang::Rust {
+                    if let Some(r_off) = rust_raw_string_r_offset(b, i) {
+                        let mut hashes = 0usize;
+                        while r_off + 1 + hashes < n && b[r_off + 1 + hashes] == b'#' {
+                            hashes += 1;
+                        }
+                        let quote = r_off + 1 + hashes;
+                        if quote < n && b[quote] == b'"' {
+                            set_mask_false(&mut mask, i..quote + 1);
+                            i = quote + 1;
+                            *state = LexState::RustRawString(hashes);
+                            continue;
+                        }
+                    }
+                }
+                // Prefixed double-quoted string literal (`b"`, `c"`, `u8"`, `u"`, `U"`, `L"`).
+                if let Some(plen) = literal_prefix_len(b, i, lang, b'"') {
+                    set_mask_false(&mut mask, i..i + plen + 1);
+                    i += plen + 1;
+                    *state = LexState::String;
+                    continue;
+                }
+                // Prefixed char literal (`b'`, `u8'`, `u'`, `U'`, `L'`).
+                if let Some(plen) = literal_prefix_len(b, i, lang, b'\'') {
+                    let end = if lang == SourceLexLang::Rust {
+                        match_rust_char_literal(line, i + plen)
+                    } else {
+                        match_cpp_char_literal(b, i + plen)
+                    };
+                    if let Some(end) = end {
+                        set_mask_false(&mut mask, i..end);
+                        i = end;
+                        continue;
+                    }
+                }
+                // Plain double-quoted string literal `"..."`
+                if b[i] == b'"' {
+                    set_mask_false(&mut mask, i..i + 1);
+                    i += 1;
+                    *state = LexState::String;
+                    continue;
+                }
+                // Numeric literal (including C++14 `'` digit separators like `0xDEAD'BEEF`).
+                if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+                    let mut j = i + 1;
+                    while j < n {
+                        if b[j].is_ascii_alphanumeric() || b[j] == b'_' {
+                            if matches!(b[j], b'e' | b'E' | b'p' | b'P') && j + 1 < n && matches!(b[j + 1], b'+' | b'-')
+                            {
+                                j += 2;
+                                continue;
+                            }
+                            j += 1;
+                        } else if lang != SourceLexLang::Rust
+                            && b[j] == b'\''
+                            && j + 1 < n
+                            && b[j + 1].is_ascii_alphanumeric()
+                        {
+                            j += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    set_mask_false(&mut mask, i..j);
+                    i = j;
+                    continue;
+                }
+                // Single-quoted char literal (without swallowing Rust lifetimes like `'a`).
+                if b[i] == b'\'' {
+                    let end = if lang == SourceLexLang::Rust {
+                        match_rust_char_literal(line, i)
+                    } else {
+                        match_cpp_char_literal(b, i)
+                    };
+                    if let Some(end) = end {
+                        set_mask_false(&mut mask, i..end);
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    // Empty line inside a non-continued C/C++ line comment or string resets to code.
+    if n == 0 && lang != SourceLexLang::Rust && matches!(state, LexState::LineComment | LexState::String) {
+        *state = LexState::Code;
+    }
+}
+
+/// Compute `code_byte_mask` for 1-based `target_line` by carrying multi-line comment/string
+/// state from the start of the file.
+fn code_byte_mask_at_line(lines: &[&str], target_line: usize, lang: SourceLexLang) -> Vec<bool> {
+    let mut state = LexState::Code;
+    for raw in &lines[..target_line] {
+        scan_source_line(raw.trim_end_matches('\r'), lang, &mut state, None);
+    }
+    let line_text = lines[target_line].trim_end_matches('\r');
+    let mut mask = vec![true; line_text.len()];
+    scan_source_line(line_text, lang, &mut state, Some(&mut mask));
+    mask
+}
+
+fn find_symbol_byte_offsets(line_text: &str, symbol: &str, mask: &[bool], lang: SourceLexLang) -> Vec<usize> {
     if symbol.is_empty() {
         return Vec::new();
     }
     let bytes = line_text.as_bytes();
-    let sym_bytes = symbol.as_bytes();
-    let check_left = is_ident_byte(sym_bytes[0]);
-    let check_right = is_ident_byte(sym_bytes[sym_bytes.len() - 1]);
+    let check_left = symbol.chars().next().is_some_and(is_ident_char);
+    let check_right = symbol.chars().next_back().is_some_and(is_ident_char);
 
+    let mut code_whole = Vec::new();
     let mut whole = Vec::new();
+    let mut code_any = Vec::new();
     let mut any = Vec::new();
     let mut start = 0;
     while let Some(rel) = line_text[start..].find(symbol) {
         let idx = start + rel;
         let end = idx + symbol.len();
+        let in_code = mask[idx..end].iter().all(|&m| m);
         any.push(idx);
-        let left_ok = !check_left || idx == 0 || !is_ident_byte(bytes[idx - 1]);
-        let right_ok = !check_right || end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if in_code {
+            code_any.push(idx);
+        }
+        let left_ok = !check_left || line_text[..idx].chars().next_back().is_none_or(|c| !is_ident_char(c));
+        let mut right_ok = !check_right || line_text[end..].chars().next().is_none_or(|c| !is_ident_char(c));
+        // Don't match `r` inside a Rust raw identifier like `r#match` as a standalone `r`.
+        if right_ok
+            && lang == SourceLexLang::Rust
+            && symbol == "r"
+            && bytes.get(end) == Some(&b'#')
+            && line_text[end + 1..].chars().next().is_some_and(is_ident_char)
+        {
+            right_ok = false;
+        }
         if left_ok && right_ok {
             whole.push(idx);
+            if in_code {
+                code_whole.push(idx);
+            }
         }
         // Advance by one char to avoid infinite loop and allow overlapping checks.
         let step = line_text[idx..].chars().next().map_or(1, char::len_utf8);
         start = idx + step;
     }
-    if !whole.is_empty() {
+    if !code_whole.is_empty() {
+        code_whole
+    } else if !whole.is_empty() {
         whole
+    } else if !code_any.is_empty() {
+        code_any
     } else {
         any
     }
@@ -409,7 +859,8 @@ fn find_symbol_byte_offsets(line_text: &str, symbol: &str) -> Vec<usize> {
 
 /// Resolve a 1-based UTF-16 column for `symbol` on 1-based `line` of `file`.
 ///
-/// Prefers identifier-boundary matches before falling back to substring matches.
+/// Prefers whole-identifier matches in code (outside strings/comments), falling back
+/// to whole-identifier matches anywhere (e.g. doc comments) and then substring matches.
 /// When `occurrence` is given (1-based), selects that match; otherwise, if `hint_col`
 /// is given, picks the match closest to `hint_col`; otherwise selects the first match.
 pub fn resolve_symbol_column(
@@ -422,36 +873,43 @@ pub fn resolve_symbol_column(
     if line == 0 {
         return Err("invalid 1-based parameter `line`: must be >= 1".into());
     }
+    if occurrence == Some(0) {
+        return Err("invalid 1-based parameter `occurrence`: must be >= 1".into());
+    }
     if symbol.is_empty() {
         return Err("parameter `symbol` cannot be empty".into());
     }
     let text = read_text_lossy(file).ok_or_else(|| format!("cannot read file: {}", file.display()))?;
     let lines: Vec<&str> = text.lines().collect();
-    let Some(raw_line) = lines.get((line - 1) as usize) else {
+    let target_idx = (line - 1) as usize;
+    let Some(raw_line) = lines.get(target_idx) else {
         return Err(format!(
             "line {line} is out of range for {} ({} line(s))",
             file.display(),
             lines.len()
         ));
     };
+    let lang = SourceLexLang::from_path(file);
     let line_text = raw_line.trim_end_matches('\r');
-    let offsets = find_symbol_byte_offsets(line_text, symbol);
+    let mask = code_byte_mask_at_line(&lines, target_idx, lang);
+    let offsets = find_symbol_byte_offsets(line_text, symbol, &mask, lang);
     if offsets.is_empty() {
         let preview = clip_snippet(line_text).unwrap_or_else(|| "<empty line>".into());
         let mut nearby: Vec<u32> = Vec::new();
         for delta in 1..=5u32 {
             for cand in [line.checked_sub(delta), line.checked_add(delta)].into_iter().flatten() {
-                if cand >= 1 {
-                    if let Some(cand_line) = lines.get((cand - 1) as usize) {
-                        if !find_symbol_byte_offsets(cand_line.trim_end_matches('\r'), symbol).is_empty() {
+                if cand >= 1 && !nearby.contains(&cand) {
+                    let cand_idx = (cand - 1) as usize;
+                    if let Some(cand_line) = lines.get(cand_idx) {
+                        let cand_text = cand_line.trim_end_matches('\r');
+                        let cand_mask = code_byte_mask_at_line(&lines, cand_idx, lang);
+                        if !find_symbol_byte_offsets(cand_text, symbol, &cand_mask, lang).is_empty() {
                             nearby.push(cand);
                         }
                     }
                 }
             }
         }
-        nearby.sort_unstable();
-        nearby.dedup();
         let hint = if nearby.is_empty() {
             String::new()
         } else {
@@ -468,7 +926,7 @@ pub fn resolve_symbol_column(
         .map(|&b| line_text[..b].encode_utf16().count() as u32 + 1)
         .collect();
     if let Some(occ) = occurrence {
-        let idx = occ.saturating_sub(1) as usize;
+        let idx = (occ - 1) as usize;
         cols.get(idx).copied().ok_or_else(|| {
             format!(
                 "occurrence {occ} of `{symbol}` out of range on {}:{line} (found {} match(es))",
@@ -477,7 +935,17 @@ pub fn resolve_symbol_column(
             )
         })
     } else if let Some(hint) = hint_col {
-        Ok(*cols.iter().min_by_key(|&&c| c.abs_diff(hint)).expect("non-empty cols"))
+        // Pick closest column, breaking ties in favor of the earlier column.
+        let mut best = cols[0];
+        let mut best_dist = best.abs_diff(hint);
+        for &c in &cols[1..] {
+            let d = c.abs_diff(hint);
+            if d < best_dist {
+                best = c;
+                best_dist = d;
+            }
+        }
+        Ok(best)
     } else {
         Ok(cols[0])
     }
@@ -666,6 +1134,103 @@ mod tests {
         assert!(near.contains("nearby line(s): 3"), "{near}");
         let oob = resolve_symbol_column(&file, 99, "foo", None, None).unwrap_err();
         assert!(oob.contains("out of range"), "{oob}");
+    }
+
+    #[test]
+    fn resolve_symbol_column_prefers_code_over_strings_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpp = dir.path().join("code_pref.cpp");
+        std::fs::write(
+            &cpp,
+            concat!(
+                "printf(\"mathx_add(2, 3) = %d\\n\", mathx_add(2, 3));\r\n",
+                "/* helper */ helper();\r\n",
+                "const char* raw = R\"tag(bar)tag\"; bar();\r\n",
+                "char c = 'x'; int x = 1;\r\n",
+                "/*\r\n",
+                " * note: foo \"unclosed */ foo();\r\n",
+                "if (c == u8'\"') { foo(\"foo\"); }\r\n",
+                "printf(cr\"\\\"foo\\\" bar\", foo);\r\n",
+                "const char* s = u8\"hi\"; u8 x2 = 1;\r\n",
+                "uint32_t tag = 'RIFF'; int RIFF = 42;\r\n",
+                "/* foo */ uint32_t sl = '//'; foo();\r\n",
+                "if (tag == 'a\"') { foo(\"foo\"); }\r\n",
+                "uint32_t hx = 0xDEAD'BEEF; use(BEEF);\r\n",
+                "char32_t ch = U'\\N{LATIN SMALL LETTER A}'; int A = 1;\r\n",
+                "const char* m = \"hello \\\r\n",
+                "foo\"; foo();\r\n",
+                "const char* rm = R\"(\r\n",
+                "foo)\"; foo();\r\n",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_symbol_column(&cpp, 1, "mathx_add", None, None).unwrap(), 34);
+        assert_eq!(resolve_symbol_column(&cpp, 2, "helper", None, None).unwrap(), 14);
+        assert_eq!(resolve_symbol_column(&cpp, 3, "bar", None, None).unwrap(), 35);
+        assert_eq!(resolve_symbol_column(&cpp, 4, "x", None, None).unwrap(), 19);
+        // Line 6: multi-line block comment with unclosed `"` before `*/`.
+        assert_eq!(resolve_symbol_column(&cpp, 6, "foo", None, None).unwrap(), 27);
+        // Line 7: C++17 `u8'"'` char literal must not invert quotes.
+        assert_eq!(resolve_symbol_column(&cpp, 7, "foo", None, None).unwrap(), 19);
+        // Line 8: C/C++ macro `cr"\"foo\""` must not trigger Rust raw string rules.
+        assert_eq!(resolve_symbol_column(&cpp, 8, "foo", None, None).unwrap(), 25);
+        // Line 9: `u8"` string prefix must not match symbol `u8`.
+        assert_eq!(resolve_symbol_column(&cpp, 9, "u8", None, None).unwrap(), 25);
+        // Line 10-12: C/C++ multi-char literals (`'RIFF'`, `'//'`, `'a"'`).
+        assert_eq!(resolve_symbol_column(&cpp, 10, "RIFF", None, None).unwrap(), 28);
+        assert_eq!(resolve_symbol_column(&cpp, 11, "foo", None, None).unwrap(), 31);
+        assert_eq!(resolve_symbol_column(&cpp, 12, "foo", None, None).unwrap(), 20);
+        // Line 13: C++14 hex digit separator `0xDEAD'BEEF`.
+        assert_eq!(resolve_symbol_column(&cpp, 13, "BEEF", None, None).unwrap(), 32);
+        // Line 14: C++23 named universal char escape > 16 bytes.
+        assert_eq!(resolve_symbol_column(&cpp, 14, "A", None, None).unwrap(), 48);
+        // Line 16: C/C++ backslash-continued string closing on line 16.
+        assert_eq!(resolve_symbol_column(&cpp, 16, "foo", None, None).unwrap(), 7);
+        // Line 18: C++ multi-line raw string closing on line 18.
+        assert_eq!(resolve_symbol_column(&cpp, 18, "foo", None, None).unwrap(), 8);
+
+        let c_file = dir.path().join("macro.c");
+        std::fs::write(&c_file, "/* bar */ foo(R\"world\",bar(1));\n").unwrap();
+        assert_eq!(resolve_symbol_column(&c_file, 1, "bar", None, None).unwrap(), 24);
+
+        let rs = dir.path().join("code_pref.rs");
+        std::fs::write(
+            &rs,
+            concat!(
+                "let s = r#\"foo\"#; foo();\r\n",
+                "fn f<'a>(val: &'a str) { let _ = val; }\r\n",
+                "/// See [`Widget`] for details.\r\n",
+                "/* outer /* inner */ foo */ foo();\r\n",
+                "let s = \"line 1\r\n",
+                "foo\"; foo();\r\n",
+                "let r = r#\"\r\n",
+                "foo\"#; foo();\r\n",
+                "let bytes = b\"hello\"; use_bytes(b);\r\n",
+                "let r#match = 1; use_r(r);\r\n",
+                "let u = '\\u{0000_0000_0041}'; let A = 1;\r\n",
+                "let café_x = 1; let café = 2;\r\n",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_symbol_column(&rs, 1, "foo", None, None).unwrap(), 19);
+        assert_eq!(resolve_symbol_column(&rs, 2, "val", None, None).unwrap(), 10);
+        assert_eq!(resolve_symbol_column(&rs, 2, "val", Some(2), None).unwrap(), 34);
+        assert_eq!(resolve_symbol_column(&rs, 3, "Widget", None, None).unwrap(), 11);
+        // Line 4: Rust nested block comments.
+        assert_eq!(resolve_symbol_column(&rs, 4, "foo", None, None).unwrap(), 29);
+        // Line 6 & 8: Rust multi-line regular and raw strings.
+        assert_eq!(resolve_symbol_column(&rs, 6, "foo", None, None).unwrap(), 7);
+        assert_eq!(resolve_symbol_column(&rs, 8, "foo", None, None).unwrap(), 8);
+        // Line 9-11: byte string prefix `b"`, raw ident `r#match`, long `\u{...}` char literal.
+        assert_eq!(resolve_symbol_column(&rs, 9, "b", None, None).unwrap(), 33);
+        assert_eq!(resolve_symbol_column(&rs, 10, "r", None, None).unwrap(), 24);
+        assert_eq!(resolve_symbol_column(&rs, 11, "A", None, None).unwrap(), 35);
+        // Line 12: Unicode identifier boundary (`café` must not match `café_x`).
+        assert_eq!(resolve_symbol_column(&rs, 12, "café", None, None).unwrap(), 21);
+        // `occurrence: Some(0)` is rejected cleanly instead of mapping to 1.
+        assert!(resolve_symbol_column(&rs, 1, "foo", Some(0), None).is_err());
     }
 
     #[test]

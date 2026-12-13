@@ -3,8 +3,9 @@
 //! LSP positions count UTF-16 code units from 0; everything returned to agents is
 //! 1-based (see [`EditItem`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -261,7 +262,22 @@ pub fn describe_changes(changes: &[Change]) -> Vec<FileChange> {
 }
 
 fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// A real (not linked) directory with at least one entry.
@@ -380,11 +396,50 @@ fn finish_comparable(mut resolved: PathBuf, rest: &[&std::ffi::OsStr]) -> Option
     Some(text.trim_end_matches('\\').to_lowercase())
 }
 
-/// Apply planned changes to disk, in order. Paths outside `policy.roots`, text edits
-/// on files that already exist and directory deletions are validated before anything
-/// is written, so a malformed or out-of-bounds edit (overlapping ranges, a file
-/// outside the workspace, a delete of a non-empty directory not allowed) leaves all
-/// files untouched.
+#[derive(Clone)]
+enum SimState {
+    File(String),
+    Other,
+    Absent,
+}
+
+fn sim_exists(sim: &HashMap<String, SimState>, key: Option<&str>, path: &Path) -> bool {
+    match key.and_then(|k| sim.get(k)) {
+        Some(SimState::Absent) => false,
+        Some(SimState::File(_) | SimState::Other) => true,
+        None => std::fs::symlink_metadata(path).is_ok(),
+    }
+}
+
+enum UndoStep {
+    RestoreFile { path: PathBuf, original: Vec<u8> },
+    RemoveCreated { path: PathBuf },
+    RenameBack { current: PathBuf, original: PathBuf },
+    RestoreTrashed { trash: PathBuf, original: PathBuf },
+}
+
+fn unique_trash_path(target: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = target.parent().unwrap_or(Path::new("."));
+    parent.join(format!(".anvil-edit-undo-{pid}-{n}"))
+}
+
+fn remove_trashed(path: &Path) {
+    let link = is_link(path);
+    if path.is_dir() && !link {
+        let _ = std::fs::remove_dir_all(path);
+    } else if link {
+        let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Apply planned changes to disk, in order. Paths outside `policy.roots`, text edits,
+/// renames and directory deletions are simulated and validated before anything is written,
+/// and every write/create/rename/delete is journaled so any mid-apply error rolls back cleanly.
 pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<FileChange>> {
     for c in changes {
         match c {
@@ -397,38 +452,79 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
             }
         }
     }
-    let mut removed: HashSet<String> = HashSet::new();
-    let mut created: HashSet<String> = HashSet::new();
+    let mut sim: HashMap<String, SimState> = HashMap::new();
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
-                // Every edited file is checked before anything is written, so one bad file
-                // (not UTF-8, unreadable, overlapping edits) leaves the whole edit unapplied.
-                if let Some(text) = read_edit_target(file)? {
-                    apply_text_edits(&text, edits)?;
+                let key = comparable(file);
+                let text = match key.as_deref().and_then(|k| sim.get(k)) {
+                    Some(SimState::File(t)) => t.clone(),
+                    Some(SimState::Absent) => {
+                        return Err(LspError::Edit(format!(
+                            "cannot read {} (removed by an earlier change); nothing was changed",
+                            file.display()
+                        )));
+                    }
+                    Some(SimState::Other) => {
+                        return Err(LspError::Edit(format!(
+                            "{} is not a UTF-8 text file; nothing was changed",
+                            file.display()
+                        )));
+                    }
+                    None => read_edit_target(file)?.ok_or_else(|| {
+                        LspError::Edit(format!(
+                            "cannot read {} (file does not exist); nothing was changed",
+                            file.display()
+                        ))
+                    })?,
+                };
+                let updated = apply_text_edits(&text, edits)?;
+                if let Some(k) = key {
+                    sim.insert(k, SimState::File(updated));
                 }
             }
-            Change::Create { file, .. } => {
-                if let Some(k) = comparable(file) {
-                    removed.remove(&k);
-                    created.insert(k);
+            Change::Create { file, overwrite } => {
+                let key = comparable(file);
+                let present = sim_exists(&sim, key.as_deref(), file);
+                if !present || *overwrite {
+                    if let Some(k) = key {
+                        sim.insert(k, SimState::File(String::new()));
+                    }
                 }
             }
             Change::Rename { from, to, overwrite } => {
+                let from_key = comparable(from);
                 let to_key = comparable(to);
-                let target_present = to_key
-                    .as_deref()
-                    .is_some_and(|k| created.contains(k) || (!removed.contains(k) && to.exists()));
-                if target_present && !overwrite {
+                if !sim_exists(&sim, from_key.as_deref(), from) {
+                    return Err(LspError::Edit(format!(
+                        "rename source does not exist: {}",
+                        from.display()
+                    )));
+                }
+                let same_file = from_key.is_some() && from_key == to_key;
+                if !same_file && sim_exists(&sim, to_key.as_deref(), to) && !overwrite {
                     return Err(LspError::Edit(format!("rename target exists: {}", to.display())));
                 }
-                if let Some(k) = comparable(from) {
-                    created.remove(&k);
-                    removed.insert(k);
-                }
-                if let Some(k) = to_key {
-                    removed.remove(&k);
-                    created.insert(k);
+                if !same_file {
+                    let moved_state = match from_key.as_deref().and_then(|k| sim.get(k)) {
+                        Some(st) => st.clone(),
+                        None => {
+                            if from.is_file() {
+                                match std::fs::read(from).ok().and_then(|b| String::from_utf8(b).ok()) {
+                                    Some(text) => SimState::File(text),
+                                    None => SimState::Other,
+                                }
+                            } else {
+                                SimState::Other
+                            }
+                        }
+                    };
+                    if let Some(k) = from_key {
+                        sim.insert(k, SimState::Absent);
+                    }
+                    if let Some(k) = to_key {
+                        sim.insert(k, moved_state);
+                    }
                 }
             }
             Change::Delete { file, recursive: false } if is_non_empty_dir(file) => {
@@ -445,18 +541,34 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
             }
             Change::Delete { file, .. } => {
                 if let Some(k) = comparable(file) {
-                    created.remove(&k);
-                    removed.insert(k);
+                    sim.insert(k, SimState::Absent);
                 }
             }
         }
     }
-    let mut written: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let result = write_changes(changes, &mut written);
+    let mut undo: Vec<UndoStep> = Vec::new();
+    let mut trashed: Vec<PathBuf> = Vec::new();
+    let result = write_changes(changes, &mut undo, &mut trashed);
     if result.is_err() {
-        // Put back the files already rewritten, so a failure leaves no half-applied edit.
-        for (file, original) in written.iter().rev() {
-            let _ = write_file_atomic(file, original);
+        for step in undo.into_iter().rev() {
+            match step {
+                UndoStep::RestoreFile { path, original } => {
+                    let _ = write_file_atomic(&path, &original);
+                }
+                UndoStep::RemoveCreated { path } => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                UndoStep::RenameBack { current, original } => {
+                    let _ = std::fs::rename(&current, &original);
+                }
+                UndoStep::RestoreTrashed { trash, original } => {
+                    let _ = std::fs::rename(&trash, &original);
+                }
+            }
+        }
+    } else {
+        for trash in trashed {
+            remove_trashed(&trash);
         }
     }
     result?;
@@ -494,7 +606,7 @@ fn io_edit(action: &str, path: &Path, e: std::io::Error) -> LspError {
     LspError::Edit(format!("cannot {action} {}: {e}", path.display()))
 }
 
-fn write_changes(changes: &[Change], written: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+fn write_changes(changes: &[Change], undo: &mut Vec<UndoStep>, trashed: &mut Vec<PathBuf>) -> Result<()> {
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
@@ -503,39 +615,68 @@ fn write_changes(changes: &[Change], written: &mut Vec<(PathBuf, Vec<u8>)>) -> R
                     .map_err(|_| LspError::Edit(format!("{} is not valid UTF-8 text", file.display())))?;
                 let new = apply_text_edits(&text, edits)?;
                 write_file_atomic(file, new.as_bytes()).map_err(|e| io_edit("write", file, e))?;
-                written.push((file.clone(), original));
+                undo.push(UndoStep::RestoreFile {
+                    path: file.clone(),
+                    original,
+                });
             }
             Change::Create { file, overwrite } => {
-                if *overwrite || !file.exists() {
+                let existed = std::fs::symlink_metadata(file).is_ok();
+                if !existed {
                     if let Some(parent) = file.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
                     std::fs::write(file, "")?;
+                    undo.push(UndoStep::RemoveCreated { path: file.clone() });
+                } else if *overwrite {
+                    let original = std::fs::read(file).map_err(|e| io_edit("read", file, e))?;
+                    write_file_atomic(file, b"").map_err(|e| io_edit("write", file, e))?;
+                    undo.push(UndoStep::RestoreFile {
+                        path: file.clone(),
+                        original,
+                    });
                 }
             }
             Change::Rename { from, to, overwrite } => {
-                if to.exists() && !overwrite {
-                    return Err(LspError::Edit(format!("rename target exists: {}", to.display())));
+                let same_file = comparable(from).is_some() && comparable(from) == comparable(to);
+                if !same_file && std::fs::symlink_metadata(to).is_ok() {
+                    if !*overwrite {
+                        return Err(LspError::Edit(format!("rename target exists: {}", to.display())));
+                    }
+                    let trash = unique_trash_path(to);
+                    std::fs::rename(to, &trash)?;
+                    trashed.push(trash.clone());
+                    undo.push(UndoStep::RestoreTrashed {
+                        trash,
+                        original: to.clone(),
+                    });
                 }
                 if let Some(parent) = to.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::rename(from, to)?;
+                undo.push(UndoStep::RenameBack {
+                    current: to.clone(),
+                    original: from.clone(),
+                });
             }
             Change::Delete { file, recursive } => {
-                let is_link = is_link(file);
-                if file.is_dir() && !is_link {
-                    if *recursive {
-                        std::fs::remove_dir_all(file)?;
-                    } else {
-                        std::fs::remove_dir(file)?;
-                    }
-                } else if is_link {
-                    // A link is removed itself, never what it points to.
-                    std::fs::remove_file(file).or_else(|_| std::fs::remove_dir(file))?;
-                } else if file.exists() {
-                    std::fs::remove_file(file)?;
+                if std::fs::symlink_metadata(file).is_err() {
+                    continue;
                 }
+                if !*recursive && is_non_empty_dir(file) {
+                    return Err(LspError::Edit(format!(
+                        "refusing to delete non-empty directory {}",
+                        file.display()
+                    )));
+                }
+                let trash = unique_trash_path(file);
+                std::fs::rename(file, &trash)?;
+                trashed.push(trash.clone());
+                undo.push(UndoStep::RestoreTrashed {
+                    trash,
+                    original: file.clone(),
+                });
             }
         }
     }
@@ -753,5 +894,74 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
         assert_eq!(project_roots(&sub), vec![sub.clone(), tmp.path().to_path_buf()]);
         assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn multi_step_document_changes_validate_and_roll_back_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let policy = EditPolicy::requested(vec![ws.clone()]);
+
+        let existing = ws.join("src/existing.rs");
+        std::fs::write(&existing, "fn keep() {}\n").unwrap();
+        let new_file = ws.join("src/created.rs");
+
+        // Create + valid edit + overlapping edit on newly created file must fail before creating anything.
+        let bad_create_edit = vec![
+            Change::Create {
+                file: new_file.clone(),
+                overwrite: false,
+            },
+            Change::Edit {
+                file: new_file.clone(),
+                edits: vec![e(0, 0, 0, 0, "hello")],
+            },
+            Change::Edit {
+                file: new_file.clone(),
+                edits: vec![e(0, 0, 0, 3, "a"), e(0, 1, 0, 4, "b")],
+            },
+        ];
+        assert!(apply_changes(&bad_create_edit, &policy).is_err());
+        assert!(!new_file.exists(), "failed Create+Edit must leave no orphan file");
+
+        // Create(overwrite: true) + missing rename source must not truncate existing file.
+        let bad_overwrite = vec![
+            Change::Create {
+                file: existing.clone(),
+                overwrite: true,
+            },
+            Change::Rename {
+                from: ws.join("src/missing.rs"),
+                to: ws.join("src/dst.rs"),
+                overwrite: false,
+            },
+        ];
+        assert!(apply_changes(&bad_overwrite, &policy).is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "fn keep() {}\n");
+
+        // Delete + failing missing edit must not delete the first file.
+        let bad_delete = vec![
+            Change::Delete {
+                file: existing.clone(),
+                recursive: false,
+            },
+            Change::Edit {
+                file: ws.join("src/does_not_exist.rs"),
+                edits: vec![e(0, 0, 0, 0, "x")],
+            },
+        ];
+        assert!(apply_changes(&bad_delete, &policy).is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "fn keep() {}\n");
+
+        // Case-only rename on Windows (`existing.rs` -> `Existing.rs`, `overwrite: false`) succeeds.
+        let renamed_case = ws.join("src/Existing.rs");
+        let case_only = vec![Change::Rename {
+            from: existing.clone(),
+            to: renamed_case.clone(),
+            overwrite: false,
+        }];
+        apply_changes(&case_only, &policy).unwrap();
+        assert_eq!(std::fs::read_to_string(&renamed_case).unwrap(), "fn keep() {}\n");
     }
 }

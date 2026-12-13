@@ -1227,3 +1227,113 @@ fn real_clangd_refreshes_diagnostics_after_open_and_unopened_header_edits() {
 
     pool.shutdown_all();
 }
+
+#[test]
+fn mock_lsp_does_not_lock_workspace_dir_and_evicts_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_bin = compile_mock_lsp(tmp.path());
+
+    // 1. Deleted workspace directory is NOT locked by the live LSP child and gets evicted.
+    let ws_del = tmp.path().join("ephemeral_proj");
+    std::fs::create_dir_all(ws_del.join("src")).unwrap();
+    std::fs::write(
+        ws_del.join("Cargo.toml"),
+        "[package]\nname = \"eph\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let file_del = ws_del.join("src").join("lib.rs");
+    std::fs::write(&file_del, "pub fn answer() -> i32 { 42 }\n").unwrap();
+
+    let pool = LspPool::new(InstallLayout::new(tmp.path().join("anvil")), Some(ws_del.clone()))
+        .with_server_override(
+            LanguageKind::Rust,
+            ServerCommand {
+                program: mock_bin.clone(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+        )
+        .with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        );
+
+    let diags = pool.diagnostics(&file_del, Some(Duration::from_secs(3))).unwrap();
+    assert!(diags.complete);
+    assert!(pool.has_active_clients());
+
+    // Deleting the workspace while the LSP process is still alive must succeed on Windows.
+    std::fs::remove_dir_all(&ws_del).expect("LSP child must not hold a CWD lock on workspace_root");
+    pool.evict_stale();
+    assert!(
+        !pool.has_active_clients(),
+        "evict_stale should shut down servers whose workspace directory no longer exists"
+    );
+
+    // 2. Idle timeout evicts inactive servers cleanly.
+    let ws_idle = tmp.path().join("idle_proj");
+    std::fs::create_dir_all(ws_idle.join("src")).unwrap();
+    std::fs::write(
+        ws_idle.join("Cargo.toml"),
+        "[package]\nname = \"idl\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let file_idle = ws_idle.join("src").join("lib.rs");
+    std::fs::write(&file_idle, "pub fn answer() -> i32 { 42 }\n").unwrap();
+
+    let idle_pool = LspPool::new(InstallLayout::new(tmp.path().join("anvil")), Some(ws_idle))
+        .with_server_override(
+            LanguageKind::Rust,
+            ServerCommand {
+                program: mock_bin,
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+        )
+        .with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            Duration::from_millis(80),
+        );
+
+    let _ = idle_pool.diagnostics(&file_idle, Some(Duration::from_secs(3))).unwrap();
+    assert!(idle_pool.has_active_clients());
+    std::thread::sleep(Duration::from_millis(120));
+    idle_pool.evict_stale();
+    assert!(!idle_pool.has_active_clients());
+}
+
+#[test]
+fn real_clangd_does_not_lock_workspace_dir() {
+    let layout = real_layout();
+    let clangd = layout
+        .toolchain_dir("llvm")
+        .join("bin")
+        .join(format!("clangd{}", std::env::consts::EXE_SUFFIX));
+    if !clangd.is_file() {
+        skip_real("real_clangd_does_not_lock_workspace_dir", "clangd missing");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("temp_c_proj");
+    std::fs::create_dir_all(&ws).unwrap();
+    let main_c = ws.join("main.c");
+    std::fs::write(
+        &main_c,
+        "int add(int a, int b) { return a + b; }\nint main(void) { return add(1, 2); }\n",
+    )
+    .unwrap();
+
+    let pool = LspPool::new(layout, Some(ws.clone()));
+    let diags = pool.diagnostics(&main_c, Some(Duration::from_secs(8))).unwrap();
+    assert!(diags.complete && diags.items.is_empty(), "{diags:?}");
+    let hover = pool.hover(&main_c, 2, 25).unwrap();
+    assert!(hover.is_some(), "expected clangd hover to work without workspace CWD");
+    assert!(pool.has_active_clients());
+
+    // Workspace deletion must succeed immediately while clangd is still running in the pool.
+    std::fs::remove_dir_all(&ws).expect("clangd must not lock workspace directory on Windows");
+    pool.evict_stale();
+    assert!(!pool.has_active_clients());
+}

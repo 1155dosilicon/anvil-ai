@@ -41,6 +41,32 @@ struct PoolEntry {
     client: Arc<LspClient>,
     /// For `clangd`, the `compile_commands.json` directory passed at spawn time.
     compile_commands_dir: Option<PathBuf>,
+    /// Fingerprint `(mtime, len)` of `compile_commands.json` when `clangd` started.
+    compile_commands_stamp: Option<(Option<std::time::SystemTime>, u64)>,
+}
+
+/// Active borrow of a pooled [`LspClient`]. Keeping an `Arc` clone ensures
+/// [`LspPool::evict_stale`] never shuts down a client with an in-flight call,
+/// and refreshes `last_used` on drop so long requests don't look immediately idle.
+struct ClientLease(Arc<LspClient>);
+
+impl std::ops::Deref for ClientLease {
+    type Target = LspClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ClientLease {
+    fn drop(&mut self) {
+        self.0.touch();
+    }
+}
+
+fn compile_commands_stamp(dir: Option<&Path>) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let meta = std::fs::metadata(dir?.join("compile_commands.json")).ok()?;
+    Some((meta.modified().ok(), meta.len()))
 }
 
 /// Result of [`LspPool::rename`].
@@ -163,24 +189,67 @@ impl LspPool {
         self
     }
 
-    /// Evict servers that have been idle longer than `idle_timeout` or have exited.
-    pub fn evict_stale(&self) {
+    /// Idle timeout before an unused language server is shut down.
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Whether at least one language server is currently cached in the pool.
+    pub fn has_active_clients(&self) -> bool {
+        !self.clients.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Remove servers that have been idle longer than `idle_timeout`, have exited,
+    /// or whose workspace directory no longer exists — skipping live servers that
+    /// currently have an in-flight call (`Arc::strong_count > 1`).
+    fn take_stale(&self) -> Vec<Arc<LspClient>> {
         let now = Instant::now();
-        let stale: Vec<Arc<LspClient>> = {
-            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = map
-                .iter()
-                .filter(|(_, e)| {
-                    !e.client.is_alive() || now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
-        };
+        let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<_> = map
+            .iter()
+            .filter(|(_, e)| {
+                let alive = e.client.is_alive();
+                if !alive {
+                    return true;
+                }
+                // Never evict a live server while another thread holds an active lease on it.
+                if Arc::strong_count(&e.client) > 1 {
+                    return false;
+                }
+                !e.client.workspace_root().is_dir()
+                    || now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
+    }
+
+    /// Evict servers that have been idle longer than `idle_timeout`, have exited,
+    /// or whose workspace directory no longer exists.
+    pub fn evict_stale(&self) {
+        let stale = self.take_stale();
         // Shutting a server down can take a while: never do it while holding the map lock.
         for client in stale {
-            client.shutdown();
+            if Arc::strong_count(&client) == 1 {
+                client.shutdown();
+            }
         }
+    }
+
+    /// Like [`Self::evict_stale`], but runs `shutdown()` on a background thread so
+    /// callers on an event loop (like the MCP stdio session) are never blocked.
+    pub fn evict_stale_background(&self) {
+        let stale = self.take_stale();
+        if stale.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for client in stale {
+                if Arc::strong_count(&client) == 1 {
+                    client.shutdown();
+                }
+            }
+        });
     }
 
     /// Shut down and remove any cached server of `kind` overlapping `workspace`
@@ -326,7 +395,7 @@ impl LspPool {
         EditPolicy::requested(unique)
     }
 
-    fn file_client(&self, file: &Path) -> Result<(PathBuf, Arc<LspClient>)> {
+    fn file_client(&self, file: &Path) -> Result<(PathBuf, ClientLease)> {
         let default_ws = self.current_default_workspace();
         let abs = resolve_file(file, default_ws.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
@@ -779,6 +848,7 @@ impl LspPool {
             .or_else(|| std::env::current_dir().ok())
             .ok_or_else(|| LspError::InvalidPath("cannot determine workspace directory".into()))?;
         let root = std::path::absolute(&root).unwrap_or(root);
+        let root = crate::uri::on_disk_path(&root);
         let kind = language_hint
             .or_else(|| detect_workspace_language(&root))
             .ok_or_else(|| LspError::UnsupportedFile { path: root.clone() })?;
@@ -792,19 +862,23 @@ impl LspPool {
             .map(|e| Arc::clone(&e.client))
     }
 
-    fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<Arc<LspClient>> {
+    fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<ClientLease> {
         self.evict_stale();
         let key = (kind, pool_root_key(root));
         let current_cc_dir = (kind == LanguageKind::Cpp)
             .then(|| find_compile_commands_dir(root))
             .flatten();
+        let current_cc_stamp = compile_commands_stamp(current_cc_dir.as_deref());
         let mut stale_to_shutdown: Option<Arc<LspClient>> = None;
         {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get(&key) {
-                let cc_changed = kind == LanguageKind::Cpp && entry.compile_commands_dir != current_cc_dir;
+                let cc_changed = kind == LanguageKind::Cpp
+                    && (entry.compile_commands_dir != current_cc_dir
+                        || entry.compile_commands_stamp != current_cc_stamp);
                 if entry.client.is_alive() && !cc_changed {
-                    return Ok(Arc::clone(&entry.client));
+                    entry.client.touch();
+                    return Ok(ClientLease(Arc::clone(&entry.client)));
                 }
                 if cc_changed {
                     stale_to_shutdown = map.remove(&key).map(|e| e.client);
@@ -812,7 +886,11 @@ impl LspPool {
             }
         }
         if let Some(old) = stale_to_shutdown {
-            old.shutdown();
+            // Only shut down immediately if no concurrent call is still using it;
+            // otherwise `LspClient::drop` shuts it down once the last lease drops.
+            if Arc::strong_count(&old) == 1 {
+                old.shutdown();
+            }
         }
         let cmd = self.resolve_server_command(kind, root, current_cc_dir.as_deref())?;
         let client = Arc::new(LspClient::start(kind, root.to_path_buf(), &cmd, self.init_timeout)?);
@@ -821,14 +899,17 @@ impl LspPool {
             if let Some(existing) = map.get(&key).filter(|e| e.client.is_alive()) {
                 // Another caller started a live server for the same workspace concurrently:
                 // keep it and shut down our duplicate outside the lock.
+                existing.client.touch();
                 (Arc::clone(&existing.client), Some(client))
             } else {
+                client.touch();
                 let dead = map
                     .insert(
                         key,
                         PoolEntry {
                             client: Arc::clone(&client),
                             compile_commands_dir: current_cc_dir,
+                            compile_commands_stamp: current_cc_stamp,
                         },
                     )
                     .map(|e| e.client);
@@ -836,9 +917,11 @@ impl LspPool {
             }
         };
         if let Some(old) = to_shutdown {
-            old.shutdown();
+            if Arc::strong_count(&old) == 1 {
+                old.shutdown();
+            }
         }
-        Ok(active)
+        Ok(ClientLease(active))
     }
 
     fn resolve_server_command(&self, kind: LanguageKind, _root: &Path, cc_dir: Option<&Path>) -> Result<ServerCommand> {
@@ -904,11 +987,13 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
 
 fn resolve_file(file: &Path, default_workspace: Option<&Path>) -> Result<PathBuf> {
     let candidate = if file.is_absolute() {
-        file.to_path_buf()
+        crate::uri::clean_lexical(file)
     } else if let Some(ws) = default_workspace {
-        ws.join(file)
+        crate::uri::clean_lexical(&ws.join(file))
     } else {
-        std::path::absolute(file).map_err(|e| LspError::InvalidPath(format!("{}: {e}", file.display())))?
+        std::path::absolute(file)
+            .map(|p| crate::uri::clean_lexical(&p))
+            .map_err(|e| LspError::InvalidPath(format!("{}: {e}", file.display())))?
     };
     if !candidate.is_file() {
         return Err(LspError::InvalidPath(format!(

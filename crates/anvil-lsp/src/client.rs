@@ -150,6 +150,8 @@ pub struct LspClient {
     /// Messages for the server, written by a dedicated thread (see [`writer_loop`]).
     outbox: mpsc::Sender<Value>,
     child: Mutex<Child>,
+    /// Windows Job Object containing the server and any children it starts (`cargo`/`rustc`).
+    job: Option<anvil_env::process::ChildJob>,
     next_id: AtomicI64,
     shared: Arc<SharedState>,
     open_docs: Mutex<HashMap<String, OpenDoc>>,
@@ -175,6 +177,18 @@ pub struct LspClient {
     _stderr: Option<JoinHandle<()>>,
 }
 
+/// Use a stable directory outside `workspace_root` as the child's CWD so Windows
+/// does not hold an open directory handle on `workspace_root` while the language
+/// server is alive (both `clangd` and `rust-analyzer` use `rootUri`/`workspaceFolders`).
+fn spawn_cwd(workspace_root: &Path) -> PathBuf {
+    let tmp = std::env::temp_dir();
+    if tmp.is_dir() {
+        tmp
+    } else {
+        workspace_root.to_path_buf()
+    }
+}
+
 impl LspClient {
     /// Start `server_cmd` for `workspace_root` and complete the LSP `initialize` handshake.
     pub fn start(
@@ -185,7 +199,7 @@ impl LspClient {
     ) -> Result<Self> {
         let mut cmd = Command::new(&server_cmd.program);
         cmd.args(&server_cmd.args)
-            .current_dir(&workspace_root)
+            .current_dir(spawn_cwd(&workspace_root))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -197,6 +211,7 @@ impl LspClient {
             server: server_cmd.program.display().to_string(),
             source,
         })?;
+        let job = anvil_env::process::ChildJob::for_child(&child);
 
         let stdin = child.stdin.take().ok_or(LspError::Disconnected { detail: None })?;
         let stdout = child.stdout.take().ok_or(LspError::Disconnected { detail: None })?;
@@ -211,7 +226,8 @@ impl LspClient {
         });
 
         let (outbox, outbox_rx) = mpsc::channel::<Value>();
-        thread::spawn(move || writer_loop(stdin, outbox_rx));
+        let writer_shared = Arc::clone(&shared);
+        thread::spawn(move || writer_loop(stdin, outbox_rx, writer_shared));
         let reader_shared = Arc::clone(&shared);
         let reader_outbox = outbox.clone();
         let reader = thread::spawn(move || {
@@ -250,6 +266,7 @@ impl LspClient {
             workspace_root: workspace_root.clone(),
             outbox,
             child: Mutex::new(child),
+            job,
             next_id: AtomicI64::new(1),
             shared,
             open_docs: Mutex::new(HashMap::new()),
@@ -472,7 +489,7 @@ impl LspClient {
         matches!(child.try_wait(), Ok(None))
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         if let Ok(mut ts) = self.last_used.lock() {
             *ts = Instant::now();
         }
@@ -697,7 +714,7 @@ impl LspClient {
         let raw_text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         let content = without_bom(raw_text);
         // Hold `open_docs` across `notify` so concurrent calls never send `didChange` before `didOpen`.
-        // `reader_loop` never touches `open_docs`, so lock order is strictly `open_docs -> stdin`.
+        // `reader_loop` never touches `open_docs`, and `send_raw` only queues onto `outbox`.
         let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = docs.get_mut(&doc_key) {
             let doc_uri = doc.uri.clone();
@@ -852,12 +869,13 @@ impl LspClient {
                 drop(store);
                 return Err(self.shared.disconnected_error());
             }
+            let server_ready = self.busy_locked(&store).is_none();
             if flycheck {
                 // rust-analyzer coalesces and cancels runs, so the predicted count of `end`
                 // events can overshoot: when no flycheck runs, the server is quiescent and
                 // nothing happened for a while, the diagnostics are as fresh as they will get.
-                let idle = store.flycheck_active == 0
-                    && (!store.status_seen || store.quiescent)
+                let idle = server_ready
+                    && store.flycheck_active == 0
                     && store.flycheck_last_event.is_some_and(|t| t.elapsed() >= FLYCHECK_IDLE)
                     && store.flycheck_completed > 0;
                 if idle && store.flycheck_completed < target_flycheck {
@@ -866,7 +884,7 @@ impl LspClient {
                         complete: true,
                     });
                 }
-                if store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
+                if server_ready && store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
                     let cur_seq = store.by_uri.get(&key).map(|(s, _, _)| *s).unwrap_or(0);
                     // rust-analyzer may flush the final `publishDiagnostics` (especially when
                     // clearing diagnostics to `[]`) right after sending `$/progress` `end`.
@@ -909,7 +927,7 @@ impl LspClient {
                         version_ok && (!needs_fresh || *seq > prev_seq)
                     }
                 };
-                if fresh {
+                if fresh && server_ready {
                     return Ok(DiagnosticsResult {
                         items: items.clone(),
                         complete: true,
@@ -1529,14 +1547,25 @@ impl LspClient {
         let _ = self.notify("exit", Value::Null);
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + Duration::from_millis(800);
+        let mut exited_cleanly = false;
         while Instant::now() < deadline {
             if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+                exited_cleanly = true;
+                break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = anvil_env::process::kill_tree(&mut child);
-        let _ = child.wait();
+        // Always terminate the job object (even after a clean parent exit) so lingering
+        // grandchildren like `cargo check` / `rustc` release workspace and lock handles.
+        let job_terminated = self.job.as_ref().is_some_and(anvil_env::process::ChildJob::terminate);
+        if !exited_cleanly {
+            if job_terminated {
+                let _ = child.kill();
+            } else {
+                let _ = anvil_env::process::kill_tree(&mut child);
+            }
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1546,13 +1575,29 @@ impl Drop for LspClient {
     }
 }
 
+fn mark_disconnected(shared: &SharedState) {
+    {
+        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        store.disconnected = true;
+    }
+    let waiters: Vec<_> = {
+        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(Err(shared.disconnected_error()));
+    }
+    shared.diag_cv.notify_all();
+}
+
 /// Write queued messages to the server's stdin until the pipe breaks or every sender is
 /// gone. Only this thread writes, so the reader (which must keep draining the server's
 /// stdout) never waits for the pipe: a server blocked writing to us while we block writing
 /// to it would otherwise deadlock both sides for good.
-fn writer_loop(mut stdin: ChildStdin, rx: mpsc::Receiver<Value>) {
+fn writer_loop(mut stdin: ChildStdin, rx: mpsc::Receiver<Value>, shared: Arc<SharedState>) {
     while let Ok(msg) = rx.recv() {
         if write_message(&mut stdin, &msg).is_err() {
+            mark_disconnected(&shared);
             break;
         }
     }
@@ -1741,18 +1786,7 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, outbox: mpsc::Sende
     }
 
     // Wake up any waiters on disconnect.
-    {
-        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
-        store.disconnected = true;
-    }
-    let waiters: Vec<_> = {
-        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.drain().map(|(_, tx)| tx).collect()
-    };
-    for tx in waiters {
-        let _ = tx.send(Err(shared.disconnected_error()));
-    }
-    shared.diag_cv.notify_all();
+    mark_disconnected(&shared);
 }
 
 /// Whether `file` lies in a Cargo package (a `Cargo.toml` in its directory or above).
@@ -1765,9 +1799,13 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 fn norm_path_key(p: &Path) -> String {
-    let s = p.display().to_string().replace('/', "\\").to_ascii_lowercase();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    s.trim_end_matches('\\').to_string()
+    let s = p.display().to_string().replace('/', "\\");
+    let s = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+    };
+    s.trim_end_matches('\\').to_lowercase()
 }
 
 fn is_cpp_header(path: &Path) -> bool {

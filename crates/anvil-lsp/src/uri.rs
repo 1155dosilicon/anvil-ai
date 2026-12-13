@@ -94,10 +94,27 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+/// Lexically collapse `.` and `..` components without resolving symlinks.
+pub(crate) fn clean_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Normalise a `file://` URI for map lookup (case-insensitive on Windows).
 pub fn normalize_uri(uri: &str) -> String {
     if let Some(path) = uri_to_path(uri) {
-        return path.to_string_lossy().replace('/', "\\").to_lowercase();
+        return clean_lexical(&path).to_string_lossy().replace('/', "\\").to_lowercase();
     }
     uri.to_string()
 }
@@ -109,16 +126,17 @@ pub fn normalize_uri(uri: &str) -> String {
 /// is a detached copy. Junctions, symlinks and `subst` drives are kept (only the case
 /// changes); a path that cannot be read is returned unchanged.
 pub(crate) fn on_disk_path(path: &Path) -> PathBuf {
+    let cleaned = clean_lexical(&strip_verbatim(path));
     // Fast path: `canonicalize` returns the on-disk case; use it when it only differs
-    // from `path` in case (no link, `subst` or 8.3 name resolved along the way).
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    // from `cleaned` in case (no link, `subst` or 8.3 name resolved along the way).
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
         let canon = strip_verbatim(&canon);
-        if canon.to_string_lossy().to_lowercase() == path.to_string_lossy().replace('/', "\\").to_lowercase() {
+        if canon.to_string_lossy().to_lowercase() == cleaned.to_string_lossy().replace('/', "\\").to_lowercase() {
             return canon;
         }
     }
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    for comp in cleaned.components() {
         match comp {
             Component::Normal(name) => {
                 let found = std::fs::read_dir(if out.as_os_str().is_empty() {
