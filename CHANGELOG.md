@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.1
+Bug fixes and hardening across the MCP server, LSP bridge, agent adapters, Windows process/uninstall handling, and bundle/core file operations.
+- **MCP (`anvil-mcp`):**
+  - Direct `cc_build` now resolves output paths cleanly and creates missing parent directories before invoking the compiler.
+  - Stale LSP client eviction is scheduled cleanly in the server loop instead of leaving idle servers lingering.
+  - Tightened JSON-RPC ID and parameter schema validation, plus refined single-file busy/root checks.
+- **LSP (`anvil-lsp`):**
+  - Hardened symbol resolution with a language-aware lexer (C/C++ and Rust raw strings, char literals, comments) so `symbol` lookups prefer code tokens over strings and comments.
+  - Language servers no longer hold the workspace directory as their working directory (avoiding Windows directory locks), and idle/stale clients are evicted via lease tracking.
+  - Improved `compile_commands.json` change detection, quiescent diagnostics handling, and multi-step transactional `documentChanges` validation and rollback.
+- **Agents, CLI & Shims (`anvil-agents`, `anvil-env`, `anvil-cli`):**
+  - Updated the OpenCode adapter and `agents print-config --format opencode` to use the `mcp.servers` layout.
+  - Uninstalled VS Code setups with leftover `~/.copilot/skills/` are no longer falsely detected, and previously recorded agents that have since vanished are pruned and stay silent in `doctor`.
+  - Hardened Windows Job Object lifecycle for child processes and made Add/Remove Programs uninstall-entry cleanup match install paths case-insensitively and ignore trailing slashes.
+- **Core & Bundles (`anvil-core`, `anvil-bundle`):**
+  - Rejected Windows reserved device names (`CON`, `NUL`, etc.) and unsafe path components during archive/bundle operations, and validated `target_subdir` before writing in `bundle pack` with case-insensitive manifest upserts.
+  - Added retry on transient Windows sharing/rename locks (`rename_with_retry`) and UTF-16 LE/BE BOM decoding when loading `manifest.json` and `state.json`.
+- **Docs:** Documented the repository context budget and scoped agent workflow in `.kiro/steering/anvil-dev.md`.
+
 ## 0.7.0
 Kiro CLI support, a hardening pass over bundles, shims, agent configs and the MCP/LSP servers, and an `uninstall` that keeps what is not its own.
 - **Agents (`anvil-agents`, `anvil-cli`):**
