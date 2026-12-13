@@ -1745,3 +1745,151 @@ fn cc_build_supports_makefile_via_mingw32_make() {
         "expected Makefile build to report output exe: {payload}"
     );
 }
+
+#[test]
+fn real_cc_build_direct_creates_missing_output_parent_dir() {
+    let layout = real_layout();
+    let clang = layout.toolchain_dir("llvm").join("bin").join("clang.exe");
+    let nasm = layout.toolchain_dir("build-tools").join("bin").join("nasm.exe");
+    if !clang.is_file() || !nasm.is_file() {
+        skip_real(
+            "real_cc_build_direct_creates_missing_output_parent_dir",
+            "Anvil clang/nasm not installed",
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("out_dir_proj");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    std::fs::write(
+        ws.join("src/ret.asm"),
+        "default rel\nglobal main\nsection .text\nmain:\n    xor eax, eax\n    ret\n",
+    )
+    .unwrap();
+
+    let registry = ToolRegistry::new(layout, ws.clone(), EnvMode::Sandbox(tmp.path().join("sandbox")));
+    let call = |id: u64, args: Value| {
+        let r = run_session(
+            &registry,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "cc_build", "arguments": args }
+            })],
+        );
+        parse_tool_payload(&r[0])
+    };
+
+    // Direct C build into a nested directory that does not exist yet.
+    let (p, err) = call(
+        1,
+        json!({ "file": "src/main.c", "output": "build-manual/nested/cdemo.exe" }),
+    );
+    assert!(!err, "{p}");
+    assert!(ws.join("build-manual/nested/cdemo.exe").is_file(), "{p}");
+
+    // Direct NASM link build into a nested non-existent directory.
+    let (p, err) = call(2, json!({ "file": "src/ret.asm", "output": "out-asm/bin/demo.exe" }));
+    assert!(!err, "{p}");
+    assert!(ws.join("out-asm/bin/demo.exe").is_file(), "{p}");
+
+    // NASM compile-only (`-c`) into a nested non-existent directory.
+    let (p, err) = call(
+        3,
+        json!({ "file": "src/ret.asm", "extra_args": ["-c"], "output": "out-asm/obj/ret.obj" }),
+    );
+    assert!(!err, "{p}");
+    assert!(ws.join("out-asm/obj/ret.obj").is_file(), "{p}");
+
+    // Specifying both `output` and `-o` in `extra_args` is rejected cleanly without creating `dir_a/`.
+    let (p, err) = call(
+        4,
+        json!({ "file": "src/main.c", "output": "dir_a/a.exe", "extra_args": ["-o", "dir_b/b.exe"] }),
+    );
+    assert!(err, "{p}");
+    assert!(
+        !ws.join("dir_a").exists(),
+        "conflicting output/-o must not create dir_a"
+    );
+}
+
+#[test]
+fn real_clangd_diagnostics_complete_omits_indexing_and_symbol_skips_strings() {
+    let layout = real_layout();
+    let clangd = layout.toolchain_dir("llvm").join("bin").join("clangd.exe");
+    if !clangd.is_file() {
+        skip_real(
+            "real_clangd_diagnostics_complete_omits_indexing_and_symbol_skips_strings",
+            "clangd not installed",
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("diag_sym_proj");
+    std::fs::create_dir_all(&ws).unwrap();
+    let main_c = ws.join("main.c");
+    let extra_c = ws.join("extra.c");
+    std::fs::write(
+        &main_c,
+        "#include <stdio.h>\nint mathx_add(int a, int b) { return a + b; }\nint main(void) {\n    printf(\"mathx_add(2, 3) = %d\\n\", mathx_add(2, 3));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&extra_c, "int other_fn(int x) { return x * 2; }\n").unwrap();
+    let dir = ws.display().to_string().replace('\\', "/");
+    std::fs::write(
+        ws.join("compile_commands.json"),
+        format!(
+            "[{{\"directory\": \"{dir}\", \"file\": \"main.c\", \"arguments\": [\"clang\", \"-c\", \"main.c\"]}},\n \
+              {{\"directory\": \"{dir}\", \"file\": \"extra.c\", \"arguments\": [\"clang\", \"-c\", \"extra.c\"]}}]\n"
+        ),
+    )
+    .unwrap();
+
+    let registry = ToolRegistry::new(layout, ws.clone(), EnvMode::Sandbox(tmp.path().join("sandbox")));
+    let res = run_session(
+        &registry,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "lsp_diagnostics", "arguments": { "file": "main.c" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "lsp_hover", "arguments": { "file": "main.c", "line": 4, "symbol": "mathx_add" } }
+            }),
+        ],
+    );
+
+    // Read-only LSP calls execute concurrently, so match responses by JSON-RPC id.
+    let diag_msg = res.iter().find(|r| r["id"] == 1).expect("missing id=1 response");
+    let hover_msg = res.iter().find(|r| r["id"] == 2).expect("missing id=2 response");
+
+    let (diag, err) = parse_tool_payload(diag_msg);
+    assert!(!err, "{diag}");
+    assert_eq!(diag["complete"], true, "{diag}");
+    assert!(
+        diag.get("indexing").is_none(),
+        "complete: true diagnostics must not emit contradictory `indexing`: {diag}"
+    );
+
+    let (hover, err) = parse_tool_payload(hover_msg);
+    assert!(!err, "{hover}");
+    assert_eq!(
+        hover["col"], 38,
+        "symbol should resolve call site, not string literal: {hover}"
+    );
+    assert!(
+        hover["hover"]["contents"]
+            .as_str()
+            .is_some_and(|c| c.contains("mathx_add")),
+        "hover on resolved call site should describe mathx_add: {hover}"
+    );
+}

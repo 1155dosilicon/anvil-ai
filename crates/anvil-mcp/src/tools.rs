@@ -34,8 +34,13 @@ struct RankedSymbols {
 
 /// Lower-case, backslash-separated, no `\\?\` prefix: for prefix comparisons on Windows.
 fn path_key(p: &Path) -> String {
-    let s = p.display().to_string().replace('/', "\\").to_ascii_lowercase();
-    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+    let s = p.display().to_string().replace('/', "\\");
+    let s = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+    };
+    s.trim_end_matches('\\').to_lowercase()
 }
 
 /// Order workspace symbol matches: symbols defined inside `workspace` first, then by
@@ -173,7 +178,7 @@ fn position_props() -> Value {
         "file": { "type": "string", "description": "Source file path." },
         "line": { "type": "integer", "minimum": 1, "description": "1-based line." },
         "col": { "type": "integer", "minimum": 1, "description": "1-based col (omit if `symbol` set)." },
-        "symbol": { "type": "string", "description": "Identifier on `line` (alternative to `col`)." },
+        "symbol": { "type": "string", "description": "Identifier on `line` (skips strings/comments; replaces `col`)." },
         "occurrence": { "type": "integer", "minimum": 1, "description": "1-based match index for `symbol` (1)." }
     })
 }
@@ -223,6 +228,18 @@ impl ToolRegistry {
 
     pub fn shutdown(&self) {
         self.lsp.shutdown_all();
+    }
+
+    pub fn has_active_lsp(&self) -> bool {
+        self.lsp.has_active_clients()
+    }
+
+    pub fn lsp_idle_timeout(&self) -> Duration {
+        self.lsp.idle_timeout()
+    }
+
+    pub fn evict_stale_lsp(&self) {
+        self.lsp.evict_stale_background();
     }
 
     /// True when this tool call is pure read-only and safe to execute concurrently
@@ -646,7 +663,7 @@ impl ToolRegistry {
         let errors: Vec<String> = obj
             .iter()
             .filter(|(_, v)| !v.is_null())
-            .filter_map(|(k, v)| check_param_value(k, &params.properties[k], v).err())
+            .filter_map(|(k, v)| check_param_value(tool, k, &params.properties[k], v).err())
             .collect();
         if errors.is_empty() {
             Ok(())
@@ -799,13 +816,51 @@ impl ToolRegistry {
         }
     }
 
+    /// Find the active MCP root (or `initial_workspace` before `roots/list`) that contains `abs_path`.
+    fn root_for_existing_path(&self, abs_path: &Path) -> Option<PathBuf> {
+        let key = path_key(abs_path);
+        let matches = |r: &Path| {
+            let rk = path_key(r);
+            !rk.is_empty() && (key == rk || key.starts_with(&format!("{rk}\\")))
+        };
+        let roots = self.roots.read().unwrap_or_else(|e| e.into_inner());
+        if !roots.is_empty() {
+            return roots.iter().find(|r| matches(r)).cloned();
+        }
+        matches(&self.initial_workspace).then(|| self.initial_workspace.clone())
+    }
+
     fn cc_build_request(&self, args: &Value, files: Vec<PathBuf>) -> Result<CcBuildRequest, String> {
         let explicit_dir = str_arg(args, "build_dir");
+        let workspace = self.workspace_near(args, files.first().map(PathBuf::as_path));
+        let output = match str_arg(args, "output") {
+            Some(raw) => {
+                if raw.ends_with(['/', '\\']) {
+                    return Err(format!("`output` must name a file, not a directory path (`{raw}`)"));
+                }
+                let p = Path::new(raw);
+                if matches!(p.components().next(), Some(std::path::Component::Prefix(_))) && !p.is_absolute() {
+                    return Err(format!(
+                        "drive-relative `output` path `{raw}` is not supported; pass a relative path or full absolute path"
+                    ));
+                }
+                let resolved = if p.is_absolute() {
+                    clean_path(p)
+                } else if str_arg(args, "workspace").is_some() {
+                    clean_path(&workspace.join(p))
+                } else if let Some(root) = files.first().and_then(|f| self.root_for_existing_path(f)) {
+                    clean_path(&root.join(p))
+                } else {
+                    clean_path(&workspace.join(p))
+                };
+                Some(resolved)
+            }
+            None => None,
+        };
         Ok(CcBuildRequest {
-            workspace: self.workspace_near(args, files.first().map(PathBuf::as_path)),
+            workspace,
             files,
-            // Like `files`: relative to `workspace` when given, else to the MCP roots.
-            output: str_arg(args, "output").map(|o| self.absolute_if(o, args)),
+            output,
             build_dir: explicit_dir.unwrap_or("build").to_string(),
             build_dir_explicit: explicit_dir.is_some(),
             build_type: str_arg(args, "build_type").unwrap_or("Debug").to_string(),
@@ -1017,6 +1072,16 @@ impl ToolRegistry {
         payload
     }
 
+    /// For single-file AST tools (`hover`, `definition`, `type_definition`, `symbols(file)`,
+    /// `code_actions` list), `clangd` answers from the file's AST without needing its background
+    /// index: once it returns a non-empty answer, omit the background-indexing banner.
+    fn busy_for_single_file(&self, path: &Path, empty: bool) -> Option<String> {
+        if !empty && LanguageKind::from_path(path) == Some(LanguageKind::Cpp) {
+            return None;
+        }
+        self.lsp.busy(path)
+    }
+
     fn resolve_position(&self, args: &Value) -> Result<(PathBuf, u32, u32), String> {
         let file = str_arg(args, "file").ok_or_else(|| "missing required parameter `file`".to_string())?;
         let line = u32_arg(args, "line").ok_or_else(|| "missing or invalid 1-based parameter `line`".to_string())?;
@@ -1076,17 +1141,24 @@ impl ToolRegistry {
             for f in raw_files {
                 push_unique(self.absolute(&f));
             }
-            let multi = paths.len() > 1;
-            let mut per_file = Vec::with_capacity(paths.len());
+            let total_files = paths.len();
+            let multi = total_files > 1;
+            let mut per_file = Vec::with_capacity(total_files);
             let mut total_count = 0usize;
             let mut total_errors = 0usize;
             let mut total_warnings = 0usize;
+            let mut failed_files = 0usize;
             let mut all_complete = true;
             let mut all_ok = true;
+            let mut any_incomplete = false;
             let mut any_busy: Option<String> = None;
+            let mut timed_out_langs: Vec<LanguageKind> = Vec::new();
             for path in paths {
-                // Once a file already timed out on a cold server, don't multiply full wait budgets across the batch.
-                let eff_wait = if all_complete {
+                let lang = LanguageKind::from_path(&path);
+                // Once a server already timed out on a cold start, don't multiply full wait budgets
+                // across remaining files of that same language (but don't starve a different server).
+                let server_timed_out = lang.is_some_and(|k| timed_out_langs.contains(&k));
+                let eff_wait = if !server_timed_out {
                     wait
                 } else {
                     Some(wait.map_or(Duration::from_millis(250), |w| w.min(Duration::from_millis(250))))
@@ -1099,8 +1171,16 @@ impl ToolRegistry {
                         total_errors += errors;
                         total_warnings += warnings;
                         all_complete &= res.complete;
-                        if any_busy.is_none() {
-                            any_busy = self.lsp.busy(&path);
+                        if !res.complete {
+                            any_incomplete = true;
+                            if let Some(k) = lang {
+                                if !timed_out_langs.contains(&k) {
+                                    timed_out_langs.push(k);
+                                }
+                            }
+                            if any_busy.is_none() {
+                                any_busy = self.lsp.busy(&path);
+                            }
                         }
                         per_file.push(json!({
                             "file": path,
@@ -1115,6 +1195,8 @@ impl ToolRegistry {
                     Err(e) if !multi => return ToolCallOutcome::err(e.to_string()),
                     Err(e) => {
                         all_ok = false;
+                        all_complete = false;
+                        failed_files += 1;
                         per_file.push(json!({
                             "file": path,
                             "ok": false,
@@ -1123,19 +1205,28 @@ impl ToolRegistry {
                     }
                 }
             }
+            let summary = if !all_ok {
+                format!("{failed_files} of {total_files} file(s) failed diagnostics")
+            } else {
+                format!("{total_errors} error(s), {total_warnings} warning(s) across {total_files} file(s)")
+            };
             let mut payload = json!({
                 "ok": all_ok,
+                "summary": summary,
                 "complete": all_complete,
                 "count": total_count,
                 "error_count": total_errors,
                 "warning_count": total_warnings,
                 "files": per_file
             });
-            if !all_complete {
+            let busy = if !any_incomplete {
+                None
+            } else {
                 payload["note"] = json!("the language server was still analysing when the wait ended; one or more files may be incomplete, call again (or pass a larger wait_ms)");
-            }
+                any_busy
+            };
             return ToolCallOutcome {
-                payload: self.annotate_busy(payload, any_busy, false),
+                payload: self.annotate_busy(payload, busy, false),
                 is_error: !all_ok,
             };
         }
@@ -1156,10 +1247,13 @@ impl ToolRegistry {
                     "warning_count": warnings,
                     "diagnostics": res.items
                 });
-                if !res.complete {
+                let busy = if res.complete {
+                    None
+                } else {
                     payload["note"] = json!("the language server was still analysing when the wait ended; the list may be incomplete, call again (or pass a larger wait_ms)");
-                }
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), false))
+                    self.lsp.busy(&path)
+                };
+                ToolCallOutcome::ok(self.annotate_busy(payload, busy, false))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -1200,7 +1294,7 @@ impl ToolRegistry {
             Ok(hover) => {
                 let empty = hover.is_none();
                 let payload = json!({ "ok": true, "file": path, "line": line, "col": col, "hover": hover });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -1217,7 +1311,7 @@ impl ToolRegistry {
                 let empty = locations.is_empty();
                 let payload =
                     json!({ "ok": true, "line": line, "col": col, "count": locations.len(), "locations": locations });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -1262,7 +1356,7 @@ impl ToolRegistry {
                 let empty = locations.is_empty();
                 let payload =
                     json!({ "ok": true, "line": line, "col": col, "count": locations.len(), "locations": locations });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -1356,7 +1450,7 @@ impl ToolRegistry {
                         "count": symbols.len(),
                         "symbols": symbols
                     });
-                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                    ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
@@ -1367,7 +1461,17 @@ impl ToolRegistry {
             );
         };
         let ws = self.resolve_workspace(args);
-        let hint = str_arg(args, "language").and_then(LanguageKind::parse_hint);
+        let hint = match str_arg(args, "language") {
+            Some(raw) => match LanguageKind::parse_hint(raw) {
+                Some(lang) => Some(lang),
+                None => {
+                    return ToolCallOutcome::err(format!(
+                        "invalid parameter `language`: `{raw}` (use `rust`, `c`, or `cpp`)"
+                    ));
+                }
+            },
+            None => None,
+        };
         let include_external = bool_arg(args, "include_external").unwrap_or(false);
         match self
             .lsp
@@ -1426,8 +1530,10 @@ impl ToolRegistry {
                     outcome.total_edits,
                     if outcome.complete {
                         ""
-                    } else {
+                    } else if apply {
                         " (incomplete: the language server is still indexing, not written)"
+                    } else {
+                        " (incomplete: the language server is still indexing)"
                     }
                 ));
                 ToolCallOutcome::ok(payload)
@@ -1441,7 +1547,17 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        let end_line = u32_arg(args, "end_line").unwrap_or(line).max(line);
+        let end_line = match args.get("end_line") {
+            None | Some(Value::Null) => line,
+            Some(_) => match u32_arg(args, "end_line") {
+                Some(v) => v.max(line),
+                None => {
+                    return ToolCallOutcome::err(
+                        "invalid 1-based parameter `end_line` (expected integer in 1..=u32::MAX)",
+                    );
+                }
+            },
+        };
         let default_end_col = if end_line == line {
             str_arg(args, "symbol")
                 .map(|s| col.saturating_add(s.encode_utf16().count() as u32))
@@ -1449,7 +1565,17 @@ impl ToolRegistry {
         } else {
             col
         };
-        let raw_end_col = u32_arg(args, "end_col").unwrap_or(default_end_col);
+        let raw_end_col = match args.get("end_col") {
+            None | Some(Value::Null) => default_end_col,
+            Some(_) => match u32_arg(args, "end_col") {
+                Some(v) => v,
+                None => {
+                    return ToolCallOutcome::err(
+                        "invalid 1-based parameter `end_col` (expected integer in 1..=u32::MAX)",
+                    );
+                }
+            },
+        };
         let end_col = if end_line == line {
             raw_end_col.max(col)
         } else {
@@ -1482,7 +1608,7 @@ impl ToolRegistry {
                     if !empty {
                         payload["hint"] = json!("call again with `apply: <index>` to apply one");
                     }
-                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                    ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
@@ -1653,9 +1779,12 @@ fn bool_arg(args: &Value, key: &str) -> Option<bool> {
 
 /// JSON Schema `integer`: a JSON integer, or a number with a zero fraction such as `1.0`.
 fn int_value(v: &Value) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63 (9223372036854775808.0), so the upper bound
+    // must be strictly less than 2^63 to avoid saturating out-of-range floats to `i64::MAX`.
+    const I64_UPPER_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
     v.as_i64().or_else(|| {
         v.as_f64()
-            .filter(|f| f.fract() == 0.0 && (i64::MIN as f64..=i64::MAX as f64).contains(f))
+            .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < I64_UPPER_EXCLUSIVE)
             .map(|f| f as i64)
     })
 }
@@ -1715,7 +1844,7 @@ fn describe_value(v: &Value) -> String {
 
 /// Check one non-null argument against its property schema (`type`, `enum`, `minimum`,
 /// array `items`, object `additionalProperties`).
-fn check_param_value(key: &str, schema: &Value, v: &Value) -> Result<(), String> {
+fn check_param_value(tool: &str, key: &str, schema: &Value, v: &Value) -> Result<(), String> {
     let mismatch = |expected: &str| Err(format!("`{key}` must be {expected}, got {}", describe_value(v)));
     match schema["type"].as_str() {
         Some("string") => {
@@ -1728,7 +1857,11 @@ fn check_param_value(key: &str, schema: &Value, v: &Value) -> Result<(), String>
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            if !allowed.is_empty() && !ENUM_WITH_ALIASES.contains(&key) && !allowed.contains(&s) {
+            // `guide_read.name` also accepts custom local skills in `ANVIL_HOME/skills/<name>.md`;
+            // `call_guide_read` validates and lists available guides if not found.
+            let allow_custom_guide = tool == "guide_read" && key == "name";
+            if !allowed.is_empty() && !allow_custom_guide && !ENUM_WITH_ALIASES.contains(&key) && !allowed.contains(&s)
+            {
                 return mismatch(&format!("one of {}", allowed.join(", ")));
             }
         }
@@ -2286,5 +2419,73 @@ mod tests {
             registry.absolute_if("src/only_b.c", &json!({ "workspace": root_a.display().to_string() })),
             root_a.join("src").join("only_b.c")
         );
+
+        // Relative `output` resolves against the root containing `files[0]` (`root_b`), not `root_a`.
+        let req = registry
+            .cc_build_request(
+                &json!({ "output": "out/app.exe" }),
+                vec![root_b.join("src").join("only_b.c")],
+            )
+            .unwrap();
+        assert_eq!(req.output, Some(root_b.join("out").join("app.exe")));
+    }
+
+    #[test]
+    fn custom_local_guide_validation_and_parameter_edge_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(tmp.path().join("anvil"));
+        std::fs::create_dir_all(layout.skills_dir()).unwrap();
+        std::fs::write(layout.skills_dir().join("custom-team.md"), "# Team Guide\n").unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let registry = ToolRegistry::new(layout, ws.clone(), EnvMode::Sandbox(tmp.path().join("sandbox")));
+
+        // Custom local skill in ANVIL_HOME/skills/ is readable via `guide_read`.
+        let res = registry.call_tool("guide_read", &json!({ "name": "custom-team" }));
+        assert!(!res.is_error, "{:?}", res.payload);
+        assert_eq!(res.payload["content"], "# Team Guide\n");
+
+        // Unknown guide still errors clearly with available guides.
+        let bad_guide = registry.call_tool("guide_read", &json!({ "name": "nonexistent-guide" }));
+        assert!(bad_guide.is_error);
+        assert!(bad_guide.payload["error"].as_str().unwrap().contains("unknown guide"));
+
+        // `lsp_symbols` rejects unknown `language` hints instead of silently ignoring them.
+        let bad_lang = registry.call_tool("lsp_symbols", &json!({ "query": "main", "language": "python" }));
+        assert!(bad_lang.is_error);
+        assert!(
+            bad_lang.payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid parameter `language`"),
+            "{}",
+            bad_lang.payload
+        );
+
+        // Multi-file `lsp_diagnostics` reports `ok: false`, `complete: false`, and `summary` on errors.
+        let diag = registry.call_tool("lsp_diagnostics", &json!({ "files": ["missing1.rs", "missing2.rs"] }));
+        assert!(diag.is_error);
+        assert_eq!(diag.payload["ok"], false);
+        assert_eq!(diag.payload["complete"], false);
+        assert!(diag.payload["summary"].as_str().unwrap().contains("failed"));
+
+        // `cc_build` rejects drive-relative outputs and trailing directory slashes.
+        assert!(registry
+            .cc_build_request(&json!({ "output": "C:nested/app.exe" }), vec![])
+            .is_err());
+        assert!(registry
+            .cc_build_request(&json!({ "output": "out/dir/" }), vec![])
+            .is_err());
+
+        // `int_value` rejects 2^63 (must not saturate to `i64::MAX`), and `end_line` rejects > u32::MAX.
+        assert_eq!(int_value(&json!(9_223_372_036_854_775_808.0_f64)), None);
+        let src = ws.join("a.rs");
+        std::fs::write(&src, "fn main() {}\n").unwrap();
+        let bad_end = registry.call_tool(
+            "lsp_code_actions",
+            &json!({ "file": "a.rs", "line": 1, "col": 1, "end_line": 5_000_000_000_i64 }),
+        );
+        assert!(bad_end.is_error);
+        assert!(bad_end.payload["error"].as_str().unwrap().contains("end_line"));
     }
 }

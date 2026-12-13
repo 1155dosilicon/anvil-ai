@@ -17,6 +17,31 @@ use super::link::{attach_link_notes, retry_or_diagnose_output_lock};
 use super::report::{clean_text, finish_report, RunParts, ToolchainRunReport};
 use super::{apply_extra_env, full_command, path_fallback_warning, require_tool, CallContext, ToolchainSource};
 
+fn resolve_output_path(workspace: &Path, p: &Path) -> Result<PathBuf, String> {
+    let raw = p.to_string_lossy();
+    if raw.ends_with(['/', '\\']) {
+        return Err(format!("output path must name a file, not a directory (`{raw}`)"));
+    }
+    if matches!(p.components().next(), Some(std::path::Component::Prefix(_))) && !p.is_absolute() {
+        return Err(format!(
+            "drive-relative output path `{raw}` is not supported; pass a relative path or full absolute path"
+        ));
+    }
+    Ok(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace.join(p)
+    })
+}
+
+fn ensure_output_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output directory {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
 fn nasm_defines_entry(path: &Path, symbol: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
@@ -59,6 +84,11 @@ fn compile_nasm_files(
             "compile-only flags (-c/-S/-E) cannot be combined with mixed NASM and C/C++ files; compile them in separate cc_build calls".into(),
         );
     }
+    if compile_only && nasm_files.len() > 1 && (req.output.is_some() || extra_out.is_some()) {
+        return Err(
+            "cannot specify `output` or `-o` with `-c` and multiple assembly files; compile them individually or omit `output`".into(),
+        );
+    }
     let _obj_tmp = if compile_only {
         None
     } else {
@@ -78,18 +108,16 @@ fn compile_nasm_files(
             let stem = asm.file_stem().and_then(|s| s.to_str()).unwrap_or("asm");
             tmp.path().join(format!("{stem}_{idx}.obj"))
         } else if nasm_files.len() == 1 && cc_files.is_empty() {
-            if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
-                if p.is_absolute() {
-                    p
-                } else {
-                    req.workspace.join(p)
-                }
+            if let Some(p) = req.output.as_deref().or(extra_out.as_deref()) {
+                resolve_output_path(&req.workspace, p)?
             } else {
                 asm.with_extension("obj")
             }
         } else {
             asm.with_extension("obj")
         };
+
+        ensure_output_parent(&obj)?;
 
         let mut nasm_args = vec!["-f".into(), "win64".into()];
         if wants_default_debug_info(&req.extra_args) {
@@ -158,12 +186,8 @@ fn compile_nasm_files(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(&req.workspace);
-    let out_path = if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
-        if p.is_absolute() {
-            p
-        } else {
-            req.workspace.join(p)
-        }
+    let out_path = if let Some(p) = req.output.as_deref().or(extra_out.as_deref()) {
+        resolve_output_path(&req.workspace, p)?
     } else {
         let stem = first
             .file_stem()
@@ -267,6 +291,8 @@ fn compile_nasm_files(
         args.push("-o".into());
         args.push(out_path.display().to_string());
     }
+
+    ensure_output_parent(&out_path)?;
 
     let make_link_cmd = || {
         let mut cmd = Command::new(&compiler.path);
@@ -381,15 +407,15 @@ pub(super) fn compile_cc_files(
 
     let compile_only = req.extra_args.iter().any(|a| matches!(a.as_str(), "-c" | "-S" | "-E"));
     let extra_out = extra_args_output(&req.extra_args);
+    if req.output.is_some() && extra_out.is_some() {
+        return Err("cannot specify both `output` and `-o` in `extra_args`".into());
+    }
     let source_dir = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(&req.workspace);
-    let out_path = match (&req.output, &extra_out) {
-        (Some(p), _) if p.is_absolute() => Some(p.clone()),
-        (Some(p), _) => Some(req.workspace.join(p)),
-        (None, Some(p)) if p.is_absolute() => Some(p.clone()),
-        (None, Some(p)) => Some(req.workspace.join(p)),
+    let out_path = match (req.output.as_deref(), extra_out.as_deref()) {
+        (Some(p), _) | (None, Some(p)) => Some(resolve_output_path(&req.workspace, p)?),
         (None, None) if compile_only => None,
         (None, None) => {
             let stem = first
@@ -443,6 +469,10 @@ pub(super) fn compile_cc_files(
         }
     }
     args.extend(req.extra_args.iter().cloned());
+
+    if let Some(out) = &out_path {
+        ensure_output_parent(out)?;
+    }
 
     let make_cc_cmd = || {
         let mut cmd = Command::new(&compiler.path);

@@ -41,6 +41,9 @@ const ROOTS_REQ_ID_PREFIX: &str = "anvil-roots-";
 /// How long queued tool calls wait for the client's answer to an outstanding `roots/list`
 /// request, so the first call resolves relative paths against the client's roots.
 const ROOTS_WAIT_BUDGET: Duration = Duration::from_secs(2);
+/// How often an idle MCP session checks whether cached LSP servers exceeded their idle
+/// timeout or had their workspace directory removed (only active while an LSP is running).
+const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil: offline Windows x86_64 toolchain (Clang/LLVM, Rust gnullvm/UCRT, CMake/Ninja/CTest, Make, NASM, LLDB, clangd, rust-analyzer). \
@@ -147,6 +150,7 @@ struct ProgressEvent {
     token: Value,
     progress: u64,
     message: String,
+    cancel: Arc<AtomicBool>,
 }
 
 fn cancel_all(in_flight: &[InFlightCall]) {
@@ -256,23 +260,23 @@ enum Envelope<'m> {
 
 static NULL: Value = Value::Null;
 
+fn is_valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
 /// `-32600` for a message that has an `id` (echoed when it is a valid one), nothing otherwise.
 fn invalid_request<'m>(id: Option<&Value>, message: &str) -> Envelope<'m> {
     match id {
         Some(id) => {
-            let id = if id.is_string() || id.is_number() {
-                id.clone()
-            } else {
-                Value::Null
-            };
+            let id = if is_valid_id(id) { id.clone() } else { Value::Null };
             Envelope::Invalid(json_error(id, -32600, format!("Invalid Request: {message}")))
         }
         None => Envelope::Ignored,
     }
 }
 
-/// Check the envelope: MCP requires `"jsonrpc": "2.0"` and a string or number request `id`
-/// (never null). Messages without `method` are responses and are not checked.
+/// Check the envelope: MCP requires `"jsonrpc": "2.0"` and a string or integer request `id`
+/// (never null). Messages without `method` are responses when they carry `result`/`error`.
 fn classify(msg: &Value) -> Envelope<'_> {
     let Some(obj) = msg.as_object() else {
         return Envelope::Invalid(json_error(Value::Null, -32600, "Invalid Request: expected JSON object"));
@@ -280,9 +284,15 @@ fn classify(msg: &Value) -> Envelope<'_> {
     let id = obj.get("id");
     let method = match obj.get("method") {
         Some(Value::String(m)) => m.as_str(),
-        Some(_) => return invalid_request(id, "`method` must be a string"),
+        Some(_) => {
+            let echo = id.filter(|v| is_valid_id(v)).cloned().unwrap_or(Value::Null);
+            return Envelope::Invalid(json_error(echo, -32600, "Invalid Request: `method` must be a string"));
+        }
         None if obj.contains_key("result") || obj.contains_key("error") => return Envelope::Response,
-        None => return invalid_request(id, "missing method"),
+        None => {
+            let echo = id.filter(|v| is_valid_id(v)).cloned().unwrap_or(Value::Null);
+            return Envelope::Invalid(json_error(echo, -32600, "Invalid Request: missing method"));
+        }
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return invalid_request(id, "`jsonrpc` must be \"2.0\"");
@@ -290,7 +300,7 @@ fn classify(msg: &Value) -> Envelope<'_> {
     let params = obj.get("params").unwrap_or(&NULL);
     match id {
         None => Envelope::Notification { method, params },
-        Some(id) if id.is_string() || id.is_number() => Envelope::Request {
+        Some(id) if is_valid_id(id) => Envelope::Request {
             id: id.clone(),
             method,
             params,
@@ -298,7 +308,7 @@ fn classify(msg: &Value) -> Envelope<'_> {
         Some(_) => Envelope::Invalid(json_error(
             Value::Null,
             -32600,
-            "Invalid Request: `id` must be a string or number",
+            "Invalid Request: `id` must be a string or integer",
         )),
     }
 }
@@ -312,6 +322,8 @@ struct Session<'r, 'w, W: Write> {
     in_flight: Vec<InFlightCall>,
     roots: RootsState,
     stdin_open: bool,
+    /// Next monotonic deadline to sweep idle/deleted-workspace LSP servers.
+    next_lsp_evict: Option<Instant>,
 }
 
 impl<'r, W: Write> Session<'r, '_, W> {
@@ -337,6 +349,29 @@ impl<'r, W: Write> Session<'r, '_, W> {
         Ok(())
     }
 
+    fn evict_interval(&self) -> Duration {
+        LSP_EVICT_INTERVAL.min(self.registry.lsp_idle_timeout().max(Duration::from_millis(50)))
+    }
+
+    /// Sweep idle or deleted-workspace LSP servers on a monotonic schedule so periodic
+    /// non-LSP traffic (`ping`, `cc_build`, `rust_cargo`) cannot starve eviction.
+    fn maybe_evict_lsp(&mut self) {
+        if !self.registry.has_active_lsp() {
+            self.next_lsp_evict = None;
+            return;
+        }
+        let now = Instant::now();
+        let interval = self.evict_interval();
+        match self.next_lsp_evict {
+            None => self.next_lsp_evict = Some(now + interval),
+            Some(due) if now >= due => {
+                self.registry.evict_stale_lsp();
+                self.next_lsp_evict = self.registry.has_active_lsp().then(|| Instant::now() + interval);
+            }
+            Some(_) => {}
+        }
+    }
+
     fn run<'scope>(
         &mut self,
         scope: &'scope thread::Scope<'scope, 'r>,
@@ -357,15 +392,25 @@ impl<'r, W: Write> Session<'r, '_, W> {
                 }
             }
             self.dispatch(scope, &done_tx, &progress_tx);
+            self.maybe_evict_lsp();
 
             if !self.stdin_open && self.queue.is_empty() && self.in_flight.is_empty() {
                 return Ok(());
             }
             let waiting_for_roots = self.roots.waiting_for_roots(self.stdin_open) && !self.queue.is_empty();
             if self.stdin_open && self.in_flight.is_empty() && !waiting_for_roots {
-                match lines.recv() {
-                    Ok(item) => self.accept(item)?,
-                    Err(_) => self.close_stdin(),
+                if let Some(due) = self.next_lsp_evict {
+                    let poll = due.saturating_duration_since(Instant::now());
+                    match lines.recv_timeout(poll) {
+                        Ok(item) => self.accept(item)?,
+                        Err(mpsc::RecvTimeoutError::Timeout) => self.maybe_evict_lsp(),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => self.close_stdin(),
+                    }
+                } else {
+                    match lines.recv() {
+                        Ok(item) => self.accept(item)?,
+                        Err(_) => self.close_stdin(),
+                    }
                 }
             } else if self.stdin_open {
                 match lines.recv_timeout(Duration::from_millis(15)) {
@@ -510,6 +555,9 @@ impl<'r, W: Write> Session<'r, '_, W> {
 
     fn flush_progress(&mut self, progress_rx: &mpsc::Receiver<ProgressEvent>) -> io::Result<()> {
         while let Ok(ev) = progress_rx.try_recv() {
+            if ev.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
             self.send(&json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/progress",
@@ -561,6 +609,7 @@ where
         in_flight: Vec::new(),
         roots: RootsState::new(),
         stdin_open: true,
+        next_lsp_evict: None,
     };
     let result = thread::scope(|scope| {
         let result = catch_unwind(AssertUnwindSafe(|| session.run(scope, &line_rx))).unwrap_or_else(|panic| {
@@ -609,19 +658,24 @@ fn spawn_tool_call<'scope, 'env>(
     in_flight: &mut Vec<InFlightCall>,
 ) {
     let mut ctx = CallContext::default();
+    let cancel = Arc::clone(&ctx.cancel);
     if let Some(token) = call.progress_token {
         let tx = progress_tx.clone();
         let counter = AtomicU64::new(0);
+        let prog_cancel = Arc::clone(&cancel);
         ctx.progress = Some(Arc::new(move |msg: &str| {
+            if prog_cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
             let _ = tx.send(ProgressEvent {
                 token: token.clone(),
                 progress: n,
                 message: msg.to_string(),
+                cancel: Arc::clone(&prog_cancel),
             });
         }));
     }
-    let cancel = Arc::clone(&ctx.cancel);
     in_flight.push(InFlightCall {
         id: call.id.clone(),
         cancel: Arc::clone(&cancel),
@@ -919,6 +973,13 @@ mod tests {
             (json!("a"), -32600)
         );
         assert_eq!(error(r#"{"jsonrpc":"2.0","id":5,"method":7}"#), (json!(5), -32600));
+        assert_eq!(
+            error(r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#),
+            (Value::Null, -32600)
+        );
+        assert_eq!(error("{}"), (Value::Null, -32600));
+        assert_eq!(error(r#"{"jsonrpc":"2.0"}"#), (Value::Null, -32600));
+        assert_eq!(error(r#"{"jsonrpc":"2.0","method":123}"#), (Value::Null, -32600));
         assert_eq!(error("[1,2]"), (Value::Null, -32600));
         assert_eq!(error("{nope"), (Value::Null, -32700));
         // Invalid notifications have no id to answer.
