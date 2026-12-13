@@ -20,6 +20,9 @@ pub fn decode_text(bytes: Vec<u8>) -> io::Result<String> {
         String::from_utf16(&units).map_err(|_| invalid("stream did not contain valid UTF-16"))
     };
     match bytes.as_slice() {
+        [0xFF, 0xFE, 0x00, 0x00, ..] | [0x00, 0x00, 0xFE, 0xFF, ..] => {
+            Err(invalid("UTF-32 text is not supported; save as UTF-8 or UTF-16"))
+        }
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
         _ => {
@@ -66,5 +69,8 @@ mod tests {
         assert!(decode_text(vec![0x7B, 0xFF, 0x7D]).is_err(), "invalid UTF-8");
         // Unpaired surrogate.
         assert!(decode_text(vec![0xFF, 0xFE, 0x00, 0xD8]).is_err());
+        // UTF-32 LE/BE BOMs must not be decoded as UTF-16 with NULs.
+        assert!(decode_text(vec![0xFF, 0xFE, 0x00, 0x00, 0x7B, 0x00, 0x00, 0x00]).is_err());
+        assert!(decode_text(vec![0x00, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x7B]).is_err());
     }
 }

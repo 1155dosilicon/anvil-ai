@@ -6,8 +6,9 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::archive::rename_with_retry;
 use crate::error::{CoreError, IoContext, Result};
-use crate::text::strip_bom;
+use crate::text::decode_text;
 use crate::SCHEMA_VERSION;
 
 pub const STATE_FILE: &str = "state.json";
@@ -56,14 +57,16 @@ impl InstallState {
         }
     }
 
-    /// Load a state file; `Ok(None)` if it does not exist. A leading UTF-8 BOM is ignored.
+    /// Load a state file; `Ok(None)` if it does not exist. UTF-8 (with or without BOM)
+    /// and UTF-16 LE/BE with BOM are accepted.
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).at(path),
         };
-        let state: InstallState = serde_json::from_str(strip_bom(&text)).map_err(|source| CoreError::Json {
+        let text = decode_text(bytes).at(path)?;
+        let state: InstallState = serde_json::from_str(&text).map_err(|source| CoreError::Json {
             path: path.to_path_buf(),
             source,
         })?;
@@ -94,20 +97,11 @@ impl InstallState {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        let mut attempt = 0;
-        loop {
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => return Ok(()),
-                Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e).at(path);
-                }
-            }
-        }
+        rename_with_retry(&tmp, path)
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+            .at(path)
     }
 
     /// Insert or replace a bundle record (matched by id) and refresh `installed_at`.

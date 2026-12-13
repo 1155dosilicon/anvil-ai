@@ -3,12 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use anvil_agents::skills::embedded as embedded_skills;
 use anvil_agents::templates::USB_TEMPLATES;
+use anvil_core::archive::rename_with_retry;
 use anvil_core::hash::sha256_file;
-use anvil_core::paths::{is_safe_component, is_safe_relative_path};
+use anvil_core::paths::{check_target_subdir, is_safe_component};
 use anvil_core::{pack_dir_tar_zst, BundleSpec, Manifest, Platform, ANVIL_VERSION, MANIFEST_FILE};
 use anvil_env::MANAGED_TOOLS;
 use serde::Serialize;
@@ -227,14 +227,7 @@ pub fn pack_bundle(req: &PackRequest<'_>) -> Result<PackReport> {
         .target_subdir
         .map(str::to_string)
         .unwrap_or_else(|| format!("toolchains/{}", req.id));
-    if !is_safe_relative_path(&target_subdir) {
-        return Err(BundleError::InvalidRecipe(format!(
-            "unsafe target_subdir '{target_subdir}'"
-        )));
-    }
-
-    let info = pack_dir_tar_zst(req.source_dir, &out_path, req.level.clamp(1, 19))?;
-    let tools = detect_tools_in_source(req.source_dir, req.platform);
+    check_target_subdir(&target_subdir).map_err(BundleError::InvalidRecipe)?;
 
     let manifest_path = req.usb_dir.join(MANIFEST_FILE);
     let mut manifest = if manifest_path.is_file() {
@@ -243,6 +236,42 @@ pub fn pack_bundle(req: &PackRequest<'_>) -> Result<PackReport> {
         Manifest::new(Vec::new())
     };
     manifest.anvil_version = ANVIL_VERSION.to_string();
+
+    // Validate the resulting manifest entry (target/id collisions, etc.) before writing
+    // or overwriting the archive on disk.
+    let mut preview = manifest.clone();
+    let preview_spec = BundleSpec {
+        id: req.id.to_string(),
+        platform: req.platform,
+        archive: rel_archive.clone(),
+        sha256: "0".repeat(64),
+        size_bytes: 1,
+        target_subdir: target_subdir.clone(),
+        version: req.version.to_string(),
+        tools: Vec::new(),
+    };
+    if let Some(slot) = preview
+        .bundles
+        .iter_mut()
+        .find(|b| b.id.eq_ignore_ascii_case(&preview_spec.id) && b.platform == preview_spec.platform)
+    {
+        *slot = preview_spec;
+    } else {
+        preview.bundles.push(preview_spec);
+    }
+    preview.validate()?;
+
+    let mut tmp_name = out_path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_out = out_path.with_file_name(tmp_name);
+    let info = match pack_dir_tar_zst(req.source_dir, &tmp_out, req.level.clamp(1, 19)) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(e.into());
+        }
+    };
+    let tools = detect_tools_in_source(req.source_dir, req.platform);
 
     let spec = BundleSpec {
         id: req.id.to_string(),
@@ -257,13 +286,20 @@ pub fn pack_bundle(req: &PackRequest<'_>) -> Result<PackReport> {
     if let Some(slot) = manifest
         .bundles
         .iter_mut()
-        .find(|b| b.id == spec.id && b.platform == spec.platform)
+        .find(|b| b.id.eq_ignore_ascii_case(&spec.id) && b.platform == spec.platform)
     {
         *slot = spec;
     } else {
         manifest.bundles.push(spec);
     }
-    manifest.validate()?;
+    if let Err(e) = manifest.validate() {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(e.into());
+    }
+    rename_with_retry(&tmp_out, &out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_out);
+        io_err(&out_path)(e)
+    })?;
     save_manifest(&manifest_path, &manifest)?;
 
     Ok(PackReport {
@@ -616,7 +652,7 @@ fn sync_one_bundle(recipe: &BundleRecipe, opts: &SyncOptions) -> Result<PackRepo
     if let Some(slot) = manifest
         .bundles
         .iter_mut()
-        .find(|b| b.id == spec.id && b.platform == spec.platform)
+        .find(|b| b.id.eq_ignore_ascii_case(&spec.id) && b.platform == spec.platform)
     {
         *slot = spec;
     } else {
@@ -698,20 +734,6 @@ fn download_artifact(artifact: &UpstreamArtifact, dest: &Path) -> Result<()> {
     }
     rename_with_retry(&tmp, dest).map_err(io_err(dest))?;
     Ok(())
-}
-
-pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut attempt = 0;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(50 * attempt));
-            }
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// Write `contents` to `<path>.tmp` (extension replaced by `json.tmp`), then rename it over `path`.
@@ -971,5 +993,60 @@ mod tests {
         fs::write(&dlltool, b"binutils-dlltool").unwrap();
         let rust_tools = detect_tools_in_source(&rust, Platform::WindowsX86_64);
         assert_eq!(rust_tools, vec!["rustc", "dlltool"]);
+    }
+
+    #[test]
+    fn pack_bundle_validates_target_subdir_before_writing_and_upserts_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb = tmp.path().join("usb");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(src.join("bin/clang.exe"), b"x").unwrap();
+
+        let err = pack_bundle(&PackRequest {
+            usb_dir: &usb,
+            source_dir: &src,
+            id: "llvm",
+            platform: Platform::WindowsX86_64,
+            version: "1.0",
+            target_subdir: Some("backups"),
+            archive_name: None,
+            level: 1,
+        });
+        assert!(err.is_err());
+        assert!(
+            !usb.join("bundles/windows-x86_64/llvm.tar.zst").exists(),
+            "invalid target_subdir must fail before writing archive"
+        );
+
+        let first = pack_bundle(&PackRequest {
+            usb_dir: &usb,
+            source_dir: &src,
+            id: "llvm",
+            platform: Platform::WindowsX86_64,
+            version: "1.0",
+            target_subdir: None,
+            archive_name: None,
+            level: 1,
+        })
+        .unwrap();
+        assert!(first.archive.is_file());
+
+        // Case-variant re-pack replaces the existing entry rather than failing with duplicate id.
+        let second = pack_bundle(&PackRequest {
+            usb_dir: &usb,
+            source_dir: &src,
+            id: "LLVM",
+            platform: Platform::WindowsX86_64,
+            version: "2.0",
+            target_subdir: Some("toolchains/llvm"),
+            archive_name: None,
+            level: 1,
+        })
+        .unwrap();
+        assert_eq!(second.version, "2.0");
+        let manifest = Manifest::load(&usb.join(MANIFEST_FILE)).unwrap();
+        assert_eq!(manifest.bundles.len(), 1);
+        assert_eq!(manifest.bundles[0].version, "2.0");
     }
 }

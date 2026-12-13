@@ -123,6 +123,9 @@ pub fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() || path.starts_with(['/', '\\']) {
         return false;
     }
+    if path.contains('\0') {
+        return false;
+    }
     let mut normal = 0usize;
     for part in path.split(['/', '\\']) {
         match part {
@@ -138,9 +141,48 @@ pub fn is_safe_relative_path(path: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// `true` if `name` would resolve to a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`COM9`, `LPT0`..`LPT9`, with or
+/// without an extension / trailing spaces).
+pub fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// `true` if `name` can safely be used as a single path component (bundle ids, tool names).
 pub fn is_safe_component(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| c.is_control() || "/\\:\0<>\"|?*".contains(c))
+        && !is_reserved_windows_name(name)
 }
 
 /// Directory of `ANVIL_HOME` that holds every bundle (`toolchains/<name>`).
@@ -542,5 +584,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dir, absolutize(&explicit).unwrap());
+    }
+
+    #[test]
+    fn reserved_windows_names_and_unsafe_components_are_rejected() {
+        for bad in [
+            "CON",
+            "con",
+            "NUL",
+            "AUX.txt",
+            "PRN.tar.zst",
+            "COM1",
+            "COM0",
+            "LPT9",
+            "con .x",
+            "foo.",
+            "foo ",
+            "a<b",
+            "a|b",
+            "a\0b",
+        ] {
+            assert!(!is_safe_component(bad), "expected component '{bad}' to be rejected");
+            assert!(
+                check_target_subdir(&format!("toolchains/{bad}")).is_err(),
+                "expected target_subdir 'toolchains/{bad}' to be rejected"
+            );
+        }
+        assert!(!is_safe_relative_path("toolchains/a\0b"));
+        assert!(is_safe_component("llvm.tar.zst"));
+        assert!(is_safe_component("clang++"));
+        assert!(is_safe_component("build-tools"));
+        assert!(check_target_subdir("toolchains/llvm").is_ok());
     }
 }

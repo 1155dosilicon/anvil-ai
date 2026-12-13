@@ -9,7 +9,7 @@ use crate::error::{CoreError, IoContext, Result};
 use crate::hash::is_sha256_hex;
 use crate::paths::{check_bundle_targets, check_target_subdir, is_safe_component, is_safe_relative_path};
 use crate::platform::Platform;
-use crate::text::strip_bom;
+use crate::text::{decode_text, strip_bom};
 use crate::SCHEMA_VERSION;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -73,7 +73,8 @@ impl Manifest {
     /// Bundles for platforms this build does not support are skipped and
     /// listed in [`Manifest::unsupported`] instead of failing the whole file.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).at(path)?;
+        let bytes = std::fs::read(path).at(path)?;
+        let text = decode_text(bytes).at(path)?;
         Self::from_json_str(&text).map_err(|e| match e {
             CoreError::Json { source, .. } => CoreError::Json {
                 path: path.to_path_buf(),
@@ -313,6 +314,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(MANIFEST_FILE);
         std::fs::write(&path, format!("\u{feff}{}", m.to_json_pretty())).unwrap();
+        assert_eq!(Manifest::load(&path).unwrap(), m);
+        // UTF-16 LE with BOM (PowerShell 5.1 default for `>`).
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(m.to_json_pretty().encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, utf16).unwrap();
         assert_eq!(Manifest::load(&path).unwrap(), m);
     }
 

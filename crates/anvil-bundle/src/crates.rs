@@ -16,13 +16,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_core::text::strip_bom;
+use anvil_core::archive::rename_with_retry;
+use anvil_core::text::decode_text;
 use anvil_core::{extract_bundle_streaming, ExtractRequest, Manifest, Platform, StderrProgress, MANIFEST_FILE};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BundleError, Result};
 use crate::recipe::{CrateSpec, CratesRecipe};
-use crate::usb::{pack_bundle, rename_with_retry, write_file_atomic, PackReport, PackRequest};
+use crate::usb::{pack_bundle, write_file_atomic, PackReport, PackRequest};
 
 /// Projects whose `Cargo.lock` is fetched on every crates sync (paths on the build PC).
 pub const CRATES_PROJECTS_FILE: &str = "crates-projects.json";
@@ -41,16 +42,18 @@ pub struct CratesProjects {
 
 impl CratesProjects {
     /// Load [`CRATES_PROJECTS_FILE`] from the drive (empty if the file does not exist).
-    /// A leading UTF-8 BOM is ignored. Any other read or parse failure is an error, so a
-    /// hand-edited file is never silently replaced by the next `--crates-project`.
+    /// UTF-8 (with or without BOM) and UTF-16 LE/BE with BOM are accepted. Any other
+    /// read or parse failure is an error, so a hand-edited file is never silently
+    /// replaced by the next `--crates-project`.
     pub fn load(usb_dir: &Path) -> Result<Self> {
         let path = usb_dir.join(CRATES_PROJECTS_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(io_err(&path)(e)),
         };
-        serde_json::from_str(strip_bom(&text)).map_err(|source| BundleError::Json { path, source })
+        let text = decode_text(bytes).map_err(io_err(&path))?;
+        serde_json::from_str(&text).map_err(|source| BundleError::Json { path, source })
     }
 
     /// Write [`CRATES_PROJECTS_FILE`] through a temp file (a pulled drive keeps the old list).
@@ -415,7 +418,10 @@ fn copy_via_temp(from: &Path, to: &Path) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(io_err(&tmp)(e));
     }
-    rename_with_retry(&tmp, to).map_err(io_err(to))
+    rename_with_retry(&tmp, to).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io_err(to)(e)
+    })
 }
 
 #[cfg(test)]

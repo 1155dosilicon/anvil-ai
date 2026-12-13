@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use crate::error::{CoreError, IoContext, Result};
 use crate::hash::{sha256_file, HashingReader};
-use crate::paths::is_safe_component;
+use crate::paths::{is_reserved_windows_name, is_safe_component};
 use crate::progress::Progress;
 
 /// Read buffer between the source file and the zstd decoder.
@@ -288,6 +288,9 @@ fn unpack_verified(req: &ExtractRequest<'_>, tmp: &Path, progress: &mut dyn Prog
                 create_symlink(id, tmp, &rel, &target, &mut report.warnings)?;
             }
             DeferredLink::Hard { rel, source } => {
+                if source.to_string_lossy().eq_ignore_ascii_case(&rel.to_string_lossy()) {
+                    return Err(unsafe_entry(&rel, "hard link cannot target itself"));
+                }
                 ensure_no_symlink_ancestors(tmp, &rel).map_err(|r| unsafe_entry(&rel, r))?;
                 ensure_no_symlink_ancestors(tmp, &source).map_err(|r| unsafe_entry(&rel, r))?;
                 let src = tmp.join(&source);
@@ -339,8 +342,15 @@ pub fn sanitize_entry_path(raw: &Path) -> Result<Option<PathBuf>, &'static str> 
     for component in raw.components() {
         match component {
             Component::Normal(part) => {
-                if part.to_string_lossy().contains(':') {
+                let s = part.to_string_lossy();
+                if s.contains(':') {
                     return Err("':' is not allowed in paths (drive / alternate data stream)");
+                }
+                if s.chars().any(|c| c.is_control() || "\0<>\"|?*".contains(c)) {
+                    return Err("invalid Windows path character in archive entry");
+                }
+                if is_reserved_windows_name(&s) {
+                    return Err("Windows reserved device name is not allowed in archive entry");
                 }
                 out.push(part);
             }
@@ -499,14 +509,21 @@ fn commit_dir(tmp: &Path, dest: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Directory renames on Windows can fail transiently while antivirus or the
-/// indexer holds a handle on a freshly written file.
-fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+/// True when a rename error is a transient Windows lock (antivirus, Search Indexer,
+/// or a process releasing a handle). `ERROR_SHARING_VIOLATION` (32) and
+/// `ERROR_LOCK_VIOLATION` (33) map to `ErrorKind::Uncategorized` in Rust's stdlib.
+fn is_transient_rename_err(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// Directory and file renames on Windows can fail transiently while antivirus or
+/// the indexer holds a handle on a freshly written file.
+pub fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < 10 && e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if attempt < 10 && is_transient_rename_err(&e) => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(50 * attempt));
             }
@@ -614,6 +631,10 @@ mod tests {
         assert!(sanitize_entry_path(Path::new(r"C:\Windows\evil.dll")).is_err());
         assert!(sanitize_entry_path(Path::new(r"..\evil.txt")).is_err());
         assert!(sanitize_entry_path(Path::new("file.txt:stream")).is_err());
+        assert!(sanitize_entry_path(Path::new("bin/CON")).is_err());
+        assert!(sanitize_entry_path(Path::new("aux.h")).is_err());
+        assert!(sanitize_entry_path(Path::new("include/COM1.txt")).is_err());
+        assert!(sanitize_entry_path(Path::new("bin/bad|name")).is_err());
     }
 
     #[test]

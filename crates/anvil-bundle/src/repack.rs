@@ -5,9 +5,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
-use anvil_core::archive::{check_symlink_target, sanitize_entry_path};
+use anvil_core::archive::{check_symlink_target, rename_with_retry, sanitize_entry_path};
 use anvil_core::hash::sha256_file;
 use anvil_core::Platform;
 use anvil_env::MANAGED_TOOLS;
@@ -441,20 +440,6 @@ pub fn map_entry_path(raw: &Path, layout: UpstreamLayout) -> std::result::Result
             Some(parts[2..].iter().collect())
         }
     })
-}
-
-fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    let mut attempt = 0;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < 10 && e.kind() == io::ErrorKind::PermissionDenied => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(50 * attempt));
-            }
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 fn path_key(p: &Path) -> String {
