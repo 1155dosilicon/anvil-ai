@@ -52,6 +52,52 @@ $env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps; Remove-Item En
 - Não deixe `RUSTDOCFLAGS` nem `RUSTFLAGS` definidos no shell antes de `cargo test`. Os testes de `rust_cargo` herdam essas variáveis e falham (por exemplo, `RUSTDOCFLAGS=-D warnings` derruba o teste de `cargo doc`). Use `$env:RUSTDOCFLAGS='-D warnings'; cargo doc ...; Remove-Item Env:RUSTDOCFLAGS`.
 - Não exporte `CARGO_TARGET_DIR`: o rust-analyzer dos testes herda e fica esperando o lock do `cargo test`. Use `--target-dir`.
 
+## Como agentes devem trabalhar (contexto e escopo)
+
+O repositório inteiro tem ~462 mil tokens (medição de dez/2026 com `o200k_base`, sem `.git` e `target/`); só `crates/` são ~363 mil. Não cabe em uma janela de contexto: não varra o repo nem leia arquivos inteiros "para entender". Localize com `git grep -n`/glob, leia só o trecho relevante e declare o escopo antes de editar.
+
+Ordem de grandeza por crate:
+
+| Crate | Tokens aprox. | Observação |
+| :--- | ---: | :--- |
+| `anvil-mcp` | 120k | grande demais inteira: ataque por arquivo (`tools.rs` 24k, `tests/server.rs` 19k, `diag.rs` 18k) |
+| `anvil-lsp` | 62k | ok em uma sessão; `client.rs` sozinho tem 20k |
+| `anvil-env` | 57k | ok em uma sessão |
+| `anvil-cli` | 37k | quase tudo em `commands/*` |
+| `anvil-agents` | 34k | ok |
+| `anvil-bundle` | 27k | ok |
+| `anvil-core` | 25k | ok |
+| `eval/` | 56k | só quando a tarefa for o eval; nunca como contexto de código |
+
+Fluxo para cada tarefa:
+
+1. **Localizar**: `git grep -n`/glob; devolver `arquivo:linha` e um resumo curto. Não ler arquivos inteiros ainda.
+2. **Planejar**: ler só os símbolos relevantes e listar arquivos, funções e testes que serão tocados (máx. 10 linhas). Não editar antes do plano ser aprovado.
+3. **Implementar**: uma crate por sessão. Se a mudança atravessa crates, acerte a interface antes e trate cada crate como sessão separada.
+4. **Validar**: escopado primeiro (`cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`); `--workspace` completo só no fim.
+5. **Revisar**: `git diff --stat` + diff; commit Conventional Commits com o escopo da crate.
+
+Template de pedido:
+
+```text
+Repo: E:\anvil-ai (workspace Rust). Leia .kiro/steering/anvil-dev.md.
+Tarefa: <comportamento esperado e o que não pode mudar>
+Escopo: <crate/arquivos>. Não leia outras crates, eval/ ou Cargo.lock; se precisar, pare e pergunte.
+1. Localize com git grep/glob (arquivo:linha). Não edite.
+2. Plano curto (arquivos, funções, testes). Aguarde OK.
+3. Implemente. Edition 2021, max_width=120, código/comentários em inglês.
+4. cargo fmt; cargo clippy -p <crate> --all-targets -- -D warnings; cargo test -p <crate>
+5. git diff --stat + resumo. Não altere CHANGELOG nem versão.
+```
+
+Regras:
+
+- Sessão nova por tarefa: contexto acumulado de outra tarefa é o maior ladrão de janela.
+- Exploração ampla ("onde X é tratado?") vai para um subagente; ele devolve só o resumo.
+- Tarefas independentes em paralelo: uma worktree por tarefa, nunca dois agentes no mesmo arquivo.
+- Não use `CHANGELOG.md`, `Cargo.lock`, `eval/*.json` ou `target/` como contexto de código.
+- Não peça "revise tudo" nem "refatore o projeto": sem escopo, a resposta vira varredura cara e genérica.
+
 ## Checklist: adicionar, renomear ou remover uma tool MCP
 
 1. `crates/anvil-mcp/src/tools.rs`: schema em `list_tools`, braço em `call_tool_with` e, se for só leitura, `is_concurrent_read_only`.
