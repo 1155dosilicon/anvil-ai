@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.2
+Leaner compact MCP diagnostics, grouped `cc_format` reports, clearer `guide_read` guidance, and documentation/eval polish.
+- **MCP (`anvil-mcp`):**
+  - Removed redundant first-error/first-warning repetition from `summary` when structured `diagnostics` already carry the details, shrinking single-error responses by ~16–25%.
+  - Collapsed repetitive `-Wclang-format-violations` entries into one summary entry per file in compact `cc_format(mode="check")` mode (`verbose: true` retains every individual violation).
+  - Dropped self-duplicate `clang-analyzer` path notes that repeat the parent diagnostic's exact message and location, shortened same-file note locations to `(line:col)`, and tightened the default `no .clang-tidy found` warning (~42% smaller `cc_lint` responses).
+  - Clarified in `guide_read` and server `INSTRUCTIONS` that built-in guides match the synced skills (skip if already loaded), and trimmed redundant parameter wording while keeping tool-selection hints intact.
+- **Docs & Eval:**
+  - Synced `README.md`, skills, and USB templates with 0.7.x and consolidated repository development rules in `AGENTS.md`.
+  - Fixed argument matching and UTF-8 handling in the `eval/tool-selection` harness and removed obsolete artifacts.
+
 ## 0.7.1
 Bug fixes and hardening across the MCP server, LSP bridge, agent adapters, Windows process/uninstall handling, and bundle/core file operations.
 - **MCP (`anvil-mcp`):**
