@@ -33,7 +33,7 @@ fn is_zero(n: &usize) -> bool {
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolchainRunReport {
     pub ok: bool,
-    /// One-line outcome, e.g. "cargo check failed with 1 error. First error: ...".
+    /// One-line outcome, e.g. "cargo check failed with 1 error".
     pub summary: String,
     pub tool: String,
     pub toolchain: ToolchainSource,
@@ -210,12 +210,6 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
         1 => ", 1 warning".to_string(),
         n => format!(", {n} warnings"),
     };
-    let first = |level: &str| {
-        p.diagnostics
-            .iter()
-            .find(|d| d.level == level)
-            .map(|d| d.short_rel(Some(&p.cwd)))
-    };
     if let Some(t) = &p.tests {
         if t.failed > 0 {
             let f = t.failures.first();
@@ -263,18 +257,11 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
         };
     }
     if ok {
-        return match first("warning") {
-            Some(w) if warnings > 0 => format!("{label} succeeded{}. First warning: {w}", warn_suffix(warnings)),
-            _ => format!("{label} succeeded"),
-        };
+        return format!("{label} succeeded{}", warn_suffix(warnings));
     }
     if errors > 0 {
         let plural = if errors == 1 { "error" } else { "errors" };
-        return format!(
-            "{label} failed with {errors} {plural}{}. First error: {}",
-            warn_suffix(warnings),
-            first("error").unwrap_or_default()
-        );
+        return format!("{label} failed with {errors} {plural}{}", warn_suffix(warnings));
     }
     let code = p
         .status
@@ -405,12 +392,7 @@ mod tests {
         let r = finish_report(&ctx, p);
         assert!(r.ok);
         assert_eq!((r.error_count, r.warning_count), (0, 1));
-        assert!(
-            r.summary
-                .starts_with("cargo check succeeded, 1 warning. First warning: src/a.rs:3:5"),
-            "{}",
-            r.summary
-        );
+        assert_eq!(r.summary, "cargo check succeeded, 1 warning");
         assert!(
             r.stdout.is_empty() && r.stderr.is_empty() && !r.truncated && !r.output_omitted,
             "success drops raw output"
@@ -420,12 +402,7 @@ mod tests {
         p.diagnostics = vec![diag("error", "mismatched types")];
         let r = finish_report(&ctx, p);
         assert!(!r.ok);
-        assert!(
-            r.summary
-                .contains("failed with 1 error. First error: src/a.rs:3:5: mismatched types"),
-            "{}",
-            r.summary
-        );
+        assert_eq!(r.summary, "cargo check failed with 1 error");
         assert!(
             r.stdout.is_empty() && r.output_omitted && !r.truncated,
             "diagnostics explain the failure"

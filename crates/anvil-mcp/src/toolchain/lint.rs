@@ -7,7 +7,7 @@ use std::time::Duration;
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
 
-use crate::diag::{absolutize_diagnostics, parse_clang_diagnostics};
+use crate::diag::{absolutize_diagnostics, collapse_clang_format_diagnostics, parse_clang_diagnostics};
 
 use super::report::{finish_report, RunParts, ToolchainRunReport};
 use super::{full_command, path_fallback_warning, require_tool, CallContext, ToolchainSource};
@@ -71,9 +71,8 @@ pub fn run_cc_lint_format(
                 // Without a `.clang-tidy`, clang-tidy enables only `clang-diagnostic-*`
                 // and stops with "no checks enabled".
                 args.push(format!("--checks={DEFAULT_TIDY_CHECKS}"));
-                warnings.push(format!(
-                    "no .clang-tidy found: used Anvil's default checks ({DEFAULT_TIDY_CHECKS}); add a .clang-tidy file to choose your own"
-                ));
+                warnings
+                    .push("no .clang-tidy found: used Anvil's default checks (add .clang-tidy to customize)".into());
             }
             args.push("--quiet".into());
             if mode == "fix" {
@@ -95,6 +94,9 @@ pub fn run_cc_lint_format(
         .map_err(|e| format!("failed to run {tool_name}: {e}"))?;
     let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", out.stdout, out.stderr));
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+    if tool_name == "clang-format" && req.mode == "check" && !ctx.verbose {
+        diagnostics = collapse_clang_format_diagnostics(diagnostics);
+    }
     let label = format!("{tool_name} {}", req.mode);
     let mut parts = RunParts::new(label, tool_name, bin.source, &req.workspace).captured(&out, req.timeout);
     if parts.stdout.contains("USAGE: clang-tidy") {

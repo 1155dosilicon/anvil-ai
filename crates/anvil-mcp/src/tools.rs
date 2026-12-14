@@ -163,13 +163,13 @@ fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool
 const VERBOSE_PROP: &str = "Full raw stdout/stderr.";
 const MODE_PROP: &str = "check = only report; fix = rewrite the files.";
 /// One topic per embedded guide; a unit test keeps it in sync with `agent_skills::managed_names()`.
-const GUIDE_READ_DESC: &str = "Read a built-in Anvil coding guide: anvil-toolkit (setup/MCP), rust-systems (Rust), c-modern (C), cpp-modern (C++), cmake-ninja-debug (CMake/Ninja/LLDB).";
+const GUIDE_READ_DESC: &str = "Read a built-in Anvil guide (same content as synced skills; skip if already loaded): anvil-toolkit (setup/MCP), rust-systems (Rust), c-modern (C), cpp-modern (C++), cmake-ninja-debug (CMake/Ninja/LLDB).";
 
 fn env_prop() -> Value {
     json!({
         "type": "object",
         "additionalProperties": { "type": "string" },
-        "description": "Extra env vars (e.g. RUST_BACKTRACE, RUST_LOG, ASAN_OPTIONS)."
+        "description": "Extra env vars (e.g. RUST_BACKTRACE, ASAN_OPTIONS)."
     })
 }
 
@@ -316,11 +316,11 @@ impl ToolRegistry {
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Sources for direct Clang/NASM build." },
                         "file": { "type": "string", "description": "Single source (alias)." },
                         "output": { "type": "string", "description": "Output path (default `<stem>.exe` alongside the source file)." },
-                        "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined); defaults CMake to build-san/ and disables -static." },
-                        "build_dir": { "type": "string", "description": "CMake build dir ('build', or 'build-san' with sanitizers)." },
+                        "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined); CMake uses build-san/ and disables -static." },
+                        "build_dir": { "type": "string", "description": "CMake build dir ('build' or 'build-san')." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
                         "target": { "type": "string", "description": "CMake/Make target." },
-                        "static_link": { "type": "boolean", "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = no -static, dynamic libc++ for files builds)." },
+                        "static_link": { "type": "boolean", "description": "-static (auto: C++/fresh CMake; off for sanitizers/DLLs; false = dynamic libc++)." },
                         "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
                         "env": env_prop(),
@@ -338,7 +338,7 @@ impl ToolRegistry {
                     "properties": {
                         "workspace": { "type": "string", "description": "Project root." },
                         "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined)." },
-                        "build_dir": { "type": "string", "description": "CMake build dir ('build', or 'build-san' with sanitizers)." },
+                        "build_dir": { "type": "string", "description": "CMake build dir ('build' or 'build-san')." },
                         "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
                         "filter": { "type": "string", "description": "Regex (ctest -R)." },
                         "build": { "type": "boolean", "description": "Build first (true)." },
@@ -415,12 +415,12 @@ impl ToolRegistry {
                         "program": { "type": "string", "description": "Exe path (.exe optional)." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
                         "workspace": { "type": "string", "description": "Working dir." },
-                        "stdin": { "type": "string", "description": "Stdin text redirected to target." },
+                        "stdin": { "type": "string", "description": "Stdin text." },
                         "env": env_prop(),
                         "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or func, optional `ignore N` and/or `if expr`." },
                         "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra LLDB commands at stop." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
-                        "verbose": { "type": "boolean", "description": "Full transcript (omitted when parsed and no commands)." }
+                        "verbose": { "type": "boolean", "description": "Full transcript." }
                     },
                     "required": ["program"]
                 }

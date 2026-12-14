@@ -52,7 +52,7 @@ Loop: build with rust_cargo (check/build/test/clippy/clippy_fix/doc/fmt_check/fm
 Read `summary` first, then `diagnostics` (errors prioritized; `label`, `notes`, exact `fixes`) or `tests.failures`. \
 Verbose fields (`command`, raw stdout/stderr, redundant debug transcripts, applied rename edits) are omitted by default (`output_omitted`/`truncated`/`warnings_omitted`/`transcript_omitted` flag cuts); pass `verbose: true` to include them. \
 For plain text search use grep/rg; use lsp_* (`lsp_diagnostics` accepts `file` or `files`) for types, expand_macro, semantic definition/implementation/type_definition/references/call_hierarchy and rename — pass `symbol` on `line` instead of counting `col` (if `indexing` or `complete: false`, call again). \
-lsp_* `col` counts UTF-16 code units, unlike compiler columns, so prefer `symbol`. Read-only LSP calls run in parallel. Guides: guide_list / guide_read.";
+lsp_* `col` counts UTF-16 code units, unlike compiler columns, so prefer `symbol`. Read-only LSP calls run in parallel. Guides: guide_list / guide_read (fallback when Anvil skills are not already installed).";
 
 fn write_msg<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
     let mut encoded = serde_json::to_string(msg).expect("JSON-RPC message serializes");

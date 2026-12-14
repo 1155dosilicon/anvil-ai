@@ -547,15 +547,29 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         if let Some(d) = parse_clang_line(line) {
             if d.level == "note" {
                 if let Some(idx) = last {
-                    let loc = match (&d.file, d.line) {
-                        (Some(f), Some(l)) => format!(
-                            " ({}:{l}{})",
-                            native_path(f),
-                            d.col.map(|c| format!(":{c}")).unwrap_or_default()
-                        ),
-                        _ => String::new(),
+                    let parent = &out[idx];
+                    let same_file = match (&d.file, &parent.file) {
+                        (Some(a), Some(b)) => native_path(a).eq_ignore_ascii_case(&native_path(b)),
+                        _ => false,
                     };
-                    out[idx].push_note(format!("note: {}{loc}", d.message));
+                    // Static-analyzer checks often emit a 1-step path note repeating the exact
+                    // warning text at the exact same location; skip that pure duplicate.
+                    let duplicates_parent =
+                        d.message == parent.message && d.line == parent.line && d.col == parent.col && same_file;
+                    if !duplicates_parent {
+                        let loc = match (&d.file, d.line) {
+                            (Some(_), Some(l)) if same_file => {
+                                format!(" ({l}{})", d.col.map(|c| format!(":{c}")).unwrap_or_default())
+                            }
+                            (Some(f), Some(l)) => format!(
+                                " ({}:{l}{})",
+                                native_path(f),
+                                d.col.map(|c| format!(":{c}")).unwrap_or_default()
+                            ),
+                            _ => String::new(),
+                        };
+                        out[idx].push_note(format!("note: {}{loc}", d.message));
+                    }
                 }
                 continue;
             }
@@ -590,6 +604,76 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                 d.push_note(hint);
             }
         }
+    }
+    out
+}
+
+/// Collapse repetitive `-Wclang-format-violations` diagnostics into one summary entry per file
+/// so compact `cc_format(mode="check")` output stays small even on unformatted files.
+/// Non-violation diagnostics (e.g. invalid `.clang-format` config or missing files) pass through untouched.
+pub fn collapse_clang_format_diagnostics(diags: Vec<CompilerDiagnostic>) -> Vec<CompilerDiagnostic> {
+    const MAX_LISTED_LINES: usize = 8;
+    struct Group {
+        file: String,
+        first_line: Option<u32>,
+        first_col: Option<u32>,
+        lines: Vec<u32>,
+        count: usize,
+    }
+    let mut out: Vec<CompilerDiagnostic> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for d in diags {
+        if d.code.as_deref() != Some("-Wclang-format-violations") {
+            out.push(d);
+            continue;
+        }
+        let Some(file) = d.file.clone() else {
+            out.push(d);
+            continue;
+        };
+        let key = native_path(&file);
+        if let Some(g) = groups.iter_mut().find(|g| g.file.eq_ignore_ascii_case(&key)) {
+            g.count += 1;
+            if let Some(l) = d.line {
+                if !g.lines.contains(&l) {
+                    g.lines.push(l);
+                }
+            }
+        } else {
+            let mut lines = Vec::new();
+            if let Some(l) = d.line {
+                lines.push(l);
+            }
+            groups.push(Group {
+                file: key,
+                first_line: d.line,
+                first_col: d.col,
+                lines,
+                count: 1,
+            });
+        }
+    }
+    for g in groups {
+        let mut d = CompilerDiagnostic::new("error", String::new());
+        d.file = Some(g.file);
+        d.line = g.first_line;
+        d.code = Some("-Wclang-format-violations".into());
+        if g.count == 1 {
+            d.col = g.first_col;
+            d.message = "code should be clang-formatted (run cc_format mode=fix)".into();
+        } else {
+            let mut line_list: Vec<String> = g.lines.iter().take(MAX_LISTED_LINES).map(u32::to_string).collect();
+            if g.lines.len() > MAX_LISTED_LINES {
+                line_list.push(format!("+{} more", g.lines.len() - MAX_LISTED_LINES));
+            }
+            let lines_part = if line_list.is_empty() {
+                String::new()
+            } else {
+                format!(" (lines {})", line_list.join(", "))
+            };
+            d.message = format!("{} formatting violations{lines_part}; run cc_format mode=fix", g.count);
+        }
+        out.push(d);
     }
     out
 }
@@ -1700,5 +1784,48 @@ mod tests {
         assert_eq!((d[1].file.as_deref(), d[1].line), (Some("C:\\w\\src\\lib.rs"), Some(3)));
         assert!(parse_rustfmt_check("").is_empty());
         assert_eq!(strip_verbatim(r"\\?\UNC\srv\s\a.rs"), r"\\srv\s\a.rs");
+    }
+
+    #[test]
+    fn drops_self_duplicate_notes_and_shortens_same_file_notes() {
+        let sample = concat!(
+            "E:\\proj\\a.c:4:5: warning: Assigned value is uninitialized [clang-analyzer-core.uninitialized.Assign]\n",
+            "E:\\proj\\a.c:4:5: note: Assigned value is uninitialized\n",
+            "E:\\proj\\a.c:2:9: note: 'x' declared here\n",
+            "E:\\proj\\b.h:7:1: note: macro expanded here\n",
+        );
+        let diags = parse_clang_diagnostics(sample);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            diags[0].notes,
+            vec![
+                "note: 'x' declared here (2:9)".to_string(),
+                r"note: macro expanded here (E:\proj\b.h:7:1)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapses_clang_format_violations_per_file() {
+        let sample = concat!(
+            "E:\\proj\\a.c:2:17: error: code should be clang-formatted [-Wclang-format-violations]\n",
+            "E:\\proj\\a.c:4:10: error: code should be clang-formatted [-Wclang-format-violations]\n",
+            "E:\\proj\\a.c:4:13: error: code should be clang-formatted [-Wclang-format-violations]\n",
+            "E:\\proj\\b.c:9:1: error: code should be clang-formatted [-Wclang-format-violations]\n",
+            "clang-format: error: YAML:1:1: invalid config\n",
+        );
+        let collapsed = collapse_clang_format_diagnostics(parse_clang_diagnostics(sample));
+        assert_eq!(collapsed.len(), 3, "{collapsed:?}");
+        // Non-violation diagnostics pass through first.
+        assert_eq!(collapsed[0].code.as_deref(), Some("driver"));
+        assert_eq!(collapsed[1].file.as_deref(), Some(r"E:\proj\a.c"));
+        assert_eq!(collapsed[1].line, Some(2));
+        assert_eq!(
+            collapsed[1].message,
+            "3 formatting violations (lines 2, 4); run cc_format mode=fix"
+        );
+        assert_eq!(collapsed[2].file.as_deref(), Some(r"E:\proj\b.c"));
+        assert_eq!((collapsed[2].line, collapsed[2].col), (Some(9), Some(1)));
+        assert!(collapsed[2].message.contains("cc_format mode=fix"));
     }
 }

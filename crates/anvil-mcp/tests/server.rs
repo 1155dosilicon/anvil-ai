@@ -351,8 +351,7 @@ fn rust_cargo_tool_returns_structured_diagnostics_on_real_crate() {
         let f = diags[0]["file"].as_str().unwrap();
         assert!(Path::new(f).is_absolute() && !f.contains('/'), "{f}");
         assert!(
-            payload["summary"].as_str().unwrap().contains("E0425")
-                || payload["summary"].as_str().unwrap().contains("cannot find value"),
+            payload["summary"].as_str().unwrap().contains("failed with 1 error"),
             "{payload}"
         );
     }
@@ -1168,7 +1167,7 @@ fn real_cc_build_test_run_and_debug_loop() {
             .contains("undefined symbol: add(int, int)")),
         "{p}"
     );
-    assert!(p["summary"].as_str().unwrap().contains("undefined symbol"), "{p}");
+    assert!(p["summary"].as_str().unwrap().contains("failed with 1 error"), "{p}");
     assert!(
         p["diagnostics"]
             .as_array()
@@ -1290,11 +1289,23 @@ fn real_cc_build_test_run_and_debug_loop() {
         "should auto-detect build/compile_commands.json: {p}"
     );
 
-    // cc_format: `check` reports badly formatted code, `fix` rewrites it, then `check` passes.
+    // cc_format: `check` reports badly formatted code (grouped per file in compact mode), `fix` rewrites it, then `check` passes.
     w("src/fmt_me.cpp", "int   main( ){return 0;}\n");
     let fmt_me = ws.join("src").join("fmt_me.cpp").display().to_string();
     let (p, err) = call(13, "cc_format", json!({ "mode": "check", "file": fmt_me }));
     assert!(err, "unformatted file must fail the check: {p}");
+    assert_eq!(
+        p["diagnostics"].as_array().unwrap().len(),
+        1,
+        "compact cc_format should collapse violations per file: {p}"
+    );
+    assert!(
+        p["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cc_format mode=fix"),
+        "{p}"
+    );
     let (p, err) = call(14, "cc_format", json!({ "mode": "fix", "file": fmt_me }));
     assert!(!err, "{p}");
     let (p, err) = call(15, "cc_format", json!({ "mode": "check", "file": fmt_me }));
